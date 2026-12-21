@@ -27,6 +27,7 @@ import { MeProfileView } from './components/MeProfileView';
 import { OtherView } from './components/OtherView';
 import { ProfileCardModal } from './components/ProfileCardModal';
 import { RankingView } from './components/RankingView';
+import { RoomMemberProfileModal, type RoomMemberTarget } from './components/RoomMemberProfileModal';
 import { RoomsLobby } from './components/RoomsLobby';
 import { SettingsView } from './components/SettingsView';
 import { ShopView } from './components/ShopView';
@@ -42,14 +43,12 @@ import {
   checkIsAdminUser,
   claimDailyCheckIn,
   claimLuckyGiftReward,
-  claimSharedRedPacket,
   claimWelcomeRedPacket50k,
   contributeFamilyActivityInFirestore,
-  createSharedRedPacket,
   createVoiceRoom,
   ensureOwnerBonus50k,
   ensureOwnerBonus50m,
-  ensureOwnerFreshResetV1,
+  ensureOwnerFreshResetV2,
   ensureUserAccount,
   fetchActiveRooms,
   fetchCharmLeaderboard,
@@ -73,11 +72,11 @@ import {
   subscribeToFamilies,
   subscribeToIncomingGifts,
   subscribeToLeaderboard,
-  subscribeToSharedRedPackets,
   subscribeToUserAccount,
   syncFamilyToFirestore,
   syncUserFamilyBadgeToProfile,
   syncUserVipBadgeToProfile,
+  publishLiveAppUpdate,
   updateUserProfileInfo,
 } from './lib/firestoreService';
 import {
@@ -109,7 +108,6 @@ import type {
   PublicProfile,
   RoomCategory,
   RoomCoverKey,
-  SharedRedPacket,
   TopUpPack,
   UserAccount,
   VoiceRoom,
@@ -142,12 +140,12 @@ function LioPlayApp() {
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [leaderboard, setLeaderboard] = useState<PublicProfile[]>([]);
   const [remoteFamilies, setRemoteFamilies] = useState<PublicFamily[]>([]);
-  const [sharedRedPackets, setSharedRedPackets] = useState<SharedRedPacket[]>([]);
   const [liveBanner, setLiveBanner] = useState<string | null>(null);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [giftsSent, setGiftsSent] = useState<GiftRecord[]>([]);
   const [giftsReceived, setGiftsReceived] = useState<GiftRecord[]>([]);
   const [homeProfileOpen, setHomeProfileOpen] = useState(false);
+  const [globalProfileTarget, setGlobalProfileTarget] = useState<RoomMemberTarget | null>(null);
   const [extras, setExtras] = useState<UserExtras>(() => loadUserExtras('guest'));
   const [social, setSocial] = useState<SocialStoreData>(() => createDefaultSocialStore());
   const [shopInitialCategory, setShopInitialCategory] = useState<ShopCategory>('relationship');
@@ -423,7 +421,7 @@ function LioPlayApp() {
             showToast('👑 Super Admin Grant: +50,000,000 (50M) Lio Coin credited to your account!');
           }
           let nextExtras = loadUserExtras(fbUser.uid);
-          const resetRes = await ensureOwnerFreshResetV1(fbUser, finalAccount);
+          const resetRes = await ensureOwnerFreshResetV2(fbUser, finalAccount);
           if (resetRes.resetDone) {
             finalAccount = resetRes.account;
             nextExtras = {
@@ -437,7 +435,16 @@ function LioPlayApp() {
             setRooms((prev) =>
               prev.map((r) => (r.hostUid === fbUser.uid ? { ...r, charmTotal: 0 } : r)),
             );
-            showToast('Fresh ID Ready: Charm 1,000 · VIP 1 · Room Lv.1!');
+            showToast('Fresh ID Ready: Charm 0 · VIP 1 · Room Lv.1!');
+          } else if (
+            !role.isSuperAdmin &&
+            nextExtras.vipActive &&
+            nextExtras.vipExpiresAt &&
+            nextExtras.vipExpiresAt < Date.now()
+          ) {
+            nextExtras = { ...nextExtras, vipActive: false };
+            saveUserExtras(fbUser.uid, nextExtras);
+            syncUserVipBadgeToProfile(fbUser.uid, { vipActive: false, vipLevel: 0 }).catch(() => {});
           }
           setUser(finalAccount);
           setExtras(nextExtras);
@@ -455,6 +462,12 @@ function LioPlayApp() {
           }
           setIsAdmin(role.isAdmin);
           setIsSuperAdmin(role.isSuperAdmin);
+          if (role.isSuperAdmin) {
+            void publishLiveAppUpdate(
+              fbUser.uid,
+              '✨ Lio Play Update Live: VIP Locked, Rankings Charm ≥1 Filtered & Family Leader Controls Active!',
+            );
+          }
           loadUserLists(fbUser.uid);
           loadLeaderboard();
         } catch {
@@ -508,7 +521,6 @@ function LioPlayApp() {
     const uid = user?.uid;
     if (!uid) {
       setRemoteFamilies([]);
-      setSharedRedPackets([]);
       return;
     }
 
@@ -521,9 +533,6 @@ function LioPlayApp() {
     const unsubRooms = subscribeToActiveRooms((list) => {
       setRooms(list);
       setRoomsLoading(false);
-    });
-    const unsubRedPackets = subscribeToSharedRedPackets((list) => {
-      setSharedRedPackets(list);
     });
     const unsubFamilies = subscribeToFamilies((list) => {
       setRemoteFamilies(list);
@@ -642,7 +651,6 @@ function LioPlayApp() {
       unsubUser();
       unsubLeaderboard();
       unsubRooms();
-      unsubRedPackets();
       unsubFamilies();
       unsubMeta();
       unsubIncomingGifts();
@@ -874,51 +882,20 @@ function LioPlayApp() {
     }
   }, [rooms, activeRoom, user, recordRecentRoom]);
 
-  const handleCreateSharedRedPacket = useCallback(
-    async (params: {
-      scope: 'room' | 'global' | 'family';
-      targetId: string;
-      totalCoins: number;
-      totalShares: number;
-      message: string;
-    }): Promise<{ success: boolean; error?: string }> => {
-      if (!user) return { success: false, error: 'Please sign in first.' };
-      try {
-        const res = await createSharedRedPacket({
-          sender: user,
-          scope: params.scope,
-          targetId: params.targetId,
-          totalCoins: params.totalCoins,
-          totalShares: params.totalShares,
-          message: params.message,
-        });
-        setUser((prev) => (prev ? { ...prev, coins: res.newCoins } : null));
-        setTransactions((prev) => [res.tx, ...prev]);
-        return { success: true };
-      } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : 'Could not create red packet.',
-        };
+  const handleOpenUserProfile = useCallback(
+    (target: RoomMemberTarget) => {
+      if (!user) {
+        setAuthOpen(true);
+        return;
       }
-    },
-    [user],
-  );
-
-  const handleClaimSharedRedPacket = useCallback(
-    async (packetId: string): Promise<{ success: boolean; coinsClaimed?: number; error?: string }> => {
-      if (!user) return { success: false, error: 'Please sign in first.' };
-      const res = await claimSharedRedPacket(user, packetId);
-      if (res.success) {
-        setUser((prev) => (prev ? { ...prev, coins: res.newCoins } : null));
-        if (res.tx) {
-          setTransactions((prev) => [res.tx!, ...prev]);
-        }
-        return { success: true, coinsClaimed: res.rewardCoins };
+      if (target.uid === user.uid) {
+        loadLeaderboard();
+        setHomeProfileOpen(true);
+        return;
       }
-      return { success: false, error: res.error };
+      setGlobalProfileTarget(target);
     },
-    [user],
+    [user, loadLeaderboard],
   );
 
   const handleSendGift = async (params: {
@@ -1569,9 +1546,6 @@ function LioPlayApp() {
           appOwnerUids={appOwnerUids}
           liveRoomUsers={liveRoomUsers}
           rooms={rooms}
-          sharedRedPackets={sharedRedPackets}
-          onCreateRedPacket={handleCreateSharedRedPacket}
-          onClaimRedPacket={handleClaimSharedRedPacket}
           vipActive={Boolean(extras.vipActive)}
           vipLevel={extras.vipActive ? getVipLevel(extras.vipGrowth) : 0}
           onAwardCoins={handleAwardUserCoins}
@@ -1594,6 +1568,10 @@ function LioPlayApp() {
           onOpenVip={() => {
             setRoomMinimized(true);
             setTab('vip');
+          }}
+          onOpenOwnMainProfile={() => {
+            loadLeaderboard();
+            setHomeProfileOpen(true);
           }}
           onToast={(msg) => showToast(msg)}
         />
@@ -1665,6 +1643,7 @@ function LioPlayApp() {
             onOpenTasks={() => setTab('tasks')}
             onOpenVip={() => setTab('vip')}
             onClaimDaily={handleClaimDaily}
+            onOpenUserProfile={handleOpenUserProfile}
           />
         ) : tab === 'rooms' ? (
           <RoomsLobby
@@ -1692,9 +1671,6 @@ function LioPlayApp() {
             giftsSent={giftsSent}
             leaderboard={leaderboard}
             social={social}
-            sharedRedPackets={sharedRedPackets}
-            onCreateRedPacket={handleCreateSharedRedPacket}
-            onClaimRedPacket={handleClaimSharedRedPacket}
             onSignIn={handleSignIn}
             onSelectRoom={handleSelectRoom}
             onOpenRooms={() => setTab('rooms')}
@@ -1711,6 +1687,7 @@ function LioPlayApp() {
             }}
             onOpenTeam={() => setTab('team')}
             onOpenPartner={() => setTab('partner')}
+            onOpenUserProfile={handleOpenUserProfile}
             onToast={(msg) => showToast(msg)}
             onClaimWelcomeRedPacket={async () => {
               if (!user) return { success: false, newCoins: 0 };
@@ -1720,6 +1697,18 @@ function LioPlayApp() {
                 if (res.tx) {
                   setTransactions((prev) => [res.tx!, ...prev]);
                 }
+                const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+                const grantedLevel = Math.max(1, getVipLevel(extras.vipGrowth));
+                handleUpdateExtras((prev) => ({
+                  ...prev,
+                  vipActive: true,
+                  vipExpiresAt:
+                    Math.max(
+                      Date.now(),
+                      prev.vipActive && prev.vipExpiresAt ? prev.vipExpiresAt : Date.now(),
+                    ) + threeDaysMs,
+                }));
+                syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: grantedLevel });
               }
               return res;
             }}
@@ -1728,14 +1717,127 @@ function LioPlayApp() {
           <OtherView
             user={user}
             leaderboard={leaderboard}
+            remoteFamilies={remoteFamilies}
             rooms={rooms}
+            liveRoomUsers={liveRoomUsers}
+            appOwnerUids={appOwnerUids}
+            giftsSent={giftsSent}
+            giftsReceived={giftsReceived}
             social={social}
             extras={extras}
             onSignIn={handleSignIn}
             onUpdateSocial={handleUpdateSocial}
             onUpdateExtras={handleUpdateExtras}
+            onUpdateProfile={handleUpdateProfile}
+            onUpdatePhoto={handleUpdateProfilePhoto}
+            onUpdateBackground={handleUpdateProfileBackground}
             onSpendCoins={handleSpendCoins}
+            onSendFamilyCoinGift={async (params) => {
+              if (!user) return { receiverRewardCoins: 0, receiverLuckPct: 0 };
+              const res = await sendFamilyCoinGift({
+                sender: user,
+                ...params,
+              });
+              setUser((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      coins: res.newCoins,
+                      charmPoints: res.newCharm,
+                      charmLevel: res.newLevel,
+                      giftsSentCount: res.newGiftsSent,
+                    }
+                  : null,
+              );
+              setGiftsSent((prev) => [res.giftRecord, ...prev]);
+              setTransactions((prev) => [res.tx, ...prev]);
+
+              const coinsSpent = Number(params.coinCost || 0);
+              const prevVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+              const { growthEarned, nextRemainder } = calculateVipGrowthFromSpend(
+                coinsSpent,
+                extras.vipSpendRemainder || 0,
+              );
+              const nextVipLvl = extras.vipActive
+                ? getVipLevel(extras.vipGrowth + growthEarned)
+                : 0;
+              if (coinsSpent > 0) {
+                handleUpdateExtras((prev) => ({
+                  ...prev,
+                  vipGrowth: prev.vipGrowth + growthEarned,
+                  vipSpendRemainder: nextRemainder,
+                }));
+                if (growthEarned > 0 && extras.vipActive) {
+                  syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
+                  if (nextVipLvl > prevVipLvl) {
+                    showToast(`VIP Level Up! V${nextVipLvl} badge & entry unlocked!`);
+                  }
+                }
+              }
+
+              loadLeaderboard();
+              return {
+                receiverRewardCoins: res.luck.rewardCoins,
+                receiverLuckPct: res.luck.pct,
+              };
+            }}
             onAwardCoins={handleAwardUserCoins}
+            onStealRemoteFamily={(targetFamilyId, hasBarrier, stolenAmt) =>
+              stealFromFamilyInFirestore(targetFamilyId, hasBarrier, stolenAmt)
+            }
+            onJoinFamily={async (fam) => {
+              if (!user) return;
+              const synced = await joinFamilyInFirestore(user, fam);
+              lastLocalFamilyMutationRef.current = Date.now();
+              handleUpdateSocial((prev) => ({
+                ...prev,
+                family: {
+                  ...prev.family,
+                  joined: true,
+                  familyId: synced.familyId,
+                  name: synced.name,
+                  tag: synced.tag,
+                  level: synced.level,
+                  crestColorFrom: synced.crestColorFrom,
+                  crestColorTo: synced.crestColorTo,
+                  iconUrl: synced.iconUrl,
+                  role: 'Member',
+                  announcement: synced.motto || prev.family.announcement,
+                  activeness: synced.activeness,
+                  weeklyActiveness: synced.weeklyActiveness,
+                  weekKey: getCurrentWeekKey(),
+                  growthPoints: synced.growthPoints,
+                  treasuryCoins: synced.treasuryCoins,
+                  familyCoins: synced.familyCoins,
+                  barrier: synced.barrier,
+                },
+              }));
+              loadLeaderboard();
+            }}
+            onLeaveFamily={async () => {
+              if (!user) return;
+              const oldId = social.family.familyId || '';
+              await leaveFamilyInFirestore(user.uid, oldId);
+              lastLocalFamilyMutationRef.current = Date.now();
+              handleUpdateSocial((prev) => ({
+                ...prev,
+                family: {
+                  ...createDefaultSocialStore().family,
+                  joined: false,
+                },
+              }));
+              loadLeaderboard();
+            }}
+            onContributeActivity={async (deltas) => {
+              const famId = social.family.familyId;
+              if (!famId) return;
+              await contributeFamilyActivityInFirestore(famId, {
+                activeness: deltas.activenessDelta,
+                weeklyActiveness: deltas.weeklyDelta,
+                growthPoints: deltas.growthDelta,
+                treasuryCoins: deltas.treasuryDelta,
+              });
+            }}
             onOpenWallet={() => setTab('wallet')}
             onOpenRooms={() => {
               setTab('rooms');
@@ -1748,6 +1850,7 @@ function LioPlayApp() {
               setTab('rankings');
               loadLeaderboard();
             }}
+            onOpenUserProfile={handleOpenUserProfile}
             onToast={(msg) => showToast(msg)}
           />
         ) : tab === 'me' ? (
@@ -1845,6 +1948,7 @@ function LioPlayApp() {
               setShopInitialCategory('items');
               setTab('shop');
             }}
+            onOpenUserProfile={handleOpenUserProfile}
           />
         ) : tab === 'family' ? (
           <FamilyView
@@ -2016,6 +2120,7 @@ function LioPlayApp() {
             }}
             onOpenPartner={() => setTab('partner')}
             onSelectRoom={handleSelectRoom}
+            onOpenUserProfile={handleOpenUserProfile}
           />
         ) : tab === 'tasks' ? (
           <TasksView
@@ -2201,6 +2306,29 @@ function LioPlayApp() {
           }}
           onOpenSettings={() => setTab('settings')}
           onSelectRoom={handleSelectRoom}
+          onToast={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* Global Member Profile Sheet (Chats, Rankings, Friends, Visitors, Home) */}
+      {globalProfileTarget && user && (
+        <RoomMemberProfileModal
+          target={globalProfileTarget}
+          currentUser={user}
+          publicProfile={leaderboard.find((p) => p.uid === globalProfileTarget.uid)}
+          isOwner={appOwnerUids.has(globalProfileTarget.uid)}
+          liveRoom={getUserLiveRoom(globalProfileTarget.uid)}
+          initialFullView
+          onEnterRoom={(r) => {
+            setGlobalProfileTarget(null);
+            handleSelectRoom(r);
+          }}
+          onClose={() => setGlobalProfileTarget(null)}
+          onSendGift={() => {
+            setGlobalProfileTarget(null);
+            setTab('charm');
+            loadLeaderboard();
+          }}
           onToast={(msg) => showToast(msg)}
         />
       )}

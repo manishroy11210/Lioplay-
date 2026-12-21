@@ -102,7 +102,6 @@ import type {
   RoomCoverKey,
   RoomMessage,
   RoomMode,
-  SharedRedPacket,
   UserAccount,
   UserRoomTagSummary,
   VoiceRoom,
@@ -136,15 +135,6 @@ interface VoiceRoomViewProps {
   giftPackage?: UserGiftPackageItem[];
   leaderboard?: PublicProfile[];
   social?: SocialStoreData;
-  sharedRedPackets?: SharedRedPacket[];
-  onCreateRedPacket?: (params: {
-    scope: 'room' | 'global' | 'family';
-    targetId: string;
-    totalCoins: number;
-    totalShares: number;
-    message: string;
-  }) => Promise<{ success: boolean; error?: string }>;
-  onClaimRedPacket?: (packetId: string) => Promise<{ success: boolean; coinsClaimed?: number; error?: string }>;
   vipActive?: boolean;
   vipLevel?: number;
   appOwnerUids?: Set<string>;
@@ -172,6 +162,7 @@ interface VoiceRoomViewProps {
   }) => Promise<GiftEventOverlay | null>;
   onOpenTopUp: () => void;
   onOpenVip?: () => void;
+  onOpenOwnMainProfile?: () => void;
   onToast?: (message: string) => void;
 }
 
@@ -239,9 +230,6 @@ export function VoiceRoomView({
   giftPackage = [],
   leaderboard = [],
   social,
-  sharedRedPackets = [],
-  onCreateRedPacket,
-  onClaimRedPacket,
   vipActive = false,
   vipLevel = 0,
   appOwnerUids,
@@ -257,6 +245,7 @@ export function VoiceRoomView({
   onSendPackageGift,
   onOpenTopUp,
   onOpenVip,
+  onOpenOwnMainProfile,
   onToast,
 }: VoiceRoomViewProps) {
   const [messages, setMessages] = useState<RoomMessage[]>([]);
@@ -310,17 +299,6 @@ export function VoiceRoomView({
     },
     [],
   );
-
-  const roomRedPackets = useMemo(
-    () => sharedRedPackets.filter((rp) => rp.scope === 'room' && rp.targetId === room.roomId && rp.remainingShares > 0),
-    [sharedRedPackets, room.roomId],
-  );
-  const [redPacketModalOpen, setRedPacketModalOpen] = useState(false);
-  const [rpTotalCoins, setRpTotalCoins] = useState(1000);
-  const [rpTotalShares, setRpTotalShares] = useState(5);
-  const [rpMessage, setRpMessage] = useState('Luck for the whole room!');
-  const [rpSubmitting, setRpSubmitting] = useState(false);
-  const [claimingPacketId, setClaimingPacketId] = useState<string | null>(null);
 
   // Room Customization & Settings State
   const [currentTitle, setCurrentTitle] = useState(room.title);
@@ -406,7 +384,6 @@ export function VoiceRoomView({
   const [roomAnnouncement, setRoomAnnouncement] = useState('');
   const [highQualityMode, setHighQualityMode] = useState(true);
   const [banPhotoChat, setBanPhotoChat] = useState(false);
-  const [banRedPacket, setBanRedPacket] = useState(false);
   const [passwordEnabled, setPasswordEnabled] = useState(false);
   const [roomPassword, setRoomPassword] = useState('');
   const [manageEvent, setManageEvent] = useState(true);
@@ -787,13 +764,25 @@ export function VoiceRoomView({
         map.set(s.userId, { uid: s.userId, label: `Seat ${s.seatIndex} · ${s.displayName}` });
       }
     }
+    for (const p of roomState.participants) {
+      if (p.userId !== user.uid && !map.has(p.userId)) {
+        map.set(p.userId, { uid: p.userId, label: p.displayName });
+      }
+    }
+    if (room.hostUid && room.hostUid !== user.uid && !map.has(room.hostUid)) {
+      map.set(room.hostUid, { uid: room.hostUid, label: `Host · ${room.hostName}` });
+    }
     return Array.from(map.values());
-  }, [roomState.seats, user.uid, user.displayName]);
+  }, [roomState.seats, roomState.participants, room.hostUid, room.hostName, user.uid, user.displayName]);
 
   const selectedRecipientName =
     recipientUid === user.uid
       ? user.displayName
-      : roomState.seats.find((s) => s.userId === recipientUid)?.displayName || 'Speaker';
+      : roomState.seats.find((s) => s.userId === recipientUid)?.displayName ||
+        roomState.participants.find((p) => p.userId === recipientUid)?.displayName ||
+        (recipientUid === room.hostUid ? room.hostName : undefined) ||
+        profileMap.get(recipientUid)?.displayName ||
+        'Speaker';
 
   const selectedRecipientAvatar = useMemo(() => {
     if (recipientUid === user.uid) return customAvatarUrl || user.photoURL || null;
@@ -2507,62 +2496,6 @@ export function VoiceRoomView({
         </div>
       </div>
 
-      {/* LIVE SHARED ROOM RED PACKETS */}
-      {!banRedPacket && roomRedPackets.length > 0 && (
-        <div className="relative z-10 px-3 sm:px-6 pb-1 flex justify-center shrink-0">
-          <div className="w-full max-w-md flex gap-2 overflow-x-auto pb-0.5">
-            {roomRedPackets.map((rp) => {
-              const alreadyClaimed = rp.claimedByUids.includes(user.uid);
-              return (
-                <div
-                  key={rp.packetId}
-                  className="shrink-0 flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-gradient-to-r from-[#B91C1C]/92 via-[#DC2626]/92 to-[#991B1B]/92 border border-[#FDE047]/65 shadow-[0_6px_18px_rgba(185,28,28,0.45)] backdrop-blur-md"
-                >
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-b from-[#FEF08A] to-[#F59E0B] flex items-center justify-center text-[#7F1D1D] font-black text-sm shrink-0">
-                    🧧
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-[11px] font-extrabold text-[#FEF9C3] leading-tight truncate max-w-[140px]">
-                      {rp.senderName} · {rp.remainingShares}/{rp.totalShares} left
-                    </p>
-                    <p className="text-[10px] text-[#FECACA] truncate max-w-[150px]">{rp.message}</p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={alreadyClaimed || claimingPacketId === rp.packetId || !onClaimRedPacket}
-                    onClick={async () => {
-                      if (!onClaimRedPacket) return;
-                      setClaimingPacketId(rp.packetId);
-                      try {
-                        const res = await onClaimRedPacket(rp.packetId);
-                        if (res.success) {
-                          showNotice(`🧧 Claimed +${(res.coinsClaimed || 0).toLocaleString()} Lio Coins!`);
-                        } else {
-                          showNotice(res.error || 'Could not claim red packet.');
-                        }
-                      } finally {
-                        setClaimingPacketId(null);
-                      }
-                    }}
-                    className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider cursor-pointer shrink-0 transition ${
-                      alreadyClaimed
-                        ? 'bg-black/30 text-[#FECACA] cursor-default'
-                        : 'bg-[#FDE047] hover:bg-[#FEF08A] text-[#7F1D1D] shadow-md'
-                    }`}
-                  >
-                    {alreadyClaimed
-                      ? 'Claimed'
-                      : claimingPacketId === rp.packetId
-                        ? '...'
-                        : 'Open'}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {/* LIVE ON-SCREEN CHAT STREAM */}
       <section className="relative z-10 flex-1 min-h-[120px] flex flex-col justify-start overflow-hidden px-3 sm:px-6 pb-1.5 pt-1">
         {!chatOff && messages.length > 0 && (
@@ -2689,8 +2622,16 @@ export function VoiceRoomView({
                       ) : (
                         <ShieldCheck className="w-3 h-3 text-[#60A5FA] shrink-0" />
                       )}
-                      <span
-                        className={`font-bold shrink-0 ${
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProfileTarget({
+                            uid: m.senderUid,
+                            displayName: m.senderName,
+                            photoURL: senderProf?.photoURL,
+                          })
+                        }
+                        className={`font-bold shrink-0 cursor-pointer hover:underline ${
                           senderVipLevel >= 11
                             ? 'text-[#FEF08A]'
                             : senderVipLevel >= 7
@@ -2701,7 +2642,7 @@ export function VoiceRoomView({
                         }`}
                       >
                         {m.senderName}
-                      </span>
+                      </button>
                       {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
                       {isOwnerBadgeUser(m.senderUid) && (
                         <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
@@ -3328,23 +3269,6 @@ export function VoiceRoomView({
                   <ShieldCheck className="w-6 h-6" strokeWidth={1.6} />
                   <span className="text-[11px] font-medium leading-tight">Room Admins</span>
                 </button>
-
-                {/* 9. Send Red Packet */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRoomMenuOpen(false);
-                    if (banRedPacket) {
-                      showNotice('Red Packets are currently disabled by the host.');
-                      return;
-                    }
-                    setRedPacketModalOpen(true);
-                  }}
-                  className="flex flex-col items-center gap-1.5 text-[#FCA5A5] hover:text-[#FDE047] cursor-pointer"
-                >
-                  <span className="text-2xl leading-none">🧧</span>
-                  <span className="text-[11px] font-medium leading-tight">Red Packet</span>
-                </button>
               </div>
             </div>
           </div>
@@ -3508,7 +3432,7 @@ export function VoiceRoomView({
               </button>
             </div>
 
-            {/* Group 3: High Quality Mode, Ban Text Chatting, Ban Photo Chatting, Ban Red Packet */}
+            {/* Group 3: High Quality Mode, Ban Text Chatting, Ban Photo Chatting */}
             <div className="bg-white mt-2.5 divide-y divide-black/[0.06]">
               {[
                 {
@@ -3536,15 +3460,6 @@ export function VoiceRoomView({
                     const next = !banPhotoChat;
                     setBanPhotoChat(next);
                     showNotice(next ? 'Photo chatting banned' : 'Photo chatting allowed');
-                  },
-                },
-                {
-                  label: 'Ban Red Packet',
-                  value: banRedPacket,
-                  onToggle: () => {
-                    const next = !banRedPacket;
-                    setBanRedPacket(next);
-                    showNotice(next ? 'Red Packet disabled' : 'Red Packet enabled');
                   },
                 },
               ].map((row) => (
@@ -4242,6 +4157,20 @@ export function VoiceRoomView({
                     <ArrowUpCircle className="w-4 h-4" />
                     Lift Up
                   </button>
+
+                  {!selectedSeatOccupant && !selectedSeatLocked && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        claimSeat(selectedSeatIndex);
+                        setSelectedSeatIndex(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#22C55E]/22 hover:bg-[#22C55E]/32 border border-[#22C55E]/45 text-[#86EFAC] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Mic className="w-4 h-4" />
+                      Sit Here
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -5198,7 +5127,18 @@ export function VoiceRoomView({
                 <div className="mt-4 flex items-center gap-2">
                   <div className="flex-1 flex items-start gap-3 overflow-x-auto no-scrollbar py-1">
                     {/* Owner Card */}
-                    <div className="flex flex-col items-center gap-1 w-14 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRoomInfoOpen(false);
+                        setProfileTarget({
+                          uid: room.hostUid,
+                          displayName: ownerDisplayName,
+                          photoURL: ownerPhoto,
+                        });
+                      }}
+                      className="flex flex-col items-center gap-1 w-14 shrink-0 cursor-pointer hover:opacity-85"
+                    >
                       <div className="w-12 h-12 rounded-full bg-[#2A1D34] overflow-hidden flex items-center justify-center text-white font-bold text-sm border border-black/10">
                         {ownerPhoto ? (
                           <img
@@ -5217,11 +5157,23 @@ export function VoiceRoomView({
                       <span className="px-1.5 py-[1px] rounded-md bg-[#FEF3C7] text-[#B45309] text-[9px] font-bold">
                         Owner
                       </span>
-                    </div>
+                    </button>
 
                     {/* Room Admins Cards */}
                     {roomAdmins.map((adm) => (
-                      <div key={adm.uid} className="flex flex-col items-center gap-1 w-14 shrink-0">
+                      <button
+                        key={adm.uid}
+                        type="button"
+                        onClick={() => {
+                          setRoomInfoOpen(false);
+                          setProfileTarget({
+                            uid: adm.uid,
+                            displayName: adm.displayName,
+                            photoURL: adm.photoURL,
+                          });
+                        }}
+                        className="flex flex-col items-center gap-1 w-14 shrink-0 cursor-pointer hover:opacity-85"
+                      >
                         <div className="w-12 h-12 rounded-full bg-[#1E293B] overflow-hidden flex items-center justify-center text-white font-bold text-sm border border-black/10">
                           {adm.photoURL ? (
                             <img
@@ -5240,7 +5192,7 @@ export function VoiceRoomView({
                         <span className="px-1.5 py-[1px] rounded-md bg-[#E0F2FE] text-[#0284C7] text-[9px] font-bold">
                           Admin
                         </span>
-                      </div>
+                      </button>
                     ))}
                   </div>
 
@@ -5681,6 +5633,14 @@ export function VoiceRoomView({
               onSelectRoom?.(targetRoom);
             }
           }}
+          onOpenOwnMainProfile={
+            onOpenOwnMainProfile
+              ? () => {
+                  onMinimize?.();
+                  onOpenOwnMainProfile();
+                }
+              : undefined
+          }
           onClose={() => setProfileTarget(null)}
           onSendGift={(member) => {
             setRecipientUid(member.uid);
@@ -5698,122 +5658,6 @@ export function VoiceRoomView({
           }}
           onToast={showNotice}
         />
-      )}
-
-      {/* DROP SHARED ROOM RED PACKET MODAL */}
-      {redPacketModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setRedPacketModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-sm rounded-3xl bg-gradient-to-b from-[#991B1B] via-[#7F1D1D] to-[#450A0A] border border-[#FDE047]/60 p-5 shadow-2xl text-white"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <span className="text-2xl">🧧</span>
-                <div>
-                  <h3 className="text-base font-black text-[#FEF08A]">Room Red Packet</h3>
-                  <p className="text-[11px] text-[#FECACA]">Every member in this room can claim a share</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRedPacketModalOpen(false)}
-                className="w-8 h-8 rounded-full bg-black/30 flex items-center justify-center text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Total Coins</label>
-                <div className="mt-1.5 grid grid-cols-4 gap-1.5">
-                  {[500, 1000, 5000, 10000].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setRpTotalCoins(amt)}
-                      className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
-                        rpTotalCoins === amt
-                          ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
-                          : 'bg-black/25 text-white border-white/15 hover:bg-black/35'
-                      }`}
-                    >
-                      {amt >= 1000 ? `${amt / 1000}K` : amt}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Shares (People)</label>
-                <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-                  {[3, 5, 10].map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      onClick={() => setRpTotalShares(cnt)}
-                      className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
-                        rpTotalShares === cnt
-                          ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
-                          : 'bg-black/25 text-white border-white/15 hover:bg-black/35'
-                      }`}
-                    >
-                      {cnt} Shares
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Message</label>
-                <input
-                  value={rpMessage}
-                  onChange={(e) => setRpMessage(e.target.value)}
-                  maxLength={60}
-                  className="mt-1.5 w-full rounded-xl bg-black/30 border border-white/20 px-3 py-2 text-xs text-white placeholder-white/50 focus:outline-none focus:border-[#FDE047]"
-                  placeholder="Good luck everyone!"
-                />
-              </div>
-
-              <button
-                type="button"
-                disabled={rpSubmitting || user.coins < rpTotalCoins || !onCreateRedPacket}
-                onClick={async () => {
-                  if (!onCreateRedPacket) return;
-                  setRpSubmitting(true);
-                  try {
-                    const res = await onCreateRedPacket({
-                      scope: 'room',
-                      targetId: room.roomId,
-                      totalCoins: rpTotalCoins,
-                      totalShares: rpTotalShares,
-                      message: rpMessage.trim() || 'Luck for the whole room!',
-                    });
-                    if (res.success) {
-                      setRedPacketModalOpen(false);
-                      showNotice(`🧧 Dropped ${rpTotalCoins.toLocaleString()} Coin Red Packet (${rpTotalShares} shares)!`);
-                    } else {
-                      showNotice(res.error || 'Could not send red packet.');
-                    }
-                  } finally {
-                    setRpSubmitting(false);
-                  }
-                }}
-                className="w-full py-2.5 rounded-2xl bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-[#7F1D1D] font-black text-sm shadow-lg cursor-pointer disabled:opacity-50"
-              >
-                {user.coins < rpTotalCoins
-                  ? 'Not enough Lio Coins'
-                  : rpSubmitting
-                    ? 'Sending...'
-                    : `Send ${rpTotalCoins.toLocaleString()} Coins`}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

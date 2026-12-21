@@ -384,9 +384,15 @@ export async function createVoiceRoom(
   tx: WalletTransaction | null;
 }> {
   const shouldCharge = options?.chargeCoins !== false;
-  if (shouldCharge && host.coins < ROOM_CREATION_COST) {
+  const hostRef = doc(db, 'users', host.uid);
+  const hostSnap = await getDoc(hostRef);
+  const liveCoins = hostSnap.exists()
+    ? Number((hostSnap.data() as Record<string, unknown>).coins ?? host.coins)
+    : host.coins;
+
+  if (shouldCharge && liveCoins < ROOM_CREATION_COST) {
     throw new Error(
-      `Room banane ke liye ${ROOM_CREATION_COST.toLocaleString()} Lio Coin chahiye (aapke paas ${host.coins.toLocaleString()} hai).`,
+      `Room banane ke liye ${ROOM_CREATION_COST.toLocaleString()} Lio Coin chahiye (aapke paas ${liveCoins.toLocaleString()} hai).`,
     );
   }
 
@@ -413,7 +419,7 @@ export async function createVoiceRoom(
     payload.hostPhoto = clampStr(host.photoURL, 400);
   }
 
-  const newCoins = shouldCharge ? host.coins - ROOM_CREATION_COST : host.coins;
+  const newCoins = shouldCharge ? liveCoins - ROOM_CREATION_COST : liveCoins;
   const txId = shouldCharge ? makeSafeId('tx') : '';
   const txTitle = clampStr(`Created Room: ${title}`, 80);
 
@@ -421,7 +427,7 @@ export async function createVoiceRoom(
     const batch = writeBatch(db);
     batch.set(doc(db, 'rooms', roomId), payload);
     if (shouldCharge) {
-      batch.update(doc(db, 'users', host.uid), {
+      batch.update(hostRef, {
         coins: newCoins,
         updatedAt: serverTimestamp(),
       });
@@ -955,7 +961,7 @@ export async function sendFamilyCoinGift(params: {
   tx: WalletTransaction;
 }> {
   const qty = Math.max(1, Math.min(10, Math.floor(params.quantity)));
-  const coinCost = Math.max(1, Math.min(2000000, Math.floor(params.coinCost)));
+  const coinCost = Math.max(1, Math.min(10000000, Math.floor(params.coinCost)));
   // Strictly enforce 5:1 ratio (500 coins = 100 charm, 4000 coins = 800 charm)
   const charmAwarded = Math.max(1, Math.floor(coinCost / 5));
 
@@ -1146,7 +1152,7 @@ export function claimLuckyGiftReward(
       }
 
       const currentCoins = Number(uData.coins || 0);
-      const newCoins = Math.min(50000000, currentCoins + rewardCoins);
+      const newCoins = Math.min(100000000000, currentCoins + rewardCoins);
       const txId = `luck_${safeGiftId}`.slice(0, 80);
       const luckLabel = luckPct >= 200 ? 'Double 200%' : `${luckPct}% Luck`;
       const txTitle = clampStr(
@@ -1449,27 +1455,55 @@ export async function purchaseShopItemWithLioCoin(
   price: number,
   bonusCharm = 0,
 ): Promise<{ newCoins: number; newCharm: number; newLevel: number; tx: WalletTransaction }> {
-  if (user.coins < price) {
+  const userRef = doc(db, 'users', user.uid);
+  const userSnap = await getDoc(userRef);
+  const serverData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : {};
+  const liveCoins = userSnap.exists() ? Number(serverData.coins ?? user.coins) : user.coins;
+  const liveCharm = userSnap.exists() ? Number(serverData.charmPoints ?? user.charmPoints) : user.charmPoints;
+
+  if (liveCoins < price) {
     throw new Error(`Need ${price.toLocaleString()} Lio Coin to buy this item.`);
   }
-  const newCoins = Math.max(0, user.coins - price);
-  const newCharm = user.charmPoints + bonusCharm;
+  const newCoins = Math.max(0, liveCoins - price);
+  const newCharm = liveCharm + bonusCharm;
   const newLevel = getCharmLevel(newCharm);
+  const dailyCharm =
+    bonusCharm > 0
+      ? buildDailyCharmRollover(
+          {
+            charmDateKey:
+              typeof serverData.charmDateKey === 'string'
+                ? serverData.charmDateKey
+                : user.charmDateKey,
+            dailyCharmPoints:
+              typeof serverData.dailyCharmPoints === 'number'
+                ? serverData.dailyCharmPoints
+                : user.dailyCharmPoints,
+            yesterdayCharmPoints:
+              typeof serverData.yesterdayCharmPoints === 'number'
+                ? serverData.yesterdayCharmPoints
+                : user.yesterdayCharmPoints,
+          },
+          bonusCharm,
+        )
+      : {};
   const txId = makeSafeId('shop');
   const title = clampStr(`Shop: ${itemTitle}`, 80);
 
   try {
     const batch = writeBatch(db);
-    batch.update(doc(db, 'users', user.uid), {
+    batch.update(userRef, {
       coins: newCoins,
       charmPoints: newCharm,
       charmLevel: newLevel,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     if (bonusCharm > 0) {
       batch.update(doc(db, 'publicProfiles', user.uid), {
         charmPoints: newCharm,
         charmLevel: newLevel,
+        ...dailyCharm,
         updatedAt: serverTimestamp(),
       });
     }
@@ -1566,12 +1600,24 @@ export async function fetchCharmLeaderboard(): Promise<PublicProfile[]> {
       collection(db, 'publicProfiles'),
       where('charmPoints', '>=', 0),
       orderBy('charmPoints', 'desc'),
-      limit(25),
+      limit(100),
     );
     const snap = await getDocs(q);
     return snap.docs.map((d) => mapPublicProfile(d.data() as Record<string, unknown>));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'publicProfiles');
+  }
+}
+
+export async function fetchPublicProfileByUid(uid: string): Promise<PublicProfile | null> {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'publicProfiles', safeUid));
+    if (!snap.exists()) return null;
+    return mapPublicProfile(snap.data() as Record<string, unknown>);
+  } catch {
+    return null;
   }
 }
 
@@ -2031,23 +2077,23 @@ export async function ensureOwnerBonus50m(
 }
 
 // One-time idempotent fresh reset for Super Admin Owner (manishroy11210@gmail.com):
-// Charm = 1,000, VIP = 1, Owned Rooms = Lv.1 (charmTotal = 0)
-export async function ensureOwnerFreshResetV1(
+// Charm = 0, VIP = 1, Owned Rooms = Lv.1 (charmTotal = 0)
+export async function ensureOwnerFreshResetV2(
   fbUser: User,
   account: UserAccount,
 ): Promise<{ resetDone: boolean; account: UserAccount }> {
   if (!isSuperAdminUser(fbUser)) {
     return { resetDone: false, account };
   }
-  const txId = 'owner_fresh_reset_v1';
+  const txId = 'owner_fresh_reset_v2';
   const txRef = doc(db, 'users', fbUser.uid, 'transactions', txId);
   try {
     const snap = await getDoc(txRef);
     if (snap.exists()) {
       return { resetDone: false, account };
     }
-    const targetCharm = 1000;
-    const targetLevel = getCharmLevel(targetCharm);
+    const targetCharm = 0;
+    const targetLevel = 1;
     const today = getTodayDateKey();
 
     const batch = writeBatch(db);
@@ -2088,7 +2134,7 @@ export async function ensureOwnerFreshResetV1(
       txId,
       uid: fbUser.uid,
       type: 'admin_adjust',
-      title: 'Fresh Account Reset (Charm 1,000 · VIP 1 · Room Lv.1)',
+      title: 'Fresh Account Reset (Charm 0 · VIP 1 · Room Lv.1)',
       coinDelta: 0,
       charmDelta: 0,
       createdAt: serverTimestamp(),
@@ -2889,7 +2935,7 @@ export function subscribeToLeaderboard(
     collection(db, 'publicProfiles'),
     where('charmPoints', '>=', 0),
     orderBy('charmPoints', 'desc'),
-    limit(25),
+    limit(100),
   );
   return onSnapshot(
     q,

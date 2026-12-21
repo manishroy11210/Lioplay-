@@ -44,6 +44,7 @@ interface RankingViewProps {
   onOpenFamily: () => void;
   onOpenPartner?: () => void;
   onSelectRoom: (room: VoiceRoom) => void;
+  onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
 }
 
 interface CategoryTheme {
@@ -733,6 +734,7 @@ export function RankingView({
   onOpenFamily,
   onOpenPartner,
   onSelectRoom,
+  onOpenUserProfile,
 }: RankingViewProps) {
   const [category, setCategory] = useState<RankingCategory>(initialCategory);
 
@@ -789,12 +791,13 @@ export function RankingView({
         return (b.charmPoints || 0) - (a.charmPoints || 0);
       });
 
-      const showOnlyWithDaily =
-        (activePeriod === 'Today' || activePeriod === 'Yesterday') &&
-        sorted.some((p) => getScore(p) > 0);
-      const finalRows = showOnlyWithDaily ? sorted.filter((p) => getScore(p) > 0) : sorted;
+      const finalRows = sorted.filter((p) => getScore(p) > 0);
 
-      return finalRows.map((p, idx) => ({
+      const celebrityFiltered = activePeriod === 'Celebrity'
+        ? finalRows.filter((p) => (p.celebrityDates?.length || 0) > 0)
+        : finalRows;
+
+      return celebrityFiltered.map((p, idx) => ({
         id: p.uid,
         name: p.displayName,
         scoreValue: getScore(p),
@@ -1099,9 +1102,20 @@ export function RankingView({
                         ? 'text-[#FCA5A5]'
                         : 'text-[#FDBA74]';
                   return (
-                    <div key={item.id} className="flex flex-col items-center text-center">
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        onOpenUserProfile?.({
+                          uid: item.id,
+                          displayName: item.name,
+                          photoURL: item.photoURL,
+                        })
+                      }
+                      className="flex flex-col items-center text-center cursor-pointer group focus:outline-none"
+                    >
                       {/* Ornate Golden Curved Square Frame with bottom diamond crest */}
-                      <div className="relative w-full aspect-square rounded-[14px] p-[2.5px] bg-gradient-to-b from-[#FEF08A] via-[#D97706] to-[#FDE68A] shadow-[0_6px_18px_rgba(0,0,0,0.45),0_0_14px_rgba(251,191,36,0.25)]">
+                      <div className="relative w-full aspect-square rounded-[14px] p-[2.5px] bg-gradient-to-b from-[#FEF08A] via-[#D97706] to-[#FDE68A] shadow-[0_6px_18px_rgba(0,0,0,0.45),0_0_14px_rgba(251,191,36,0.25)] group-hover:scale-[1.03] transition-transform">
                         <div className="relative w-full h-full rounded-[11.5px] overflow-hidden bg-[#1E0E38]">
                           {item.photoURL ? (
                             <img
@@ -1148,7 +1162,7 @@ export function RankingView({
                       <p className="text-[11px] font-semibold text-white/75 tabular-nums leading-tight mt-0.5">
                         {item.celebrityDateLabel || formatShortDayMonth(-idx)}
                       </p>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1163,19 +1177,52 @@ export function RankingView({
                   rank={2}
                   entry={top3[1]}
                   category={category}
-                  onClick={top3[1]?.roomRef ? () => onSelectRoom(top3[1].roomRef!) : undefined}
+                  onClick={
+                    top3[1]?.roomRef
+                      ? () => onSelectRoom(top3[1].roomRef!)
+                      : top3[1] && !top3[1].isLocked && (category === 'popularity' || category === 'vip') && onOpenUserProfile
+                        ? () =>
+                            onOpenUserProfile({
+                              uid: top3[1].id,
+                              displayName: top3[1].name,
+                              photoURL: top3[1].photoURL,
+                            })
+                        : undefined
+                  }
                 />
                 <PodiumRibbonCard
                   rank={1}
                   entry={top3[0]}
                   category={category}
-                  onClick={top3[0]?.roomRef ? () => onSelectRoom(top3[0].roomRef!) : undefined}
+                  onClick={
+                    top3[0]?.roomRef
+                      ? () => onSelectRoom(top3[0].roomRef!)
+                      : top3[0] && !top3[0].isLocked && (category === 'popularity' || category === 'vip') && onOpenUserProfile
+                        ? () =>
+                            onOpenUserProfile({
+                              uid: top3[0].id,
+                              displayName: top3[0].name,
+                              photoURL: top3[0].photoURL,
+                            })
+                        : undefined
+                  }
                 />
                 <PodiumRibbonCard
                   rank={3}
                   entry={top3[2]}
                   category={category}
-                  onClick={top3[2]?.roomRef ? () => onSelectRoom(top3[2].roomRef!) : undefined}
+                  onClick={
+                    top3[2]?.roomRef
+                      ? () => onSelectRoom(top3[2].roomRef!)
+                      : top3[2] && !top3[2].isLocked && (category === 'popularity' || category === 'vip') && onOpenUserProfile
+                        ? () =>
+                            onOpenUserProfile({
+                              uid: top3[2].id,
+                              displayName: top3[2].name,
+                              photoURL: top3[2].photoURL,
+                            })
+                        : undefined
+                  }
                 />
               </div>
             </section>
@@ -1241,13 +1288,30 @@ export function RankingView({
               <div className="divide-y divide-white/[0.06]">
                 {rest.map((item, idx) => {
                   const isDual = category === 'couple' || category === 'bff';
+                  const canOpenUser =
+                    !item.roomRef &&
+                    !item.isLocked &&
+                    (category === 'popularity' || category === 'vip') &&
+                    Boolean(onOpenUserProfile);
                   return (
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => item.roomRef && onSelectRoom(item.roomRef)}
+                      onClick={() => {
+                        if (item.roomRef) {
+                          onSelectRoom(item.roomRef);
+                        } else if (canOpenUser && onOpenUserProfile) {
+                          onOpenUserProfile({
+                            uid: item.id,
+                            displayName: item.name,
+                            photoURL: item.photoURL,
+                          });
+                        }
+                      }}
                       className={`w-full py-3 flex items-center justify-between gap-3 text-left transition-colors ${
-                        item.roomRef ? 'hover:bg-white/[0.04] cursor-pointer' : 'cursor-default'
+                        item.roomRef || canOpenUser
+                          ? 'hover:bg-white/[0.04] cursor-pointer'
+                          : 'cursor-default'
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">

@@ -241,7 +241,19 @@ export const FAMILY_DAILY_COSTS = [
   { category: 'Family Voice Room (Lv 9–12)', cost: '2,000 / day' },
 ];
 
-export const FAMILY_TITLE_OPTIONS = ['Big Boss', 'Game Master', 'Prince', 'Princess'];
+export interface FamilyTitleInfo {
+  title: string;
+  minWeeklyActiveness: number;
+  emoji: string;
+}
+
+export const FAMILY_TITLE_OPTIONS: FamilyTitleInfo[] = [
+  { title: 'Royal King', minWeeklyActiveness: 500000, emoji: '👑' },
+  { title: 'Apex Sovereign', minWeeklyActiveness: 300000, emoji: '⚜️' },
+  { title: 'Star Crown', minWeeklyActiveness: 150000, emoji: '🌟' },
+  { title: 'Elite Vanguard', minWeeklyActiveness: 75000, emoji: '🛡️' },
+  { title: 'Golden Guardian', minWeeklyActiveness: 25000, emoji: '🏆' },
+];
 
 export interface RivalFamily {
   id: string;

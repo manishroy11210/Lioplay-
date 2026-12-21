@@ -569,7 +569,6 @@ async function startServer() {
         if (seatIndex === 10 && !room.sideSeatEnabled) return;
         if (room.hostUid) {
           const isRoomOwner = sender.userId === room.hostUid;
-          if (isRoomOwner && seatIndex > 0) return;
           if (!isRoomOwner && seatIndex === 0) return;
         }
         if (room.lockedSeats.has(seatIndex)) return;

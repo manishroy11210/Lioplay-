@@ -31,6 +31,7 @@ interface HomeLobbyProps {
   onOpenTasks: () => void;
   onOpenVip: () => void;
   onClaimDaily: () => Promise<void>;
+  onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
 }
 
 const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
@@ -49,6 +50,7 @@ export function HomeLobby({
   onOpenTasks,
   onOpenVip,
   onClaimDaily: _onClaimDaily,
+  onOpenUserProfile,
 }: HomeLobbyProps) {
   const [onlineFriendsOpen, setOnlineFriendsOpen] = useState(false);
   const [friendSearch, setFriendSearch] = useState('');
@@ -387,7 +389,20 @@ export function HomeLobby({
                     key={friend.uid}
                     className="rounded-2xl bg-[#1A1218] border border-white/6 p-3 flex items-center justify-between gap-3 hover:bg-[#251A22] transition-colors"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenUserProfile) {
+                          setOnlineFriendsOpen(false);
+                          onOpenUserProfile({
+                            uid: friend.uid,
+                            displayName: friend.displayName,
+                            photoURL: friend.photoURL,
+                          });
+                        }
+                      }}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
+                    >
                       <div className="relative w-10 h-10 rounded-full bg-[#2F2129] flex items-center justify-center overflow-hidden shrink-0 ring-1 ring-white/10">
                         {friend.photoURL ? (
                           <img
@@ -420,7 +435,7 @@ export function HomeLobby({
                           )}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="shrink-0">
                       {friend.activeRoom ? (

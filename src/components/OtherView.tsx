@@ -13,25 +13,52 @@ import {
 } from 'lucide-react';
 import type { MomentPost, SocialStoreData } from '../lib/socialStore';
 import type { UserExtras } from '../lib/shopCatalog';
-import type { PublicProfile, UserAccount, VoiceRoom } from '../types';
+import type { GiftRecord, PublicFamily, PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { FamilyView } from './FamilyView';
 import { SocialExtrasView } from './SocialExtrasView';
 
 interface OtherViewProps {
   user: UserAccount | null;
   leaderboard: PublicProfile[];
+  remoteFamilies?: PublicFamily[];
   rooms: VoiceRoom[];
+  liveRoomUsers?: Record<string, string[]>;
+  appOwnerUids?: Set<string>;
+  giftsSent?: GiftRecord[];
+  giftsReceived?: GiftRecord[];
   social: SocialStoreData;
   extras?: UserExtras;
   onUpdateExtras?: (updater: (prev: UserExtras) => UserExtras) => void;
+  onUpdateProfile?: (displayName: string, bio: string) => Promise<void>;
+  onUpdatePhoto?: (url: string) => Promise<void> | void;
+  onUpdateBackground?: (url: string | null) => void;
   onSignIn: () => void;
   onUpdateSocial: (updater: (prev: SocialStoreData) => SocialStoreData) => void;
   onSpendCoins: (title: string, price: number, bonusCharm?: number) => Promise<void>;
+  onSendFamilyCoinGift?: (params: {
+    giftId: string;
+    giftName: string;
+    quantity: number;
+    coinCost: number;
+    charmAwarded: number;
+    recipientUid: string;
+    recipientName: string;
+  }) => Promise<{ receiverRewardCoins: number; receiverLuckPct: number }>;
   onAwardCoins?: (title: string, coinDelta: number, charmDelta?: number) => Promise<void> | void;
+  onStealRemoteFamily?: (targetFamilyId: string, hasBarrier: boolean, stolenAmt: number) => Promise<void> | void;
+  onJoinFamily?: (fam: PublicFamily) => Promise<void> | void;
+  onLeaveFamily?: () => Promise<void> | void;
+  onContributeActivity?: (deltas: {
+    activenessDelta?: number;
+    weeklyDelta?: number;
+    growthDelta?: number;
+    treasuryDelta?: number;
+  }) => Promise<void> | void;
   onOpenWallet?: () => void;
   onOpenRooms: () => void;
   onSelectRoom: (room: VoiceRoom) => void;
   onOpenFamilyRanking?: () => void;
+  onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onToast: (msg: string) => void;
   initialSection?: 'moments' | 'family' | 'church';
 }
@@ -77,18 +104,32 @@ const STARTER_MOMENTS: MomentPost[] = [
 export function OtherView({
   user,
   leaderboard,
+  remoteFamilies = [],
   rooms,
+  liveRoomUsers = {},
+  appOwnerUids,
+  giftsSent = [],
+  giftsReceived = [],
   social,
   extras,
   onUpdateExtras,
+  onUpdateProfile,
+  onUpdatePhoto,
+  onUpdateBackground,
   onSignIn,
   onUpdateSocial,
   onSpendCoins,
+  onSendFamilyCoinGift,
   onAwardCoins,
+  onStealRemoteFamily,
+  onJoinFamily,
+  onLeaveFamily,
+  onContributeActivity,
   onOpenWallet,
   onOpenRooms,
   onSelectRoom,
   onOpenFamilyRanking,
+  onOpenUserProfile,
   onToast,
   initialSection = 'moments',
 }: OtherViewProps) {
@@ -300,7 +341,19 @@ export function OtherView({
                   className="rounded-3xl bg-[#24191F] border border-white/6 p-4 sm:p-5 space-y-3 shadow-md hover:border-white/12 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenUserProfile && moment.authorUid && !moment.authorUid.includes('_')) {
+                          onOpenUserProfile({
+                            uid: moment.authorUid,
+                            displayName: moment.authorName,
+                            photoURL: moment.authorPhoto,
+                          });
+                        }
+                      }}
+                      className="flex items-center gap-3 min-w-0 text-left cursor-pointer hover:opacity-90"
+                    >
                       <div className="w-10 h-10 rounded-full bg-[#36252E] flex items-center justify-center overflow-hidden shrink-0 ring-1 ring-white/10">
                         {moment.authorPhoto ? (
                           <img
@@ -328,7 +381,7 @@ export function OtherView({
                           })}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
                     <span className="px-2.5 py-1 rounded-full bg-[#38BDF8]/15 border border-[#38BDF8]/30 text-[11px] font-semibold text-[#7DD3FC]">
                       {moment.mood}
@@ -377,14 +430,29 @@ export function OtherView({
         <FamilyView
           user={user}
           leaderboard={leaderboard}
+          remoteFamilies={remoteFamilies}
           social={social}
           extras={extras}
+          rooms={rooms}
+          liveRoomUsers={liveRoomUsers}
+          appOwnerUids={appOwnerUids}
+          giftsSent={giftsSent}
+          giftsReceived={giftsReceived}
           onBack={() => setSection('moments')}
           onSignIn={onSignIn}
           onUpdateSocial={onUpdateSocial}
           onUpdateExtras={onUpdateExtras}
+          onUpdateProfile={onUpdateProfile}
+          onUpdatePhoto={onUpdatePhoto}
+          onUpdateBackground={onUpdateBackground}
+          onSelectRoom={onSelectRoom}
           onSpendCoins={onSpendCoins}
+          onSendFamilyCoinGift={onSendFamilyCoinGift}
           onAwardCoins={onAwardCoins}
+          onStealRemoteFamily={onStealRemoteFamily}
+          onJoinFamily={onJoinFamily}
+          onLeaveFamily={onLeaveFamily}
+          onContributeActivity={onContributeActivity}
           onOpenWallet={onOpenWallet}
           onOpenRooms={onOpenRooms}
           onOpenFamilyRanking={onOpenFamilyRanking}

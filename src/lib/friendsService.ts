@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -10,7 +11,7 @@ import {
   updateDoc,
   where,
 } from '@firebase/firestore';
-import { format10DigitId } from './catalog';
+import { format10DigitId, getCharmLevel } from './catalog';
 import { db } from './firebase';
 import type { PublicProfile } from '../types';
 
@@ -196,4 +197,59 @@ export function findProfilesByQuery(
     if (p.displayName.toLowerCase().includes(q)) return true;
     return false;
   });
+}
+
+function parsePublicProfileDoc(id: string, data: Record<string, unknown>): PublicProfile {
+  const charmPoints = Number(data.charmPoints || 0);
+  return {
+    uid: String(data.uid || id),
+    displayName: String(data.displayName || 'Lio Member'),
+    photoURL: typeof data.photoURL === 'string' && data.photoURL ? data.photoURL : undefined,
+    charmPoints,
+    charmLevel: Number(data.charmLevel || getCharmLevel(charmPoints)),
+    charmDateKey: typeof data.charmDateKey === 'string' ? data.charmDateKey : undefined,
+    dailyCharmPoints: Number(data.dailyCharmPoints || 0),
+    yesterdayCharmPoints: Number(data.yesterdayCharmPoints || 0),
+    celebrityDates: Array.isArray(data.celebrityDates)
+      ? data.celebrityDates.filter((d): d is string => typeof d === 'string')
+      : undefined,
+    giftsSentCount: Number(data.giftsSentCount || 0),
+    giftsReceivedCount: Number(data.giftsReceivedCount || 0),
+    bio: typeof data.bio === 'string' ? data.bio : '',
+    familyId: typeof data.familyId === 'string' && data.familyId ? data.familyId : undefined,
+    familyTag: typeof data.familyTag === 'string' && data.familyTag ? data.familyTag : undefined,
+    familyName: typeof data.familyName === 'string' && data.familyName ? data.familyName : undefined,
+    familyLevel: typeof data.familyLevel === 'number' ? data.familyLevel : undefined,
+    familyWeeklyTag:
+      typeof data.familyWeeklyTag === 'string' && data.familyWeeklyTag ? data.familyWeeklyTag : undefined,
+    vipActive: Boolean(data.vipActive),
+    vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+  };
+}
+
+export async function searchPublicProfilesInDb(
+  rawQuery: string,
+  myUid?: string,
+): Promise<PublicProfile[]> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+  const results = new Map<string, PublicProfile>();
+  try {
+    const snap = await getDocs(query(collection(db, 'publicProfiles'), limit(150)));
+    for (const d of snap.docs) {
+      const parsed = parsePublicProfileDoc(d.id, d.data() as Record<string, unknown>);
+      results.set(parsed.uid, parsed);
+    }
+    const cleanUid = trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleanUid.length >= 6 && !results.has(cleanUid)) {
+      const exact = await getDoc(doc(db, 'publicProfiles', cleanUid));
+      if (exact.exists()) {
+        const parsed = parsePublicProfileDoc(exact.id, exact.data() as Record<string, unknown>);
+        results.set(parsed.uid, parsed);
+      }
+    }
+  } catch (err) {
+    console.warn('searchPublicProfilesInDb failed:', err);
+  }
+  return findProfilesByQuery(trimmed, Array.from(results.values()), myUid);
 }

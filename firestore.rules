@@ -10,13 +10,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && (
-        request.auth.token.email_verified == true
-        || request.auth.token.firebase.sign_in_provider in ['phone', 'facebook.com', 'twitter.com']
-      );
-    }
-
     function isSuperAdmin() {
       return isSignedIn()
         && request.auth.token.email_verified == true
@@ -88,10 +81,10 @@ service cloud.firestore {
         && isOptionalString(data, 'email', 160)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
         && isOptionalString(data, 'photoURL', 400)
-        && data.coins is number && data.coins >= 0 && data.coins <= 500000000
-        && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 100000000
+        && data.coins is number && data.coins >= 0 && data.coins <= 100000000000
+        && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000
         && data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100
-        && data.totalTopUpCoins is number && data.totalTopUpCoins >= 0 && data.totalTopUpCoins <= 500000000
+        && data.totalTopUpCoins is number && data.totalTopUpCoins >= 0 && data.totalTopUpCoins <= 100000000000
         && data.giftsSentCount is number && data.giftsSentCount >= 0 && data.giftsSentCount <= 10000000
         && data.giftsReceivedCount is number && data.giftsReceivedCount >= 0 && data.giftsReceivedCount <= 10000000
         && isOptionalBool(data, 'banned')
@@ -99,8 +92,8 @@ service cloud.firestore {
         && isOptionalTimestamp(data, 'lastFreeSpinAt')
         && (!('lastLuckyGiftId' in data) || isValidRoomId(data.lastLuckyGiftId))
         && isOptionalString(data, 'charmDateKey', 16)
-        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 100000000))
-        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 100000000))
+        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 1000000000))
+        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 1000000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -122,13 +115,13 @@ service cloud.firestore {
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
         && isOptionalString(data, 'photoURL', 400)
         && data.bio is string && data.bio.size() <= 140
-        && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 100000000
+        && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000
         && data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100
         && data.giftsSentCount is number && data.giftsSentCount >= 0 && data.giftsSentCount <= 10000000
         && data.giftsReceivedCount is number && data.giftsReceivedCount >= 0 && data.giftsReceivedCount <= 10000000
         && isOptionalString(data, 'charmDateKey', 16)
-        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 100000000))
-        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 100000000))
+        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 1000000000))
+        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 1000000000))
         && isOptionalString(data, 'familyId', 40)
         && isOptionalString(data, 'familyTag', 10)
         && isOptionalString(data, 'familyName', 40)
@@ -236,10 +229,10 @@ service cloud.firestore {
         && data.giftTypeId is string && data.giftTypeId.size() >= 1 && data.giftTypeId.size() <= 40
         && data.giftName is string && data.giftName.size() >= 1 && data.giftName.size() <= 50
         && data.quantity is number && data.quantity >= 1 && data.quantity <= 10
-        && data.coinCost is number && data.coinCost >= 1 && data.coinCost <= 2000000
-        && data.charmAwarded is number && data.charmAwarded >= 1 && data.charmAwarded <= 500000
+        && data.coinCost is number && data.coinCost >= 1 && data.coinCost <= 10000000
+        && data.charmAwarded is number && data.charmAwarded >= 1 && data.charmAwarded <= 10000000
         && (!('receiverLuckPct' in data) || (data.receiverLuckPct is number && data.receiverLuckPct >= 0 && data.receiverLuckPct <= 200))
-        && (!('receiverRewardCoins' in data) || (data.receiverRewardCoins is number && data.receiverRewardCoins >= 0 && data.receiverRewardCoins <= 4000000))
+        && (!('receiverRewardCoins' in data) || (data.receiverRewardCoins is number && data.receiverRewardCoins >= 0 && data.receiverRewardCoins <= 30000000))
         && isOptionalBool(data, 'rewardClaimed')
         && isOptionalTimestamp(data, 'claimedAt')
         && data.createdAt is timestamp;
@@ -257,8 +250,8 @@ service cloud.firestore {
         && data.uid is string && data.uid == userId
         && data.type in ['topup', 'gift_sent', 'gift_lucky', 'game_bet', 'game_win', 'daily_bonus', 'free_spin', 'admin_adjust']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
-        && data.coinDelta is number && data.coinDelta >= -100000000 && data.coinDelta <= 100000000
-        && data.charmDelta is number && data.charmDelta >= -1000000 && data.charmDelta <= 1000000
+        && data.coinDelta is number && data.coinDelta >= -1000000000 && data.coinDelta <= 1000000000
+        && data.charmDelta is number && data.charmDelta >= -100000000 && data.charmDelta <= 100000000
         && (!('amountInr' in data) || (data.amountInr is number && data.amountInr >= 0 && data.amountInr <= 100000))
         && isOptionalString(data, 'paymentMethod', 30)
         && data.createdAt is timestamp;
@@ -284,14 +277,14 @@ service cloud.firestore {
         && data.leaderUid is string && isValidId(data.leaderUid)
         && data.leaderName is string && data.leaderName.size() >= 1 && data.leaderName.size() <= 50
         && data.level is number && data.level >= 1 && data.level <= 12
-        && data.activeness is number && data.activeness >= 0 && data.activeness <= 100000000
-        && data.weeklyActiveness is number && data.weeklyActiveness >= 0 && data.weeklyActiveness <= 100000000
+        && data.activeness is number && data.activeness >= 0 && data.activeness <= 1000000000
+        && data.weeklyActiveness is number && data.weeklyActiveness >= 0 && data.weeklyActiveness <= 1000000000
         && isOptionalString(data, 'weekKey', 16)
         && isOptionalString(data, 'weeklyTierTag', 16)
         && (!('memberCount' in data) || (data.memberCount is number && data.memberCount >= 0 && data.memberCount <= 500))
-        && data.growthPoints is number && data.growthPoints >= 0 && data.growthPoints <= 100000000
-        && data.treasuryCoins is number && data.treasuryCoins >= 0 && data.treasuryCoins <= 100000000
-        && data.familyCoins is number && data.familyCoins >= 0 && data.familyCoins <= 100000000
+        && data.growthPoints is number && data.growthPoints >= 0 && data.growthPoints <= 1000000000
+        && data.treasuryCoins is number && data.treasuryCoins >= 0 && data.treasuryCoins <= 1000000000
+        && data.familyCoins is number && data.familyCoins >= 0 && data.familyCoins <= 1000000000
         && data.barrier is number && data.barrier >= 0 && data.barrier <= 100000
         && data.crestColorFrom is string && data.crestColorFrom.size() <= 20
         && data.crestColorTo is string && data.crestColorTo.size() <= 20
@@ -373,7 +366,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'coins', 'charmPoints', 'charmLevel', 'giftsSentCount', 'giftsReceivedCount', 'banned', 'updatedAt'
+            'coins', 'charmPoints', 'charmLevel', 'giftsSentCount', 'giftsReceivedCount', 'banned',
+            'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'
           ]))
           || (isOwner(userId) && (
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
@@ -447,7 +441,8 @@ service cloud.firestore {
             'celebrityDates', 'updatedAt'
           ]))
           || (isSignedIn() && userId != request.auth.uid
-              && incoming().giftsReceivedCount == existing().giftsReceivedCount + 1
+              && ((!('giftsReceivedCount' in existing()) && incoming().giftsReceivedCount == 1)
+                  || (existing().giftsReceivedCount is number && incoming().giftsReceivedCount == existing().giftsReceivedCount + 1))
               && incoming().diff(existing()).affectedKeys().hasOnly(['giftsReceivedCount', 'updatedAt']))
         );
       allow delete: if false;
@@ -459,7 +454,7 @@ service cloud.firestore {
       allow list: if resource.data.status == 'active'
         || (isAdmin() && resource.data.status in ['active', 'closed']);
       allow create: if isValidRoomId(roomId)
-        && isVerified()
+        && isSignedIn()
         && isValidVoiceRoom(incoming(), roomId)
         && incoming().hostUid == request.auth.uid
         && incoming().charmTotal == 0
@@ -481,7 +476,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'updatedAt']))
           || (existing().status == 'active'
             && incoming().charmTotal > existing().charmTotal
-            && incoming().charmTotal <= existing().charmTotal + 500000
+            && incoming().charmTotal <= existing().charmTotal + 10000000
             && incoming().diff(existing()).affectedKeys().hasOnly(['charmTotal', 'updatedAt']))
         );
       allow delete: if false;
@@ -507,14 +502,14 @@ service cloud.firestore {
         allow list: if isSignedIn() && resource.data.roomId == roomId;
         allow create: if isValidRoomId(roomId)
           && isValidId(adminUid)
-          && isVerified()
+          && isSignedIn()
           && isValidRoomAdmin(incoming(), roomId, adminUid)
           && incoming().createdAt == request.time
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
         allow update: if false;
         allow delete: if isValidRoomId(roomId)
           && isValidId(adminUid)
-          && isVerified()
+          && isSignedIn()
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
       }
     }
@@ -529,7 +524,7 @@ service cloud.firestore {
         || resource.data.recipientUid == request.auth.uid
       );
       allow create: if isValidRoomId(giftId)
-        && isVerified()
+        && isSignedIn()
         && isValidGiftRecord(incoming(), giftId)
         && incoming().createdAt == request.time
         && (incoming().roomId == 'family_chat' || exists(/databases/$(database)/documents/rooms/$(incoming().roomId)))
@@ -543,7 +538,7 @@ service cloud.firestore {
           || incoming().receiverLuckPct == 0)
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins >= incoming().coinCost;
       allow update: if isValidRoomId(giftId)
-        && isVerified()
+        && isSignedIn()
         && isValidGiftRecord(incoming(), giftId)
         && existing().recipientUid == request.auth.uid
         && existing().rewardClaimed == false
@@ -572,14 +567,14 @@ service cloud.firestore {
         || resource.data.uid == request.auth.uid
       );
       allow create: if isValidRoomId(ticketId)
-        && isVerified()
+        && isSignedIn()
         && isValidSupportTicket(incoming(), ticketId)
         && incoming().uid == request.auth.uid
         && incoming().status == 'pending'
         && !('adminReply' in incoming())
         && incoming().createdAt == request.time;
       allow update: if isValidRoomId(ticketId)
-        && isVerified()
+        && isSignedIn()
         && isAdmin()
         && isValidSupportTicket(incoming(), ticketId)
         && incoming().ticketId == existing().ticketId
@@ -597,7 +592,7 @@ service cloud.firestore {
       allow list: if isSignedIn()
         && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
       allow create: if isValidId(requestId)
-        && isVerified()
+        && isSignedIn()
         && incoming().keys().hasOnly([
           'requestId', 'fromUid', 'fromName', 'fromPhoto',
           'toUid', 'toName', 'toPhoto', 'status', 'createdAt', 'updatedAt'
@@ -615,7 +610,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(requestId)
-        && isVerified()
+        && isSignedIn()
         && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid)
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'fromName', 'fromPhoto', 'toName', 'toPhoto'])
         && incoming().status in ['pending', 'accepted', 'declined']
@@ -657,17 +652,17 @@ service cloud.firestore {
               ])
               && (!('memberCount' in incoming()) || incoming().memberCount <= 500)
               && incoming().activeness >= existing().activeness
-              && incoming().activeness <= existing().activeness + 500000
+              && incoming().activeness <= existing().activeness + 5000000
               && incoming().growthPoints >= existing().growthPoints
-              && incoming().growthPoints <= existing().growthPoints + 100000
+              && incoming().growthPoints <= existing().growthPoints + 1000000
               && incoming().treasuryCoins >= existing().treasuryCoins
-              && incoming().treasuryCoins <= existing().treasuryCoins + 2000000
+              && incoming().treasuryCoins <= existing().treasuryCoins + 50000000
               && (
-                incoming().weeklyActiveness <= existing().weeklyActiveness + 500000
-                || (('weekKey' in incoming()) && (!('weekKey' in existing()) || incoming().weekKey != existing().weekKey) && incoming().weeklyActiveness <= 500000)
+                incoming().weeklyActiveness <= existing().weeklyActiveness + 5000000
+                || (('weekKey' in incoming()) && (!('weekKey' in existing()) || incoming().weekKey != existing().weekKey) && incoming().weeklyActiveness <= 5000000)
               ))
         );
-      allow delete: if isValidRoomId(familyId) && isVerified() && isAdmin();
+      allow delete: if isValidRoomId(familyId) && isSignedIn() && isAdmin();
     }
 
     // 9. Multiplayer Shared Red Packets (Voice Rooms, Family Chat & Global Chats)
@@ -705,12 +700,12 @@ service cloud.firestore {
       allow get: if isValidRoomId(configId);
       allow list: if false;
       allow create: if isValidRoomId(configId)
-        && isVerified()
+        && isSignedIn()
         && isAdmin()
         && isValidAppMeta(incoming(), configId)
         && incoming().updatedAt == request.time;
       allow update: if isValidRoomId(configId)
-        && isVerified()
+        && isSignedIn()
         && isAdmin()
         && isValidAppMeta(incoming(), configId)
         && incoming().configId == existing().configId

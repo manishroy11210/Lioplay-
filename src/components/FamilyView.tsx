@@ -9,6 +9,7 @@ import {
   Edit3,
   Flame,
   Gift,
+  Globe,
   Heart,
   Home,
   Image as ImageIcon,
@@ -194,6 +195,7 @@ export function FamilyView({
   }, []);
 
   const [familyDiscoverSearch, setFamilyDiscoverSearch] = useState('');
+  const [discoverModalOpen, setDiscoverModalOpen] = useState(false);
   const [joiningFamilyId, setJoiningFamilyId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'hub' | 'chat'>(initialView);
   const [subTab, setSubTab] = useState<FamilyTab>('profile');
@@ -340,6 +342,19 @@ export function FamilyView({
     () => getMyFamilyWeeklyRank(family, remoteFamilies),
     [family, remoteFamilies],
   );
+
+  const isLeader = Boolean(family.role === 'Leader');
+
+  const handleOpenEdit = (field: 'crest' | 'name' | 'intro' | 'tag' | 'title') => {
+    if (!isLeader) {
+      onToast('Only the Family Leader can edit family settings.');
+      return;
+    }
+    if (field === 'name') setDraftName(family.name);
+    if (field === 'intro') setDraftIntro(family.announcement);
+    if (field === 'tag') setDraftTag(family.tag);
+    setEditField(field);
+  };
 
   const updateFamily = (
     patchFn: (prev: FamilyState) => Partial<FamilyState>,
@@ -2371,19 +2386,48 @@ export function FamilyView({
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-md bg-white border-t border-[#EEF0F4] rounded-t-3xl p-4 space-y-3 shadow-2xl text-[#1E1E2E]"
             >
-              {giftTarget && (
-                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#FDF2F8] border border-[#FBCFE8] text-xs">
-                  <span className="font-bold text-[#DB2777] truncate">
-                    Sending Gift to: <strong className="text-[#1E1E2E]">{giftTarget.name}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setGiftTarget(null)}
-                    className="text-[#DB2777] hover:text-[#1E1E2E] cursor-pointer"
-                    aria-label="Reset gift recipient"
+              {/* Recipient Selector: Self OR Any Member */}
+              {user && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FDF2F8] border border-[#FBCFE8] text-xs">
+                  <span className="font-bold text-[#DB2777] shrink-0">Send To:</span>
+                  <select
+                    value={giftTarget?.uid || user.uid}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === user.uid) {
+                        setGiftTarget({
+                          uid: user.uid,
+                          name: user.displayName,
+                          photo: user.photoURL,
+                        });
+                      } else {
+                        const prof = leaderboard.find((p) => p.uid === val);
+                        if (prof) {
+                          setGiftTarget({
+                            uid: prof.uid,
+                            name: prof.displayName,
+                            photo: prof.photoURL,
+                          });
+                        }
+                      }
+                    }}
+                    className="flex-1 min-w-0 bg-white border border-[#FBCFE8] rounded-lg px-2 py-1 text-xs font-bold text-[#1E1E2E] focus:outline-none"
                   >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                    <option value={user.uid}>Self ({user.displayName})</option>
+                    {giftTarget?.uid &&
+                      giftTarget.uid !== user.uid &&
+                      !leaderboard.some((p) => p.uid === giftTarget.uid) && (
+                        <option value={giftTarget.uid}>{giftTarget.name}</option>
+                      )}
+                    {leaderboard
+                      .filter((p) => p.uid !== user.uid)
+                      .slice(0, 40)
+                      .map((p) => (
+                        <option key={p.uid} value={p.uid}>
+                          {p.displayName} (Lv.{p.charmLevel || 1})
+                        </option>
+                      ))}
+                  </select>
                 </div>
               )}
               <div className="flex items-center justify-between">
@@ -2614,6 +2658,15 @@ export function FamilyView({
         </button>
         <h1 className="text-[18px] font-bold text-[#1E1E2E]">Family</h1>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setDiscoverModalOpen(true)}
+            aria-label="Discover All Families"
+            title="All Families"
+            className="w-9 h-9 rounded-full hover:bg-[#F3F4F6] flex items-center justify-center text-[#0D9488] cursor-pointer"
+          >
+            <Globe className="w-5 h-5" />
+          </button>
           <button
             type="button"
             onClick={() => setBenefitsOpen(true)}
@@ -3024,15 +3077,14 @@ export function FamilyView({
             {/* Family Title Gold Banner */}
             <div className="rounded-2xl bg-gradient-to-r from-[#1E1B4B] via-[#312E81] to-[#1E1B4B] p-3.5 text-center border border-[#F5B731]/50 shadow">
               <p className="text-[11px] font-bold text-[#FDE68A] mb-2">Family Title</p>
-              <div className="grid grid-cols-4 gap-2">
-                {FAMILY_TITLE_OPTIONS.map((title) => (
-                  <div key={title} className="flex flex-col items-center gap-1">
-                    <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#FDE047] to-[#D97706] flex items-center justify-center text-sm shadow">
-                      👑
+              <div className="grid grid-cols-5 gap-1.5">
+                {FAMILY_TITLE_OPTIONS.map((item) => (
+                  <div key={item.title} className="flex flex-col items-center gap-1 bg-[#1E1B4B]/80 p-2 rounded-xl border border-[#F5B731]/30">
+                    <span className="text-base">{item.emoji}</span>
+                    <span className="text-[10px] font-bold text-[#FDE68A] truncate max-w-full">
+                      {item.title}
                     </span>
-                    <span className="text-[10px] font-bold text-white truncate max-w-full">
-                      {title}
-                    </span>
+                    <span className="text-[9px] text-[#A5B4FC]">{formatShortNum(item.minWeeklyActiveness)}+ Wk</span>
                   </div>
                 ))}
               </div>
@@ -3258,7 +3310,7 @@ export function FamilyView({
                   {/* Icon / Decor */}
                   <button
                     type="button"
-                    onClick={() => setEditField('crest')}
+                    onClick={() => handleOpenEdit('crest')}
                     className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                   >
                     <div className="flex items-center gap-2">
@@ -3294,10 +3346,7 @@ export function FamilyView({
                   {/* Title (1000 Lio Coin) */}
                   <button
                     type="button"
-                    onClick={() => {
-                      setDraftName(family.name);
-                      setEditField('name');
-                    }}
+                    onClick={() => handleOpenEdit('name')}
                     className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                   >
                     <div className="min-w-0">
@@ -3316,10 +3365,7 @@ export function FamilyView({
                   {/* Introduction */}
                   <button
                     type="button"
-                    onClick={() => {
-                      setDraftIntro(family.announcement);
-                      setEditField('intro');
-                    }}
+                    onClick={() => handleOpenEdit('intro')}
                     className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                   >
                     <div className="min-w-0">
@@ -3337,10 +3383,7 @@ export function FamilyView({
                   {/* Family Sign (2000 Lio Coin) */}
                   <button
                     type="button"
-                    onClick={() => {
-                      setDraftTag(family.tag);
-                      setEditField('tag');
-                    }}
+                    onClick={() => handleOpenEdit('tag')}
                     className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                   >
                     <div className="min-w-0">
@@ -3359,14 +3402,14 @@ export function FamilyView({
                   {/* Family Title */}
                   <button
                     type="button"
-                    onClick={() => setEditField('title')}
+                    onClick={() => handleOpenEdit('title')}
                     className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                   >
                     <div className="flex items-center gap-2">
                       <span className="w-1 h-4 rounded-full bg-[#2DD4BF]" />
                       <span className="text-sm font-bold">Family Title</span>
                       <span className="text-xs font-semibold text-[#D97706]">
-                        ({family.familyTitle || 'Big Boss'})
+                        ({family.familyTitle || 'Royal King'})
                       </span>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[#9CA3AF]" />
@@ -3615,23 +3658,28 @@ export function FamilyView({
               </div>
             )}
             {editField === 'title' && (
-              <div className="grid grid-cols-2 gap-2">
-                {FAMILY_TITLE_OPTIONS.map((t) => (
+              <div className="grid grid-cols-1 gap-2">
+                {FAMILY_TITLE_OPTIONS.map((item) => (
                   <button
-                    key={t}
+                    key={item.title}
                     type="button"
                     onClick={() => {
-                      updateFamily(() => ({ familyTitle: t }));
+                      if (!isLeader) {
+                        onToast('Only the Family Leader can change family titles.');
+                        return;
+                      }
+                      updateFamily(() => ({ familyTitle: item.title }));
                       setEditField(null);
-                      onToast(`Family Title set to ${t}`);
+                      onToast(`Family Title set to ${item.title}`);
                     }}
-                    className={`py-2.5 rounded-xl text-xs font-extrabold cursor-pointer ${
-                      family.familyTitle === t
+                    className={`py-2.5 px-3 rounded-xl text-xs font-extrabold flex items-center justify-between cursor-pointer ${
+                      family.familyTitle === item.title
                         ? 'bg-[#1E293B] text-[#FDE047]'
                         : 'bg-[#F5F6FA] text-[#374151]'
                     }`}
                   >
-                    {t}
+                    <span>{item.emoji} {item.title}</span>
+                    <span className="text-[10px] opacity-75">{item.minWeeklyActiveness.toLocaleString()} Activeness Req</span>
                   </button>
                 ))}
               </div>
@@ -3738,6 +3786,126 @@ export function FamilyView({
         <FamilyShopModal family={family} onClose={() => setShopOpen(false)} onBuy={handleShopBuy} />
       )}
       {benefitsOpen && <FamilyBenefitsModal onClose={() => setBenefitsOpen(false)} />}
+      {discoverModalOpen && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setDiscoverModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[82vh] rounded-3xl bg-white text-[#1E1E2E] p-5 shadow-2xl flex flex-col gap-3.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold">All Families ({remoteFamilies.length})</h3>
+                <p className="text-[11px] text-[#64748B]">Browse active multiplayer families on Lio Play</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiscoverModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-[#F3F4F6] flex items-center justify-center text-[#4B5563] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="relative">
+              <Search className="w-4 h-4 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={familyDiscoverSearch}
+                onChange={(e) => setFamilyDiscoverSearch(e.target.value)}
+                placeholder="Search family name or tag..."
+                className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#F5F6FA] text-xs text-[#1E1E2E] focus:outline-none focus:ring-2 focus:ring-[#2DD4BF]"
+              />
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
+              {remoteFamilies.length === 0 ? (
+                <p className="py-10 text-center text-xs text-[#64748B]">
+                  No other families found yet.
+                </p>
+              ) : (
+                remoteFamilies
+                  .filter((rf) => {
+                    const q = familyDiscoverSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      rf.name.toLowerCase().includes(q) ||
+                      rf.tag.toLowerCase().includes(q) ||
+                      (rf.leaderName || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((rf) => {
+                    const isCurrent = rf.familyId === myCode;
+                    const tier = getWeeklyActivenessTier(rf.weeklyActiveness);
+                    return (
+                      <div
+                        key={rf.familyId}
+                        className="p-3 rounded-2xl bg-[#FAFBFD] border border-[#EEF0F4] flex items-center gap-3"
+                      >
+                        <div
+                          className="w-11 h-11 rounded-full overflow-hidden flex items-center justify-center text-white font-black text-xs shrink-0 shadow"
+                          style={{
+                            background: rf.iconUrl
+                              ? undefined
+                              : `linear-gradient(135deg, ${rf.crestColorFrom || '#F59E0B'}, ${rf.crestColorTo || '#EC4899'})`,
+                          }}
+                        >
+                          {rf.iconUrl ? (
+                            <img src={rf.iconUrl} alt={rf.name} className="w-full h-full object-cover" />
+                          ) : (
+                            rf.tag.slice(0, 3)
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-sm font-extrabold text-[#1E1E2E] truncate">
+                              {rf.name}
+                            </span>
+                            <FamilyTagBadge tag={rf.tag} size="xs" />
+                            <span
+                              className={`px-1.5 py-[1px] rounded-full bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black uppercase`}
+                            >
+                              {rf.weeklyTierTag || tier.tag}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#64748B] truncate mt-0.5">
+                            Lv.{rf.level} · Leader: {rf.leaderName} · Weekly: {rf.weeklyActiveness.toLocaleString()}
+                          </p>
+                        </div>
+                        {isCurrent ? (
+                          <span className="px-3 py-1 rounded-full bg-[#DCFCE7] text-[#15803D] text-[10px] font-extrabold shrink-0">
+                            Joined
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={joiningFamilyId === rf.familyId || !onJoinFamily}
+                            onClick={async () => {
+                              if (!user) return onSignIn();
+                              if (!onJoinFamily) return;
+                              setJoiningFamilyId(rf.familyId);
+                              try {
+                                await onJoinFamily(rf);
+                                setDiscoverModalOpen(false);
+                                onToast(`Joined ${rf.name} [${rf.tag}]!`);
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : 'Could not join family.');
+                              } finally {
+                                setJoiningFamilyId(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-full bg-gradient-to-r from-[#2DD4BF] to-[#10B981] text-white text-xs font-extrabold cursor-pointer shrink-0 disabled:opacity-60"
+                          >
+                            {joiningFamilyId === rf.familyId ? '...' : 'Switch'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
       {memberProfileOverlays}
     </div>
   );

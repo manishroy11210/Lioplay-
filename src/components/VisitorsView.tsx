@@ -8,6 +8,7 @@ interface VisitorsViewProps {
   leaderboard: PublicProfile[];
   onBack: () => void;
   onOpenShopItems: () => void;
+  onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
 }
 
 export function VisitorsView({
@@ -16,6 +17,7 @@ export function VisitorsView({
   leaderboard,
   onBack,
   onOpenShopItems,
+  onOpenUserProfile,
 }: VisitorsViewProps) {
   const unlocked = extras.ownedItemIds.includes('item_logbook');
   const recentMembers = leaderboard.filter((p) => p.uid !== user?.uid).slice(0, 8);
@@ -100,7 +102,21 @@ export function VisitorsView({
         ) : (
           <div className="divide-y divide-white/6">
             {recentMembers.map((m) => (
-              <div key={m.uid} className="px-5 py-3.5 flex items-center justify-between gap-3">
+              <div
+                key={m.uid}
+                onClick={() => {
+                  if (unlocked && onOpenUserProfile) {
+                    onOpenUserProfile({
+                      uid: m.uid,
+                      displayName: m.displayName,
+                      photoURL: m.photoURL,
+                    });
+                  }
+                }}
+                className={`px-5 py-3.5 flex items-center justify-between gap-3 ${
+                  unlocked && onOpenUserProfile ? 'hover:bg-white/5 cursor-pointer transition-colors' : ''
+                }`}
+              >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className={`w-10 h-10 rounded-full overflow-hidden bg-[#34262E] flex items-center justify-center shrink-0 ${!unlocked ? 'blur-[2px]' : ''}`}>
                     {m.photoURL ? (
@@ -125,13 +141,18 @@ export function VisitorsView({
                     </p>
                   </div>
                 </div>
-                {!unlocked && (
+                {!unlocked ? (
                   <button
-                    onClick={onOpenShopItems}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenShopItems();
+                    }}
                     className="text-xs font-semibold text-[#F5B731] cursor-pointer"
                   >
                     Unlock
                   </button>
+                ) : (
+                  <span className="text-xs font-semibold text-[#2EC4B6]">Profile</span>
                 )}
               </div>
             ))}

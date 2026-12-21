@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { COVER_IMAGES, format10DigitId, getCharmTierInfo } from '../lib/catalog';
 import { getCountryFlag } from '../lib/countries';
+import { fetchPublicProfileByUid } from '../lib/firestoreService';
 import {
   fetchFriendConnections,
   getRelationshipWithUser,
@@ -48,6 +49,7 @@ interface RoomMemberProfileModalProps {
   onRemoveFromSeat?: () => void;
   onKickFromRoom?: () => void;
   onEnterRoom?: (room: VoiceRoom) => void;
+  onOpenOwnMainProfile?: () => void;
   onClose: () => void;
   onSendGift: (target: RoomMemberTarget) => void;
   onFlirt?: (target: RoomMemberTarget) => void;
@@ -71,6 +73,7 @@ export function RoomMemberProfileModal({
   onRemoveFromSeat,
   onKickFromRoom,
   onEnterRoom,
+  onOpenOwnMainProfile,
   onClose,
   onSendGift,
   onToast,
@@ -79,19 +82,43 @@ export function RoomMemberProfileModal({
   const [copied, setCopied] = useState(false);
   const [connections, setConnections] = useState<FriendRequestRecord[]>([]);
   const [adding, setAdding] = useState(false);
+  const [fetchedProfile, setFetchedProfile] = useState<PublicProfile | null>(null);
 
   useEffect(() => {
     setFullView(Boolean(initialFullView));
   }, [initialFullView, target.uid]);
 
+  useEffect(() => {
+    let alive = true;
+    setFetchedProfile(null);
+    if (!publicProfile || !publicProfile.bio) {
+      fetchPublicProfileByUid(target.uid).then((prof) => {
+        if (alive && prof) setFetchedProfile(prof);
+      });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [target.uid, publicProfile]);
+
+  const resolvedProfile = publicProfile || fetchedProfile || undefined;
   const isMe = target.uid === currentUser.uid;
   const shortId = format10DigitId(target.uid);
-  const avatar = publicProfile?.photoURL || target.photoURL || LION_LOGO;
-  const name = publicProfile?.displayName || target.displayName || 'Member';
-  const charmPoints = publicProfile?.charmPoints || 0;
+  const avatar = resolvedProfile?.photoURL || target.photoURL || LION_LOGO;
+  const name = resolvedProfile?.displayName || target.displayName || 'Member';
+  const charmPoints = resolvedProfile?.charmPoints || (isMe ? currentUser.charmPoints : 0);
   const tier = getCharmTierInfo(charmPoints);
   const rel = getRelationshipWithUser(connections, currentUser.uid, target.uid);
   const activeLiveRoom = liveRoom ?? room ?? null;
+
+  const handleOpenMainProfile = () => {
+    if (isMe && onOpenOwnMainProfile) {
+      onClose();
+      onOpenOwnMainProfile();
+      return;
+    }
+    setFullView(true);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -188,11 +215,11 @@ export function RoomMemberProfileModal({
                       Lv.{Math.max(1, tier.current.level)}
                     </span>
                     <CharmLevelPill charmPoints={charmPoints} size="xs" />
-                    {publicProfile?.vipActive && (publicProfile?.vipLevel || 0) >= 1 && (
-                      <VipBadge level={publicProfile.vipLevel!} size="sm" />
+                    {resolvedProfile?.vipActive && (resolvedProfile?.vipLevel || 0) >= 1 && (
+                      <VipBadge level={resolvedProfile.vipLevel!} size="sm" />
                     )}
-                    {publicProfile?.familyTag && (
-                      <FamilyTagBadge tag={publicProfile.familyTag} size="xs" glow={false} />
+                    {resolvedProfile?.familyTag && (
+                      <FamilyTagBadge tag={resolvedProfile.familyTag} size="xs" glow={false} />
                     )}
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
@@ -241,7 +268,7 @@ export function RoomMemberProfileModal({
               <div className="border-t border-[#F1F2F6] pt-4 space-y-2">
                 <h3 className="text-[15px] font-bold text-[#1E1E2E]">About me</h3>
                 <p className="text-[13.5px] leading-relaxed text-[#4B5563]">
-                  {publicProfile?.bio || 'Active member in Lio Play voice rooms.'}
+                  {resolvedProfile?.bio || 'Active member in Lio Play voice rooms.'}
                 </p>
               </div>
 
@@ -260,7 +287,7 @@ export function RoomMemberProfileModal({
                 </div>
                 <div>
                   <p className="text-base font-extrabold text-[#E14974] tabular-nums">
-                    {publicProfile?.giftsSentCount || 0}
+                    {resolvedProfile?.giftsSentCount || (isMe ? currentUser.giftsSentCount : 0)}
                   </p>
                   <p className="text-[11px] text-[#8B8FA3]">Gifts</p>
                 </div>
@@ -343,8 +370,8 @@ export function RoomMemberProfileModal({
         {/* Overlapping Avatar (Tap to Open Full Main Profile) */}
         <button
           type="button"
-          onClick={() => setFullView(true)}
-          aria-label={`Open ${name}'s full profile`}
+          onClick={handleOpenMainProfile}
+          aria-label={`Open ${name}'s main profile`}
           className="absolute -top-11 left-1/2 -translate-x-1/2 w-[88px] h-[88px] rounded-full p-1 bg-gradient-to-br from-[#FDE68A] via-[#F59E0B] to-[#FBBF24] shadow-xl cursor-pointer hover:scale-105 transition-transform"
         >
           <img
@@ -371,7 +398,7 @@ export function RoomMemberProfileModal({
         <div className="text-center space-y-2">
           <button
             type="button"
-            onClick={() => setFullView(true)}
+            onClick={handleOpenMainProfile}
             className="text-[20px] font-extrabold text-[#1E1E2E] hover:text-[#6366F1] transition-colors cursor-pointer max-w-full truncate block mx-auto"
           >
             {name}
@@ -408,29 +435,29 @@ export function RoomMemberProfileModal({
 
           <div className="flex items-center justify-center gap-2 flex-wrap pt-0.5">
             <CharmLevelPill charmPoints={charmPoints} size="xs" />
-            {publicProfile?.vipActive && (publicProfile?.vipLevel || 0) >= 1 && (
-              <VipBadge level={publicProfile.vipLevel!} size="sm" />
+            {resolvedProfile?.vipActive && (resolvedProfile?.vipLevel || 0) >= 1 && (
+              <VipBadge level={resolvedProfile.vipLevel!} size="sm" />
             )}
             <span className="inline-flex items-center h-[22px] px-2 rounded-md bg-gradient-to-r from-[#A855F7] to-[#EC4899] text-white text-[10px] font-extrabold tabular-nums">
               Lv.{Math.max(1, tier.current.level)}
             </span>
-            {publicProfile?.familyTag && (
-              <FamilyTagBadge tag={publicProfile.familyTag} size="xs" glow={false} />
+            {resolvedProfile?.familyTag && (
+              <FamilyTagBadge tag={resolvedProfile.familyTag} size="xs" glow={false} />
             )}
           </div>
         </div>
 
-        {/* 3 Circular Action Buttons: Profile | Gift | Add */}
+        {/* 3 Circular Action Buttons: Main Profile | Gift | Add */}
         <div className="grid grid-cols-3 gap-4 pt-5 text-center">
           <button
             type="button"
-            onClick={() => setFullView(true)}
+            onClick={handleOpenMainProfile}
             className="flex flex-col items-center gap-1.5 cursor-pointer group"
           >
             <span className="w-14 h-14 rounded-full bg-gradient-to-br from-[#60A5FA] to-[#4F46E5] text-white flex items-center justify-center shadow-lg shadow-[#4F46E5]/30 group-hover:scale-105 transition-transform">
               <User className="w-6 h-6" />
             </span>
-            <span className="text-xs font-semibold text-[#4B5563]">Profile</span>
+            <span className="text-xs font-semibold text-[#4B5563]">Main Profile</span>
           </button>
 
           <button

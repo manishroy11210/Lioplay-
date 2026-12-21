@@ -218,6 +218,7 @@ export function useVoiceRoomSocket({
   const [localVolume, setLocalVolume] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pendingPayloadsRef = useRef<string[]>([]);
   const clientIdRef = useRef<string>(`c_${Math.random().toString(36).slice(2, 10)}`);
   const localStreamRef = useRef<MediaStream | null>(null);
   const micActiveRef = useRef(false);
@@ -268,8 +269,14 @@ export function useVoiceRoomSocket({
   initialUserTagRef.current = initialUserTag;
 
   const sendRaw = useCallback((payload: Record<string, unknown>) => {
+    const serialized = JSON.stringify(payload);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload));
+      wsRef.current.send(serialized);
+      return;
+    }
+    const type = String(payload.type || '');
+    if (type !== 'speaking:state' && type !== 'room:leave') {
+      pendingPayloadsRef.current = [...pendingPayloadsRef.current.slice(-15), serialized];
     }
   }, []);
 
@@ -813,6 +820,13 @@ export function useVoiceRoomSocket({
             userTag: initialUserTagRef.current,
           }),
         );
+        if (pendingPayloadsRef.current.length > 0) {
+          const queued = pendingPayloadsRef.current;
+          pendingPayloadsRef.current = [];
+          for (const item of queued) {
+            ws.send(item);
+          }
+        }
       };
 
       ws.onmessage = (event) => {
