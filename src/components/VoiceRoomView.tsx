@@ -3,21 +3,27 @@ import {
   ArrowLeft,
   ArrowUpCircle,
   Award,
+  Bell,
+  Briefcase,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
   Crown,
   Dices,
   Flag,
+  Flame,
   Gamepad2,
   Gavel,
   Gift,
   Headphones,
   Heart,
   Image as ImageIcon,
+  LayoutGrid,
   Lock,
   LogOut,
+  Megaphone,
   MessageSquare,
   Mic,
   MicOff,
@@ -35,8 +41,10 @@ import {
   ShieldCheck,
   Smile,
   Sparkles,
+  Star,
   Trophy,
   Unlock,
+  User,
   UserMinus,
   UserPlus,
   UserX,
@@ -49,12 +57,14 @@ import {
 import { useVoiceRoomSocket } from '../hooks/useVoiceRoomSocket';
 import {
   COVER_IMAGES,
+  format10DigitId,
   getRoomLevelInfo,
   GIFTS,
   ROOM_LEVEL_TIERS,
 } from '../lib/catalog';
 import {
   fetchRoomAdmins,
+  fetchRoomMessages,
   grantRoomAdmin,
   postRoomMessage,
   revokeRoomAdmin,
@@ -75,7 +85,13 @@ import {
   updateBffBondMotto,
   type UserGiftPackageItem,
 } from '../lib/shopCatalog';
-import { playGiftChime } from '../lib/sound';
+import { playGiftChime, playLuxuryGiftSound } from '../lib/sound';
+import chestBlueOpenImg from '../assets/images/chest_blue_open_1797841360029.jpg';
+import {
+  getWeeklyActivenessTier,
+  parseRoomGiftMessage,
+} from '../lib/dateKeys';
+import type { SocialStoreData } from '../lib/socialStore';
 import type {
   BffTagBond,
   GiftDefinition,
@@ -86,16 +102,32 @@ import type {
   RoomCoverKey,
   RoomMessage,
   RoomMode,
+  SharedRedPacket,
   UserAccount,
   UserRoomTagSummary,
   VoiceRoom,
 } from '../types';
 import { BffSpaceModal } from './BffSpaceModal';
+import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftComboButton } from './GiftComboButton';
 import { GiftIcon } from './GiftIcon';
 import { LioCoinIcon } from './LioCoinIcon';
+import { LuxuryGiftOverlay } from './LuxuryGiftOverlay';
 import { RelationshipTagIcon, RelationshipTagPill } from './RelationshipTagBadge';
+import { RoomLevelBadge } from './RoomLevelBadge';
 import { RoomMemberProfileModal, type RoomMemberTarget } from './RoomMemberProfileModal';
+import {
+  formatChestCountdown,
+  loadRoomChestProgress,
+  ROOM_TREASURE_CHESTS,
+  RoomTreasureBoxModal,
+  saveRoomChestProgress,
+  type RoomChestDefinition,
+  type RoomChestProgress,
+  type RoomDailyTaskId,
+} from './RoomTreasureBoxModal';
+import { VipBadge } from './VipBadge';
+import { getVipEntryTheme, VipEntryBanner, type VipEntryEvent } from './VipEntryBanner';
 
 interface VoiceRoomViewProps {
   room: VoiceRoom;
@@ -103,6 +135,23 @@ interface VoiceRoomViewProps {
   customAvatarUrl?: string | null;
   giftPackage?: UserGiftPackageItem[];
   leaderboard?: PublicProfile[];
+  social?: SocialStoreData;
+  sharedRedPackets?: SharedRedPacket[];
+  onCreateRedPacket?: (params: {
+    scope: 'room' | 'global' | 'family';
+    targetId: string;
+    totalCoins: number;
+    totalShares: number;
+    message: string;
+  }) => Promise<{ success: boolean; error?: string }>;
+  onClaimRedPacket?: (packetId: string) => Promise<{ success: boolean; coinsClaimed?: number; error?: string }>;
+  vipActive?: boolean;
+  vipLevel?: number;
+  appOwnerUids?: Set<string>;
+  liveRoomUsers?: Record<string, string[]>;
+  rooms?: VoiceRoom[];
+  onSelectRoom?: (room: VoiceRoom) => void;
+  onAwardCoins?: (title: string, coinDelta: number, charmDelta?: number) => Promise<void> | void;
   minimized?: boolean;
   onMinimize?: () => void;
   onExpand?: () => void;
@@ -138,7 +187,7 @@ const REACTION_ITEMS = [
   { id: 'dj', emoji: '🎧', label: 'Vibe' },
 ] as const;
 
-type GiftTab = 'all' | 'classic' | 'signature' | 'royal' | 'package';
+type GiftTab = 'package' | 'gift' | 'special' | 'vip';
 
 const TRUTH_PROMPTS = [
   'What is the funniest thing that ever happened to you on a voice call?',
@@ -189,6 +238,17 @@ export function VoiceRoomView({
   customAvatarUrl,
   giftPackage = [],
   leaderboard = [],
+  social,
+  sharedRedPackets = [],
+  onCreateRedPacket,
+  onClaimRedPacket,
+  vipActive = false,
+  vipLevel = 0,
+  appOwnerUids,
+  liveRoomUsers = {},
+  rooms: allRooms = [],
+  onSelectRoom,
+  onAwardCoins,
   minimized = false,
   onMinimize,
   onExpand,
@@ -196,12 +256,71 @@ export function VoiceRoomView({
   onSendGift,
   onSendPackageGift,
   onOpenTopUp,
-  onOpenVip: _onOpenVip,
+  onOpenVip,
   onToast,
 }: VoiceRoomViewProps) {
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [chatText, setChatText] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
+
+  const isOwnerBadgeUser = useCallback(
+    (uid?: string | null) =>
+      Boolean(uid && (uid === room.hostUid || appOwnerUids?.has(uid))),
+    [room.hostUid, appOwnerUids],
+  );
+
+  const profileMap = useMemo(() => {
+    const map = new Map<string, PublicProfile>();
+    for (const p of leaderboard) map.set(p.uid, p);
+    return map;
+  }, [leaderboard]);
+
+  const celebrityUidSet = useMemo(() => {
+    const top = [...leaderboard]
+      .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0))
+      .slice(0, 12);
+    return new Set(top.map((p) => p.uid));
+  }, [leaderboard]);
+
+  const myFamilyBadge = useMemo(() => {
+    const safeVip = vipActive && vipLevel >= 1 ? Math.min(12, Math.floor(vipLevel)) : undefined;
+    if (!social?.family?.joined) {
+      return safeVip ? { vipLevel: safeVip } : undefined;
+    }
+    return {
+      tag: social.family.tag,
+      level: social.family.level,
+      weeklyTag: getWeeklyActivenessTier(social.family.weeklyActiveness).tag,
+      vipLevel: safeVip,
+    };
+  }, [social?.family, vipActive, vipLevel]);
+
+  const [vipEntries, setVipEntries] = useState<VipEntryEvent[]>([]);
+  const pushVipEntry = useCallback(
+    (entry: VipEntryEvent) => {
+      if (!entry || entry.vipLevel < 1) return;
+      setVipEntries((prev) => {
+        if (prev.some((e) => e.id === entry.id)) return prev;
+        return [...prev.slice(-2), entry];
+      });
+      const durMs = Math.round(getVipEntryTheme(entry.vipLevel).durationSec * 1000) + 150;
+      window.setTimeout(() => {
+        setVipEntries((prev) => prev.filter((e) => e.id !== entry.id));
+      }, durMs);
+    },
+    [],
+  );
+
+  const roomRedPackets = useMemo(
+    () => sharedRedPackets.filter((rp) => rp.scope === 'room' && rp.targetId === room.roomId && rp.remainingShares > 0),
+    [sharedRedPackets, room.roomId],
+  );
+  const [redPacketModalOpen, setRedPacketModalOpen] = useState(false);
+  const [rpTotalCoins, setRpTotalCoins] = useState(1000);
+  const [rpTotalShares, setRpTotalShares] = useState(5);
+  const [rpMessage, setRpMessage] = useState('Luck for the whole room!');
+  const [rpSubmitting, setRpSubmitting] = useState(false);
+  const [claimingPacketId, setClaimingPacketId] = useState<string | null>(null);
 
   // Room Customization & Settings State
   const [currentTitle, setCurrentTitle] = useState(room.title);
@@ -287,7 +406,7 @@ export function VoiceRoomView({
   const [roomAnnouncement, setRoomAnnouncement] = useState('');
   const [highQualityMode, setHighQualityMode] = useState(true);
   const [banPhotoChat, setBanPhotoChat] = useState(false);
-  const [banRedPacket, setBanRedPacket] = useState(true);
+  const [banRedPacket, setBanRedPacket] = useState(false);
   const [passwordEnabled, setPasswordEnabled] = useState(false);
   const [roomPassword, setRoomPassword] = useState('');
   const [manageEvent, setManageEvent] = useState(true);
@@ -296,16 +415,85 @@ export function VoiceRoomView({
   const [notice, setNotice] = useState<string | null>(null);
 
   // Gift Tray State
-  const [giftTab, setGiftTab] = useState<GiftTab>('all');
-  const [selectedGift, setSelectedGift] = useState<GiftDefinition>(GIFTS[2]);
+  const [giftTab, setGiftTab] = useState<GiftTab>('gift');
+  const [selectedGift, setSelectedGift] = useState<GiftDefinition>(GIFTS[0]);
   const [selectedPackageItemId, setSelectedPackageItemId] = useState<string | null>(null);
   const [quantity, setQuantity] = useState<number>(1);
+  const [qtyMenuOpen, setQtyMenuOpen] = useState(false);
+  const [showTagBar, setShowTagBar] = useState(false);
   const [recipientUid, setRecipientUid] = useState<string>(user.uid);
   const [sendingGift, setSendingGift] = useState(false);
   const [giftError, setGiftError] = useState<string | null>(null);
   const [giftOverlays, setGiftOverlays] = useState<GiftEventOverlay[]>([]);
+  const [luxuryGiftOverlay, setLuxuryGiftOverlay] = useState<GiftEventOverlay | null>(null);
   const [reactions, setReactions] = useState<Array<{ id: string; emoji: string; label: string; by: string }>>([]);
   const [roomCharmLocal, setRoomCharmLocal] = useState(room.charmTotal);
+
+  // Room Daily Task Treasure Boxes (3-Hour total timer — ticks in a ref to prevent 1s room re-renders!)
+  const [treasureModalOpen, setTreasureModalOpen] = useState(false);
+  const [chestProgress, setChestProgress] = useState<RoomChestProgress>(() =>
+    loadRoomChestProgress(user.uid),
+  );
+  const chestProgressRef = useRef<RoomChestProgress>(chestProgress);
+  useEffect(() => {
+    chestProgressRef.current = chestProgress;
+  }, [chestProgress]);
+
+  useEffect(() => {
+    const loaded = loadRoomChestProgress(user.uid);
+    chestProgressRef.current = loaded;
+    setChestProgress(loaded);
+  }, [user.uid]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      const cur = chestProgressRef.current;
+      if (cur.watchSeconds >= 10800) return;
+      const nextSeconds = Math.min(10800, cur.watchSeconds + 1);
+      const next: RoomChestProgress = {
+        ...cur,
+        watchSeconds: nextSeconds,
+      };
+      chestProgressRef.current = next;
+
+      // Save to localStorage every 15 seconds silently (no full-room re-render!)
+      if (nextSeconds % 15 === 0) {
+        saveRoomChestProgress(user.uid, next);
+      }
+      // Only trigger a React state update when a chest newly unlocks OR modal is open!
+      const unlockedNow = ROOM_TREASURE_CHESTS.some(
+        (c) => cur.watchSeconds < c.unlockSeconds && nextSeconds >= c.unlockSeconds,
+      );
+      if (unlockedNow || treasureModalOpen) {
+        setChestProgress(next);
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(interval);
+      saveRoomChestProgress(user.uid, chestProgressRef.current);
+    };
+  }, [user.uid, treasureModalOpen]);
+
+  const completeRoomDailyTask = useCallback(
+    (taskId: RoomDailyTaskId) => {
+      let reduced = false;
+      setChestProgress((prev) => {
+        if (prev.completedTaskIds.includes(taskId)) return prev;
+        reduced = true;
+        const next: RoomChestProgress = {
+          ...prev,
+          watchSeconds: Math.min(10800, prev.watchSeconds + 60),
+          completedTaskIds: [...prev.completedTaskIds, taskId],
+        };
+        saveRoomChestProgress(user.uid, next);
+        return next;
+      });
+      if (reduced) {
+        showNotice('Task complete! Treasure Box countdown decreased by 1 minute!');
+      }
+    },
+    [user.uid],
+  );
 
   const availablePackageGifts = useMemo(
     () => giftPackage.filter((item) => item.count > 0),
@@ -361,6 +549,34 @@ export function VoiceRoomView({
     });
   }, []);
 
+  const buildGiftChatMessage = useCallback(
+    (gift: GiftEventOverlay): RoomMessage => {
+      const hasLuck =
+        typeof gift.receiverRewardCoins === 'number' && gift.receiverRewardCoins > 0;
+      const luckPct = gift.receiverLuckPct || 0;
+      const luckLabel = luckPct >= 200 ? '200%' : `${luckPct}%`;
+      const qtyPart = gift.quantity > 1 ? ` x${gift.quantity}` : '';
+      const text = hasLuck
+        ? `Sent ${gift.giftName}${qtyPart} to ${gift.recipientName} (+${gift.charmAwarded.toLocaleString()} Charm · Lucky ${luckLabel}: +${gift.receiverRewardCoins!.toLocaleString()} Coins!)`
+        : `Sent ${gift.giftName}${qtyPart} to ${gift.recipientName} (+${gift.charmAwarded.toLocaleString()} Charm)`;
+      const senderProf = profileMap.get(gift.senderUid);
+      return {
+        id: `gmsg_${gift.id}`,
+        senderUid: gift.senderUid,
+        senderName: gift.senderName,
+        senderFamilyTag: gift.senderFamilyTag || senderProf?.familyTag,
+        senderFamilyLevel: gift.senderFamilyLevel ?? senderProf?.familyLevel,
+        senderWeeklyTag: gift.senderWeeklyTag || senderProf?.familyWeeklyTag,
+        senderVipLevel: gift.senderVipLevel || (senderProf?.vipActive ? senderProf?.vipLevel : undefined),
+        text,
+        kind: 'gift',
+        createdAt: gift.createdAt || Date.now(),
+      };
+    },
+    [profileMap],
+  );
+
+  const luxuryTimerRef = useRef<number | null>(null);
   const pushGiftOverlay = useCallback(
     (gift: GiftEventOverlay) => {
       setGiftOverlays((prev) => {
@@ -368,12 +584,40 @@ export function VoiceRoomView({
         return [...prev.slice(-3), gift];
       });
       const def = GIFTS.find((g) => g.id === gift.giftTypeId);
-      if (!speakerMutedRef.current && giftSoundsRef.current) {
-        playGiftChime(def?.tier || 'classic');
+      const hasCustomAudio =
+        def?.id === 'dream_palace' ||
+        def?.id === 'rainbow_ferrari' ||
+        def?.id === 'sports_car';
+      if (!speakerMutedRef.current && giftSoundsRef.current && !hasCustomAudio) {
+        playLuxuryGiftSound(def?.fxPreset, def?.id);
+      }
+      if (def?.isLuxury3d) {
+        setLuxuryGiftOverlay(gift);
+        if (luxuryTimerRef.current) {
+          window.clearTimeout(luxuryTimerRef.current);
+        }
+        const durMs =
+          def.id === 'imperial_phoenix'
+            ? 5000
+            : def.id === 'dream_palace'
+              ? 4750
+              : def.id === 'rainbow_ferrari' || def.id === 'sports_car'
+                ? 4800
+                : def.coinCost >= 100000
+                  ? 4800
+                  : def.fxPreset === 'rose_car' ||
+                      def.fxPreset === 'flower_goddess' ||
+                      def.fxPreset === 'a_kiss' ||
+                      def.fxPreset === 'sakura_kiss'
+                    ? 4600
+                    : 4400;
+        luxuryTimerRef.current = window.setTimeout(() => {
+          setLuxuryGiftOverlay((cur) => (cur?.id === gift.id ? null : cur));
+        }, durMs);
       }
       setTimeout(() => {
         setGiftOverlays((prev) => prev.filter((g) => g.id !== gift.id));
-      }, 2400);
+      }, 4200);
     },
     [],
   );
@@ -414,7 +658,6 @@ export function VoiceRoomView({
     leaveSeat,
     toggleSeatLock,
     syncRoomAdmins,
-    moderateMuteUser,
     moderateRemoveSeat,
     moderateKickUser,
     moderateLiftUser,
@@ -433,10 +676,13 @@ export function VoiceRoomView({
     user,
     initialAdminUids: firestoreAdminUids,
     hasRoomBadge,
+    vipLevel: vipActive ? vipLevel : 0,
     initialUserTag,
     onRemoteMessage: appendUniqueMessage,
+    onVipEntry: pushVipEntry,
     onRemoteGift: (gift) => {
       pushGiftOverlay(gift);
+      appendUniqueMessage(buildGiftChatMessage(gift));
       if (gift.senderUid !== user.uid) {
         if (gift.tagId && gift.recipientName === user.displayName) {
           const { updatedList } = awardBffTagExp({
@@ -487,6 +733,18 @@ export function VoiceRoomView({
   useEffect(() => {
     let active = true;
     setMessages([]);
+    fetchRoomMessages(room.roomId)
+      .then((history) => {
+        if (!active || history.length === 0) return;
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          // Do not restore historical gift messages when re-entering a room
+          const nonGiftHistory = history.filter((m) => m.kind !== 'gift' && !seen.has(m.id));
+          const merged = [...nonGiftHistory, ...prev];
+          return merged.sort((a, b) => a.createdAt - b.createdAt);
+        });
+      })
+      .catch(() => {});
     fetchRoomAdmins(room.roomId)
       .then((list) => {
         if (active) {
@@ -499,6 +757,10 @@ export function VoiceRoomView({
       .catch(() => {});
     return () => {
       active = false;
+      setMessages([]);
+      setGiftOverlays([]);
+      setLuxuryGiftOverlay(null);
+      setActiveCombo(null);
     };
   }, [room.roomId, isHost, syncRoomAdmins]);
 
@@ -533,6 +795,15 @@ export function VoiceRoomView({
       ? user.displayName
       : roomState.seats.find((s) => s.userId === recipientUid)?.displayName || 'Speaker';
 
+  const selectedRecipientAvatar = useMemo(() => {
+    if (recipientUid === user.uid) return customAvatarUrl || user.photoURL || null;
+    return (
+      roomState.seats.find((s) => s.userId === recipientUid)?.photoURL ||
+      roomState.participants.find((p) => p.userId === recipientUid)?.photoURL ||
+      null
+    );
+  }, [recipientUid, user.uid, user.photoURL, customAvatarUrl, roomState.seats, roomState.participants]);
+
   const handleChatSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (chatOff) {
@@ -544,9 +815,10 @@ export function VoiceRoomView({
     setSendingChat(true);
     setChatText('');
     try {
-      const saved = await postRoomMessage(room.roomId, user, trimmed, 'chat');
+      const saved = await postRoomMessage(room.roomId, user, trimmed, 'chat', myFamilyBadge);
       appendUniqueMessage(saved);
       broadcastChat(saved);
+      completeRoomDailyTask('send_message');
     } finally {
       setSendingChat(false);
     }
@@ -575,8 +847,19 @@ export function VoiceRoomView({
           recipientName: selectedRecipientName,
         });
         if (res) {
-          pushGiftOverlay(res);
-          broadcastGift(res);
+          const enrichedPkg: GiftEventOverlay = {
+            ...res,
+            senderFamilyTag: res.senderFamilyTag || myFamilyBadge?.tag,
+            senderFamilyLevel: res.senderFamilyLevel ?? myFamilyBadge?.level,
+            senderWeeklyTag: res.senderWeeklyTag || myFamilyBadge?.weeklyTag,
+            senderVipLevel: res.senderVipLevel ?? myFamilyBadge?.vipLevel,
+          };
+          const pkgMsg = buildGiftChatMessage(enrichedPkg);
+          appendUniqueMessage(pkgMsg);
+          broadcastChat(pkgMsg);
+          pushGiftOverlay(enrichedPkg);
+          broadcastGift(enrichedPkg);
+          completeRoomDailyTask('send_gift');
           const prevLvl = getRoomLevelInfo(roomCharmLocal).current.level;
           const nextCharm = roomCharmLocal + res.charmAwarded;
           const nextLvlInfo = getRoomLevelInfo(nextCharm).current;
@@ -646,6 +929,7 @@ export function VoiceRoomView({
             user,
             `Gifted ${selectedGift.name} to ${selectedRecipientName} & upgraded [${tagMeta.label} Lv.${lvl.level}]!`,
             'gift',
+            myFamilyBadge,
           );
           appendUniqueMessage(tagChat);
           broadcastChat(tagChat);
@@ -653,10 +937,18 @@ export function VoiceRoomView({
 
         const enrichedOverlay: GiftEventOverlay = {
           ...res,
+          senderFamilyTag: res.senderFamilyTag || myFamilyBadge?.tag,
+          senderFamilyLevel: res.senderFamilyLevel ?? myFamilyBadge?.level,
+          senderWeeklyTag: res.senderWeeklyTag || myFamilyBadge?.weeklyTag,
+          senderVipLevel: res.senderVipLevel ?? myFamilyBadge?.vipLevel,
           ...(activeTagId ? { tagId: activeTagId, tagLevel } : {}),
         };
+        const giftChatMsg = buildGiftChatMessage(enrichedOverlay);
+        appendUniqueMessage(giftChatMsg);
+        broadcastChat(giftChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
+        completeRoomDailyTask('send_gift');
         const prevLvl = getRoomLevelInfo(roomCharmLocal).current.level;
         const nextCharm = roomCharmLocal + res.charmAwarded;
         const nextLvlInfo = getRoomLevelInfo(nextCharm).current;
@@ -665,6 +957,7 @@ export function VoiceRoomView({
           showNotice(`Room Level Up! Lv.${nextLvlInfo.level} unlocked ${nextLvlInfo.maxAdmins} Admin slots!`);
         }
         setGiftDrawerOpen(false);
+        setQtyMenuOpen(false);
         setActiveCombo({
           gift: selectedGift,
           recipientUid,
@@ -730,8 +1023,15 @@ export function VoiceRoomView({
 
         const enrichedOverlay: GiftEventOverlay = {
           ...res,
+          senderFamilyTag: res.senderFamilyTag || myFamilyBadge?.tag,
+          senderFamilyLevel: res.senderFamilyLevel ?? myFamilyBadge?.level,
+          senderWeeklyTag: res.senderWeeklyTag || myFamilyBadge?.weeklyTag,
+          senderVipLevel: res.senderVipLevel ?? myFamilyBadge?.vipLevel,
           ...(activeCombo.activeTagId ? { tagId: activeCombo.activeTagId, tagLevel } : {}),
         };
+        const comboChatMsg = buildGiftChatMessage(enrichedOverlay);
+        appendUniqueMessage(comboChatMsg);
+        broadcastChat(comboChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
         const nextCharm = roomCharmLocal + res.charmAwarded;
@@ -758,6 +1058,9 @@ export function VoiceRoomView({
 
   const handleExitRoom = useCallback(() => {
     setMessages([]);
+    setGiftOverlays([]);
+    setLuxuryGiftOverlay(null);
+    setActiveCombo(null);
     setChatText('');
     setChatOpen(false);
     onBack();
@@ -854,12 +1157,83 @@ export function VoiceRoomView({
     saveJoinedRoomBadges(user.uid, updatedList);
     setHasRoomBadge(nextJoined);
     setRoomBadgeJoined(nextJoined);
+    if (nextJoined) {
+      completeRoomDailyTask('follow_room');
+    }
     showNotice(
       nextJoined
         ? `"${roomBadgeLabel}" Room Badge activated behind your name!`
         : 'Room Badge removed from your name.',
     );
   };
+
+  const handleClaimChest = async (chest: RoomChestDefinition) => {
+    if (chestProgress.claimedChestIds.includes(chest.id)) return;
+    if (chest.isVip && !vipActive) {
+      showNotice('VIP Subscription required to open VIP Treasure Box!');
+      onOpenVip?.();
+      return;
+    }
+    if (chestProgress.watchSeconds < chest.unlockSeconds) return;
+
+    const nextProgress: RoomChestProgress = {
+      ...chestProgress,
+      claimedChestIds: [...chestProgress.claimedChestIds, chest.id],
+    };
+    setChestProgress(nextProgress);
+    saveRoomChestProgress(user.uid, nextProgress);
+
+    if (!speakerMutedRef.current && giftSoundsRef.current) {
+      playLuxuryGiftSound('filthy_rich');
+    }
+    try {
+      await onAwardCoins?.(`Room Treasure Box (${chest.label})`, chest.rewardCoins, 0);
+      showNotice(`Treasure Box Opened! +${chest.rewardCoins.toLocaleString()} Lio Coin!`);
+    } catch {
+      showNotice(`Claimed +${chest.rewardCoins.toLocaleString()} Lio Coin!`);
+    }
+  };
+
+  const handleTreasureTaskGo = (taskId: RoomDailyTaskId) => {
+    if (taskId === 'follow_room') {
+      if (!hasRoomBadge) {
+        handleToggleJoinBadge();
+      } else {
+        completeRoomDailyTask('follow_room');
+      }
+      return;
+    }
+    if (taskId === 'send_gift') {
+      setTreasureModalOpen(false);
+      setGiftDrawerOpen(true);
+      return;
+    }
+    if (taskId === 'send_message') {
+      setTreasureModalOpen(false);
+      setChatOpen(true);
+    }
+  };
+
+  const claimableChestCount = useMemo(
+    () =>
+      ROOM_TREASURE_CHESTS.filter(
+        (c) =>
+          !chestProgress.claimedChestIds.includes(c.id) &&
+          chestProgress.watchSeconds >= c.unlockSeconds &&
+          (!c.isVip || vipActive),
+      ).length,
+    [chestProgress, vipActive],
+  );
+
+  const nextChestSecondsLeft = useMemo(() => {
+    const next = ROOM_TREASURE_CHESTS.find(
+      (c) =>
+        !chestProgress.claimedChestIds.includes(c.id) &&
+        (!c.isVip || vipActive) &&
+        chestProgress.watchSeconds < c.unlockSeconds,
+    );
+    return next ? next.unlockSeconds - chestProgress.watchSeconds : 0;
+  }, [chestProgress, vipActive]);
 
   // Drag handlers for the minimized pill across the full screen
   useEffect(() => {
@@ -972,44 +1346,9 @@ export function VoiceRoomView({
                 className="w-full h-full object-cover pointer-events-none"
               />
             </div>
-            <span className="font-display text-[11px] font-bold text-[#F7F5F0] truncate max-w-[78px]">
+            <span className="font-display text-[11px] font-bold text-[#F7F5F0] truncate max-w-[96px]">
               {currentTitle}
             </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (dragStateRef.current.moved) return;
-              if (!mySeat) {
-                if (isHost) {
-                  setOwnerSeatExited(false);
-                  claimSeat(0);
-                  startMic();
-                } else {
-                  const freeIdx = Array.from({ length: 9 }).findIndex(
-                    (_, i) =>
-                      !roomState.seats.some((s) => s.seatIndex === i + 1) &&
-                      !roomState.lockedSeats.includes(i + 1),
-                  );
-                  if (freeIdx >= 0) {
-                    claimSeat(freeIdx + 1);
-                    startMic();
-                  } else {
-                    showNotice('All stage seats are currently full or locked.');
-                  }
-                }
-              } else {
-                if (micActive) stopMic();
-                else startMic();
-              }
-            }}
-            aria-label={micActive ? 'Mute microphone' : 'Turn on microphone'}
-            className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-              micActive ? 'bg-[#22C55E] text-[#052E16]' : 'bg-white/10 text-[#F7F5F0]'
-            }`}
-          >
-            {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
           </button>
 
           <button
@@ -1077,19 +1416,16 @@ export function VoiceRoomView({
                 )}
                 <button
                   onClick={() => {
-                    if (isHost && !hostSeat) {
-                      setOwnerSeatExited(false);
-                      claimSeat(0);
-                    } else if (isHost && isHostMine) {
-                      if (micActive) stopMic();
-                      else startMic();
-                    } else if (hostSeat && hostSeat.userId !== user.uid) {
+                    if (hostSeat) {
                       setProfileTarget({
                         uid: hostSeat.userId,
                         displayName: hostSeat.displayName,
                         photoURL: hostSeat.photoURL,
                       });
-                    } else if (!isHost) {
+                    } else if (isHost) {
+                      setOwnerSeatExited(false);
+                      claimSeat(0);
+                    } else {
                       showNotice('Only the room owner can sit on the Owner Seat.');
                     }
                   }}
@@ -1136,9 +1472,9 @@ export function VoiceRoomView({
                 >
                   {hostSeat ? hostSeat.displayName : 'Owner Seat'}
                 </p>
-                {hostSeat && badgeUidSet.has(hostSeat.userId) && (
-                  <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/50 text-[8px] font-bold text-[#FFE6A3] shrink-0">
-                    {roomBadgeLabel}
+                {hostSeat && isOwnerBadgeUser(hostSeat.userId) && (
+                  <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
+                    Owner
                   </span>
                 )}
                 {hostSeat && roomState.userTags?.[hostSeat.userId] && (
@@ -1183,29 +1519,7 @@ export function VoiceRoomView({
           )}
           <button
             onClick={() => {
-              if (isHost) {
-                setSelectedSeatIndex(seatNumber);
-                setLiftUpPickerOpen(false);
-                return;
-              }
-              if (isRoomAdmin) {
-                if (seat && isMine) {
-                  leaveSeat();
-                  return;
-                }
-                if (seat && !canModerateTarget(seat.userId)) {
-                  setProfileTarget({
-                    uid: seat.userId,
-                    displayName: seat.displayName,
-                    photoURL: seat.photoURL,
-                  });
-                  return;
-                }
-                setSelectedSeatIndex(seatNumber);
-                setLiftUpPickerOpen(false);
-                return;
-              }
-              if (seat && !isMine) {
+              if (seat) {
                 setProfileTarget({
                   uid: seat.userId,
                   displayName: seat.displayName,
@@ -1213,8 +1527,9 @@ export function VoiceRoomView({
                 });
                 return;
               }
-              if (seat && isMine) {
-                leaveSeat();
+              if (isHost || isRoomAdmin) {
+                setSelectedSeatIndex(seatNumber);
+                setLiftUpPickerOpen(false);
                 return;
               }
               if (!isLocked) {
@@ -1224,17 +1539,17 @@ export function VoiceRoomView({
               }
             }}
             className={`relative ${
-              compact ? 'w-12 h-12 sm:w-14 sm:h-14' : 'w-15 h-15 sm:w-17 sm:h-17'
-            } rounded-full flex items-center justify-center transition-all cursor-pointer backdrop-blur-sm ${
+              compact ? 'w-12 h-12 sm:w-14 sm:h-14' : 'w-[60px] h-[60px] sm:w-[68px] sm:h-[68px]'
+            } rounded-full flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
               seat
                 ? isSeatSpeaking
-                  ? 'ring-2 ring-[#F5B731]/85 bg-[#2A1D34]/90 animate-speaking-neon-pulse'
+                  ? 'ring-2 ring-[#F5B731]/90 bg-[#1B2C4A]/92 animate-speaking-neon-pulse'
                   : isSeatAdmin
-                    ? 'ring-2 ring-[#60A5FA] bg-[#2A1D34]/90 shadow-md'
-                    : 'ring-2 ring-[#F5B731] bg-[#2A1D34]/90 shadow-md'
+                    ? 'ring-2 ring-[#60A5FA] bg-[#1B2C4A]/92 shadow-md'
+                    : 'ring-2 ring-[#F5B731] bg-[#1B2C4A]/92 shadow-md'
                 : isLocked
-                  ? 'bg-black/55 text-[#FDA4AF]'
-                  : 'bg-black/35 hover:bg-black/55 text-[#D6D0DF]'
+                  ? 'bg-[#0F1B2E]/82 border-[1.5px] border-[#F43F5E]/45 text-[#FDA4AF]'
+                  : 'bg-[#172848]/82 hover:bg-[#1E355E]/90 border-[1.5px] border-[#435D98]/75 text-white'
             }`}
           >
             {seat ? (
@@ -1253,7 +1568,7 @@ export function VoiceRoomView({
             ) : isLocked ? (
               <Lock className="w-4 h-4" />
             ) : (
-              <Plus className="w-4 h-4 text-white/75" />
+              <Plus className="w-5 h-5 text-white/90" strokeWidth={2.2} />
             )}
 
             {seat && isSeatAdmin && (
@@ -1277,17 +1592,19 @@ export function VoiceRoomView({
           </button>
         </div>
 
-        <div className="flex items-center justify-center gap-0.5 max-w-[82px]">
-          <p
-            className={`text-[10px] font-semibold truncate text-center leading-tight transition-colors ${
-              isSeatSpeaking ? 'text-[#FDE68A]' : 'text-[#F7F5F0]'
-            }`}
-          >
-            {seat ? seat.displayName : isLocked ? 'Locked' : `Seat ${seatNumber}`}
-          </p>
-          {seat && badgeUidSet.has(seat.userId) && (
-            <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/50 text-[7px] font-bold text-[#FFE6A3] shrink-0">
-              {roomBadgeLabel}
+        <div className="flex items-center justify-center gap-0.5 max-w-[78px] min-h-[14px]">
+          {(seat || isLocked) && (
+            <p
+              className={`text-[10px] font-semibold truncate text-center leading-tight transition-colors ${
+                isSeatSpeaking ? 'text-[#FDE68A]' : 'text-[#F7F5F0]'
+              }`}
+            >
+              {seat ? seat.displayName : 'Locked'}
+            </p>
+          )}
+          {seat && isOwnerBadgeUser(seat.userId) && (
+            <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[7px] font-extrabold text-[#FFE6A3] shrink-0">
+              Owner
             </span>
           )}
           {seat && roomState.userTags?.[seat.userId] && (
@@ -1303,49 +1620,125 @@ export function VoiceRoomView({
   };
 
   return (
-    <div className="fixed inset-0 z-40 w-full h-[100dvh] flex flex-col justify-between overflow-hidden bg-[#08050E]">
-      {/* Full-Screen Room Theme Wallpaper Background (Preset Themes Only) */}
-      <img
-        src={COVER_IMAGES[currentCoverKey] || COVER_IMAGES.lounge}
-        alt={currentTitle}
-        referrerPolicy="no-referrer"
-        className="absolute inset-0 w-full h-full object-cover pointer-events-none opacity-28"
-      />
+    <div className="fixed inset-0 z-40 w-full h-[100dvh] flex flex-col justify-between overflow-hidden overscroll-none bg-gradient-to-b from-[#0A4A49] via-[#0B2D3E] to-[#0E2034] transform-gpu">
+      {/* Cosmic Teal-Aurora Glow & Subtle Mountain Silhouette (GPU-smooth, zero blend flicker) */}
       <div
-        className="absolute inset-0 bg-gradient-to-b from-[#0E0916]/60 via-[#0E0916]/72 to-[#07040B]/92 pointer-events-none"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(ellipse 90% 42% at 50% 8%, rgba(20,184,166,0.22) 0%, transparent 70%), radial-gradient(ellipse 70% 45% at 15% 45%, rgba(56,189,248,0.12) 0%, transparent 65%), radial-gradient(ellipse 65% 45% at 88% 36%, rgba(99,102,241,0.14) 0%, transparent 65%)',
+        }}
         aria-hidden="true"
       />
+      {/* Diagonal Aurora Streak + Stardust */}
+      <div
+        className="absolute -top-6 -left-10 w-[75%] h-1.5 rounded-full -rotate-[22deg] pointer-events-none opacity-45"
+        style={{
+          background: 'linear-gradient(90deg, transparent, rgba(103,232,249,0.7), transparent)',
+          boxShadow: '0 0 18px rgba(103,232,249,0.55)',
+        }}
+        aria-hidden="true"
+      />
+      {/* Subtle Stardust Dots */}
+      <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
+        {[
+          [14, 18], [82, 22], [28, 36], [64, 30], [18, 52], [90, 48],
+          [42, 44], [74, 58], [10, 68], [52, 62], [86, 70], [32, 74],
+        ].map(([x, y], i) => (
+          <span
+            key={i}
+            className="absolute rounded-full bg-[#67E8F9]/35"
+            style={{
+              left: `${x}%`,
+              top: `${y}%`,
+              width: i % 3 === 0 ? '4px' : '2.5px',
+              height: i % 3 === 0 ? '4px' : '2.5px',
+              boxShadow: '0 0 6px rgba(103,232,249,0.6)',
+            }}
+          />
+        ))}
+      </div>
+      {/* Layered Dark Mountain Silhouette at Bottom */}
+      <svg
+        viewBox="0 0 400 180"
+        preserveAspectRatio="none"
+        className="absolute inset-x-0 bottom-0 w-full h-56 pointer-events-none opacity-45"
+        aria-hidden="true"
+      >
+        <path d="M0,180 L0,115 L75,62 L150,120 L235,55 L320,108 L400,66 L400,180 Z" fill="#0A2835" />
+        <path d="M0,180 L0,138 L95,88 L195,142 L285,78 L400,126 L400,180 Z" fill="#081F2D" />
+      </svg>
 
-      {/* Gift Overlay Banner */}
-      <div className="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 w-full max-w-md px-4 flex flex-col items-center gap-2">
-        {giftOverlays.map((g) => (
-          <div
-            key={g.id}
-            className="animate-gift-float flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[#1A1623]/95 border border-[#F5B731]/50 shadow-2xl backdrop-blur-md"
-          >
-            <GiftIcon giftId={g.giftTypeId} size="sm" />
-            <div className="text-left">
-              <p className="text-xs font-bold text-[#F7F5F0] flex items-center gap-1.5 flex-wrap">
+      {/* Full-Screen 3D Luxury Gift Showcase */}
+      <LuxuryGiftOverlay
+        gift={luxuryGiftOverlay}
+        soundEnabled={!speakerMuted && giftSoundsEnabled}
+      />
+
+      {/* Floating Box-Free Classic Gift Effect */}
+      <div className="pointer-events-none fixed inset-x-0 top-20 z-50 flex flex-col items-center gap-3 px-4">
+        {giftOverlays.filter((g) => !GIFTS.find((d) => d.id === g.giftTypeId)?.isLuxury3d).map((g) => {
+          const def = GIFTS.find((d) => d.id === g.giftTypeId);
+          const accent = def?.accentHex || '#F5B731';
+          return (
+            <div
+              key={g.id}
+              className="animate-gift-float flex flex-col items-center text-center"
+            >
+              <div
+                className="relative flex items-center justify-center scale-125 mb-1"
+                style={{
+                  filter: `drop-shadow(0 0 22px ${accent}) drop-shadow(0 0 40px ${accent}99)`,
+                }}
+              >
+                <GiftIcon giftId={g.giftTypeId} size="lg" frameless />
+              </div>
+              <p
+                className="text-sm font-black text-white flex items-center justify-center gap-1.5 flex-wrap"
+                style={{
+                  textShadow: `0 0 14px ${accent}, 0 2px 10px rgba(0,0,0,0.95)`,
+                }}
+              >
+                <span style={{ color: '#FFE6A3' }}>{g.senderName}</span>
+                {(g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag) && (
+                  <FamilyTagBadge
+                    tag={g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag}
+                    size="xs"
+                  />
+                )}
+                <span className="text-white/85 font-semibold">sent</span>
                 <span>
-                  {g.senderName} sent {g.giftName} {g.quantity > 1 ? `×${g.quantity}` : ''}
+                  {g.giftName} {g.quantity > 1 ? `×${g.quantity}` : ''}
                 </span>
                 {g.tagId && (
                   <RelationshipTagPill tagId={g.tagId} level={g.tagLevel || 1} compact />
                 )}
               </p>
-              <p className="text-[11px] text-[#F5B731] tabular-nums font-semibold">
+              <p
+                className="text-xs font-extrabold tabular-nums"
+                style={{
+                  color: '#FDE047',
+                  textShadow: '0 2px 8px rgba(0,0,0,0.95), 0 0 12px rgba(245,183,49,0.85)',
+                }}
+              >
                 +{g.charmAwarded.toLocaleString()} Charm · to {g.recipientName}
               </p>
               {typeof g.receiverRewardCoins === 'number' && g.receiverRewardCoins > 0 && (
-                <p className="text-[11px] font-extrabold text-[#34D399] tabular-nums mt-0.5">
+                <p
+                  className="text-xs font-black tabular-nums mt-0.5"
+                  style={{
+                    color: '#6EE7B7',
+                    textShadow: '0 2px 8px rgba(0,0,0,0.95), 0 0 14px rgba(52,211,153,0.95)',
+                  }}
+                >
                   {g.receiverLuckPct && g.receiverLuckPct >= 200
-                    ? `DOUBLE LUCK (200%)! ${g.recipientName} won +${g.receiverRewardCoins.toLocaleString()} Lio Coin & +${g.charmAwarded.toLocaleString()} Charm`
-                    : `${g.receiverLuckPct || 10}% Luck! ${g.recipientName} won +${g.receiverRewardCoins.toLocaleString()} Lio Coin & +${g.charmAwarded.toLocaleString()} Charm`}
+                    ? `DOUBLE LUCK (200%)! +${g.receiverRewardCoins.toLocaleString()} Coins & +${g.charmAwarded.toLocaleString()} Charm`
+                    : `${g.receiverLuckPct || 10}% Luck! +${g.receiverRewardCoins.toLocaleString()} Coins & +${g.charmAwarded.toLocaleString()} Charm`}
                 </p>
               )}
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {notice && (
@@ -1371,30 +1764,29 @@ export function VoiceRoomView({
         </button>
       )}
 
-      {/* TOP HEADER: [Room Level] [Room Name] [Room Badge] */}
-      <header className="relative z-10 shrink-0 px-3 sm:px-6 pt-2.5 pb-1 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
+      {/* TOP HEADER (Screenshot Match: Back + [Level Crest | Title & ID] Pill + User Count + Menu) */}
+      <header className="relative z-10 shrink-0 px-3 sm:px-5 pt-3 pb-1.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             onClick={handleMinimizeClick}
             aria-label="Minimize room"
             title="Minimize Room"
-            className="min-h-[32px] min-w-[32px] rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md flex items-center justify-center text-[#F7F5F0] transition-colors shrink-0 cursor-pointer"
+            className="w-10 h-10 rounded-xl bg-[#0F2032]/72 hover:bg-[#162C44]/85 border border-white/10 backdrop-blur-md flex items-center justify-center text-[#F7F5F0] transition-colors shrink-0 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ChevronLeft className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center gap-1.5 min-w-0">
-            {/* 1. Room Level FIRST */}
+          {/* Compact Room Identity Pill */}
+          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-2xl bg-[#0E1E32]/72 border border-white/10 backdrop-blur-md min-w-0 max-w-[210px] sm:max-w-[260px]">
             <button
               type="button"
               onClick={() => setAdminsModalOpen(true)}
               title="View Room Level & Admins"
-              className="px-1.5 py-0.5 rounded-md bg-[#22C55E]/25 hover:bg-[#22C55E]/35 text-[#86EFAC] text-[10px] font-bold shrink-0 cursor-pointer tabular-nums"
+              className="shrink-0 cursor-pointer active:scale-95 transition-transform flex items-center justify-center"
             >
-              Lv.{roomLevelInfo.current.level}
+              <RoomLevelBadge level={roomLevelInfo.current.level} size="md" />
             </button>
 
-            {/* 2. Room Name SECOND (Tap to open Room Info Sheet) */}
             <button
               type="button"
               onClick={() => {
@@ -1402,65 +1794,36 @@ export function VoiceRoomView({
                 setRoomInfoOpen(true);
               }}
               title="View Room Info"
-              className="min-w-0 text-left cursor-pointer hover:opacity-85 transition-opacity"
+              className="min-w-0 text-left cursor-pointer hover:opacity-90 transition-opacity"
             >
-              <h1 className="font-display text-sm sm:text-base font-bold text-[#F7F5F0] truncate">
-                {currentTitle}
+              <h1 className="font-display text-[13px] font-black tracking-wide text-white truncate flex items-center gap-1 leading-tight">
+                <span className="truncate">{currentTitle}</span>
+                <Flame className="w-3.5 h-3.5 text-[#F97316] shrink-0 fill-[#F97316]/80" />
               </h1>
-            </button>
-
-            {/* 3. Room Badge THIRD */}
-            <button
-              type="button"
-              onClick={() => setBadgeModalOpen(true)}
-              title="Join Room Badge"
-              className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold flex items-center gap-1 shrink-0 cursor-pointer border transition-colors ${
-                hasRoomBadge
-                  ? 'bg-gradient-to-r from-[#F5B731]/30 to-[#EC4899]/30 border-[#F5B731]/60 text-[#FFE6A3]'
-                  : 'bg-black/45 border-white/20 text-[#D6D0DF] hover:border-[#F5B731]/50'
-              }`}
-            >
-              <Award className="w-2.5 h-2.5 text-[#F5B731]" />
-              <span>{roomBadgeLabel}</span>
+              <p className="text-[10px] font-semibold text-[#94A3B8] tabular-nums leading-tight mt-0.5">
+                ID {format10DigitId(room.roomId).slice(0, 6)}
+              </p>
             </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setAdminsModalOpen(true)}
-            aria-label="Room Admins & Level"
-            title="Room Admins & Level"
-            className="px-2 py-0.5 rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md text-[10px] font-semibold text-[#BFDBFE] flex items-center gap-1 tabular-nums cursor-pointer"
+            onClick={() => {
+              setRoomInfoListTab('online');
+              setRoomInfoOpen(true);
+            }}
+            className="h-10 px-3 rounded-xl bg-[#0F2032]/72 hover:bg-[#162C44]/85 border border-white/10 backdrop-blur-md text-[13px] font-bold text-white flex items-center gap-1.5 tabular-nums cursor-pointer"
           >
-            <ShieldCheck className="w-3 h-3 text-[#60A5FA]" />
-            <span>
-              {activeAdminUids.size}/{roomLevelInfo.current.maxAdmins}
-            </span>
-          </button>
-
-          <div className="px-2 py-0.5 rounded-full bg-black/40 backdrop-blur-md text-[10px] font-semibold text-[#C9C3D1] flex items-center gap-1 tabular-nums">
-            <Headphones className="w-3 h-3 text-[#F5B731]" />
+            <User className="w-3.5 h-3.5 text-[#60A5FA] fill-[#60A5FA]/80" />
             <span>{roomState.participantCount || 1}</span>
-          </div>
-
-          {onMinimize && (
-            <button
-              type="button"
-              onClick={onMinimize}
-              aria-label="Minimize Room"
-              title="Minimize Room"
-              className="min-h-[32px] min-w-[32px] rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md flex items-center justify-center text-[#FFE6A3] cursor-pointer"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-            </button>
-          )}
+          </button>
 
           <button
             onClick={() => setRoomMenuOpen(true)}
             aria-label="Room Menu"
-            className="min-h-[32px] min-w-[32px] rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md flex items-center justify-center text-[#F7F5F0] cursor-pointer"
+            className="w-10 h-10 rounded-full bg-[#0F2032]/72 hover:bg-[#162C44]/85 border border-white/10 backdrop-blur-md flex items-center justify-center text-[#F7F5F0] cursor-pointer"
           >
             <MoreVertical className="w-4 h-4" />
           </button>
@@ -1903,32 +2266,17 @@ export function VoiceRoomView({
                         )}
                         <button
                           onClick={() => {
-                            if (isHost) {
+                            if (ownerSideSeat) {
+                              setProfileTarget({
+                                uid: ownerSideSeat.userId,
+                                displayName: ownerSideSeat.displayName,
+                                photoURL: ownerSideSeat.photoURL,
+                              });
+                              return;
+                            }
+                            if (isHost || isRoomAdmin) {
                               setSelectedSeatIndex(10);
                               setLiftUpPickerOpen(false);
-                              return;
-                            }
-                            if (isRoomAdmin) {
-                              if (ownerSideSeat && isSideMine) {
-                                leaveSeat();
-                                return;
-                              }
-                              if (ownerSideSeat && !canModerateTarget(ownerSideSeat.userId)) {
-                                setRecipientUid(ownerSideSeat.userId);
-                                setGiftDrawerOpen(true);
-                                return;
-                              }
-                              setSelectedSeatIndex(10);
-                              setLiftUpPickerOpen(false);
-                              return;
-                            }
-                            if (ownerSideSeat && !isSideMine) {
-                              setRecipientUid(ownerSideSeat.userId);
-                              setGiftDrawerOpen(true);
-                              return;
-                            }
-                            if (ownerSideSeat && isSideMine) {
-                              leaveSeat();
                               return;
                             }
                             if (!ownerSideSeatLocked) {
@@ -1940,11 +2288,11 @@ export function VoiceRoomView({
                           className={`relative w-17 h-17 sm:w-20 sm:h-20 rounded-full flex items-center justify-center transition-all cursor-pointer backdrop-blur-sm ${
                             ownerSideSeat
                               ? isOwnerSideSpeaking
-                                ? 'ring-2 ring-[#F5B731]/85 bg-[#2A1D34]/90 animate-speaking-neon-pulse'
-                                : 'ring-2 ring-[#EC4899] bg-[#2A1D34]/90 shadow-md'
+                                ? 'ring-2 ring-[#F5B731]/85 bg-[#1B2C4A]/90 animate-speaking-neon-pulse'
+                                : 'ring-2 ring-[#EC4899] bg-[#1B2C4A]/90 shadow-md'
                               : ownerSideSeatLocked
-                                ? 'bg-black/55 border border-white/15 text-[#FDA4AF]'
-                                : 'bg-black/40 hover:bg-black/60 border border-[#F5B731]/40 text-[#FFE6A3]'
+                                ? 'bg-[#0F1B2E]/75 border-[1.5px] border-[#F43F5E]/45 text-[#FDA4AF]'
+                                : 'bg-[#172848]/78 hover:bg-[#1E355E]/85 border-[1.5px] border-[#435D98]/75 text-white shadow-[inset_0_2px_10px_rgba(255,255,255,0.06)]'
                           }`}
                         >
                           {ownerSideSeat ? (
@@ -1963,7 +2311,7 @@ export function VoiceRoomView({
                           ) : ownerSideSeatLocked ? (
                             <Lock className="w-4 h-4" />
                           ) : (
-                            <Plus className="w-5 h-5 text-[#FFE6A3]" />
+                            <Plus className="w-6 h-6 text-white/90" strokeWidth={2.2} />
                           )}
 
                           {ownerSideSeat && activeAdminUids.has(ownerSideSeat.userId) && (
@@ -1986,17 +2334,19 @@ export function VoiceRoomView({
                           )}
                         </button>
                       </div>
-                      <div className="flex items-center justify-center gap-1 max-w-[115px]">
-                        <p
-                          className={`text-[10px] font-semibold truncate transition-colors ${
-                            isOwnerSideSpeaking ? 'text-[#FDE68A]' : 'text-[#FFE6A3]'
-                          }`}
-                        >
-                          {ownerSideSeat ? ownerSideSeat.displayName : ownerSideSeatLocked ? 'Locked' : 'Side Seat'}
-                        </p>
-                        {ownerSideSeat && badgeUidSet.has(ownerSideSeat.userId) && (
-                          <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/50 text-[8px] font-bold text-[#FFE6A3] shrink-0">
-                            {roomBadgeLabel}
+                      <div className="flex items-center justify-center gap-1 max-w-[115px] min-h-[14px]">
+                        {(ownerSideSeat || ownerSideSeatLocked) && (
+                          <p
+                            className={`text-[10px] font-semibold truncate transition-colors ${
+                              isOwnerSideSpeaking ? 'text-[#FDE68A]' : 'text-[#FFE6A3]'
+                            }`}
+                          >
+                            {ownerSideSeat ? ownerSideSeat.displayName : 'Locked'}
+                          </p>
+                        )}
+                        {ownerSideSeat && isOwnerBadgeUser(ownerSideSeat.userId) && (
+                          <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
+                            Owner
                           </span>
                         )}
                         {ownerSideSeat && roomState.userTags?.[ownerSideSeat.userId] && (
@@ -2012,9 +2362,9 @@ export function VoiceRoomView({
                 })()}
             </div>
 
-            {/* 9 STAGE SEATS (Seats 1 to 9 - Larger Circles & Active Speaking Glow) */}
-            <div className="grid grid-cols-3 sm:grid-cols-5 max-w-[312px] sm:max-w-xl w-full gap-x-2 gap-y-2 sm:gap-x-4 sm:gap-y-3">
-              {Array.from({ length: 9 }).map((_, idx) => renderStageSeat(idx + 1, false))}
+            {/* 8 ALIGNED STAGE SEATS: 4 UP, 4 DOWN ("line se 4 upar 4 niche") */}
+            <div className="grid grid-cols-4 max-w-[356px] sm:max-w-[420px] w-full gap-x-3 sm:gap-x-5 gap-y-4 sm:gap-y-5 mt-1">
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((seatNum) => renderStageSeat(seatNum, false))}
             </div>
           </>
         )}
@@ -2136,51 +2486,268 @@ export function VoiceRoomView({
         )}
       </section>
 
-      {/* LIVE ON-SCREEN CHAT STREAM (Shows 5+ Messages Directly on Screen With Room Badge Behind Sender Name) */}
-      <section className="relative z-10 flex-1 min-h-[150px] flex flex-col justify-end overflow-hidden px-3 sm:px-6 pb-1.5 pt-1.5">
+      {/* LIVE VIP ROOM ENTRY SWEEP BANNER (Exact Screenrecording_20261221_180310 Position) */}
+      {vipEntries.length > 0 && (
+        <div className="pointer-events-none fixed inset-x-0 z-40 flex flex-col items-center gap-1.5 px-3 py-3 overflow-x-hidden overflow-y-visible" style={{ top: 'calc(54% - 48px)' }}>
+          {vipEntries.map((entry) => (
+            <VipEntryBanner key={entry.id} entry={entry} mode="live" />
+          ))}
+        </div>
+      )}
+
+      {/* SYSTEM WELCOME BAR (Screenshot Match) */}
+      <div className="relative z-10 px-3 sm:px-6 pt-3 pb-1.5 flex justify-center shrink-0">
+        <div className="w-full max-w-md rounded-xl bg-[#0D1E32]/72 border border-white/8 backdrop-blur-md px-3.5 py-2 flex items-center gap-2 text-[12px]">
+          <Bell className="w-3.5 h-3.5 text-[#FBBF24] fill-[#FBBF24]/85 shrink-0" />
+          <span className="font-bold text-[#FBBF24] shrink-0">system:</span>
+          <span className="text-[#E2E8F0] truncate">
+            Welcome to <strong className="font-extrabold italic text-white">{currentTitle}</strong>
+          </span>
+          <Flame className="w-3.5 h-3.5 text-[#F97316] fill-[#F97316]/85 shrink-0" />
+        </div>
+      </div>
+
+      {/* LIVE SHARED ROOM RED PACKETS */}
+      {!banRedPacket && roomRedPackets.length > 0 && (
+        <div className="relative z-10 px-3 sm:px-6 pb-1 flex justify-center shrink-0">
+          <div className="w-full max-w-md flex gap-2 overflow-x-auto pb-0.5">
+            {roomRedPackets.map((rp) => {
+              const alreadyClaimed = rp.claimedByUids.includes(user.uid);
+              return (
+                <div
+                  key={rp.packetId}
+                  className="shrink-0 flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-gradient-to-r from-[#B91C1C]/92 via-[#DC2626]/92 to-[#991B1B]/92 border border-[#FDE047]/65 shadow-[0_6px_18px_rgba(185,28,28,0.45)] backdrop-blur-md"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-b from-[#FEF08A] to-[#F59E0B] flex items-center justify-center text-[#7F1D1D] font-black text-sm shrink-0">
+                    🧧
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-extrabold text-[#FEF9C3] leading-tight truncate max-w-[140px]">
+                      {rp.senderName} · {rp.remainingShares}/{rp.totalShares} left
+                    </p>
+                    <p className="text-[10px] text-[#FECACA] truncate max-w-[150px]">{rp.message}</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={alreadyClaimed || claimingPacketId === rp.packetId || !onClaimRedPacket}
+                    onClick={async () => {
+                      if (!onClaimRedPacket) return;
+                      setClaimingPacketId(rp.packetId);
+                      try {
+                        const res = await onClaimRedPacket(rp.packetId);
+                        if (res.success) {
+                          showNotice(`🧧 Claimed +${(res.coinsClaimed || 0).toLocaleString()} Lio Coins!`);
+                        } else {
+                          showNotice(res.error || 'Could not claim red packet.');
+                        }
+                      } finally {
+                        setClaimingPacketId(null);
+                      }
+                    }}
+                    className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider cursor-pointer shrink-0 transition ${
+                      alreadyClaimed
+                        ? 'bg-black/30 text-[#FECACA] cursor-default'
+                        : 'bg-[#FDE047] hover:bg-[#FEF08A] text-[#7F1D1D] shadow-md'
+                    }`}
+                  >
+                    {alreadyClaimed
+                      ? 'Claimed'
+                      : claimingPacketId === rp.packetId
+                        ? '...'
+                        : 'Open'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* LIVE ON-SCREEN CHAT STREAM */}
+      <section className="relative z-10 flex-1 min-h-[120px] flex flex-col justify-start overflow-hidden px-3 sm:px-6 pb-1.5 pt-1">
         {!chatOff && messages.length > 0 && (
-          <div className="w-full max-w-md mx-auto max-h-full overflow-y-auto space-y-1 pr-1">
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={`py-1 px-2.5 rounded-xl text-[11px] leading-snug w-fit max-w-full backdrop-blur-sm ${
-                  m.kind === 'gift'
-                    ? 'bg-[#F43F5E]/30 text-[#FFE4E6]'
-                    : m.kind === 'system'
-                      ? 'bg-[#1D4ED8]/30 text-[#DBEAFE] flex items-center gap-1.5'
-                      : m.kind === 'game'
-                        ? 'bg-[#F5B731]/22 text-[#FEF3C7]'
-                        : 'bg-black/40 text-[#F7F5F0]'
-                }`}
-              >
-                {m.kind === 'system' ? (
-                  <>
-                    <ShieldCheck className="w-3 h-3 text-[#60A5FA] shrink-0" />
-                    <span className="font-bold text-[#93C5FD] shrink-0">{m.senderName}</span>
-                    {badgeUidSet.has(m.senderUid) && (
-                      <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/50 text-[8px] font-bold text-[#FFE6A3] shrink-0">
-                        {roomBadgeLabel}
+          <div className="w-full max-w-md mx-auto max-h-full overflow-y-auto space-y-1.5 pr-1">
+            {messages.map((m) => {
+              const senderProf = profileMap.get(m.senderUid);
+              const familyTag = m.senderFamilyTag || senderProf?.familyTag;
+              const senderVipLevel =
+                m.senderVipLevel ||
+                (m.senderUid === user.uid && vipActive ? vipLevel : undefined) ||
+                (senderProf?.vipActive ? senderProf?.vipLevel : undefined) ||
+                0;
+              const parsedGift = m.kind === 'gift' ? parseRoomGiftMessage(m.text) : null;
+
+              if (m.kind === 'gift' && parsedGift) {
+                const baseGiftName = parsedGift.giftLabel
+                  .replace(/\s*[x×]\d+$/i, '')
+                  .replace(/\s*\(Package\)$/i, '')
+                  .trim()
+                  .toLowerCase();
+                const matchedGift = GIFTS.find(
+                  (g) => g.name.toLowerCase() === baseGiftName || g.id.toLowerCase() === baseGiftName,
+                );
+                const senderAvatar =
+                  (m.senderUid === user.uid ? customAvatarUrl || user.photoURL : undefined) ||
+                  senderProf?.photoURL ||
+                  roomState.seats.find((s) => s.userId === m.senderUid)?.photoURL ||
+                  roomState.participants.find((p) => p.userId === m.senderUid)?.photoURL;
+
+                return (
+                  <div key={m.id} className="w-full max-w-[320px] space-y-1.5 pt-0.5">
+                    {/* Top Row: Avatar + Sender Name + Badges */}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProfileTarget({
+                            uid: m.senderUid,
+                            displayName: m.senderName,
+                            photoURL: senderAvatar,
+                          })
+                        }
+                        className="flex items-center gap-1.5 cursor-pointer hover:opacity-90"
+                      >
+                        <div className="w-7 h-7 rounded-full overflow-hidden bg-[#1E1B4B] border border-white/25 shrink-0 flex items-center justify-center text-[11px] font-black text-[#FDE68A]">
+                          {senderAvatar ? (
+                            <img
+                              src={senderAvatar}
+                              alt={m.senderName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            m.senderName.charAt(0).toUpperCase()
+                          )}
+                        </div>
+                        <span className="text-[12.5px] font-extrabold text-[#F8FAFC] drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
+                          {m.senderName}
+                        </span>
+                      </button>
+                      {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
+                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
+                      {isOwnerBadgeUser(m.senderUid) && (
+                        <span className="px-1.5 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8.5px] font-extrabold text-[#FFE6A3]">
+                          Owner
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Gift Card BELOW Name (Exact Screenshot_20261221_173050 Match) */}
+                    <div className="ml-8.5 rounded-2xl bg-[#1A1233]/88 border border-white/10 backdrop-blur-md shadow-[0_6px_20px_rgba(0,0,0,0.4)] overflow-hidden">
+                      <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                        <p className="text-[12.5px] leading-snug text-[#F1F5F9] font-medium min-w-0">
+                          <span>Sent </span>
+                          <span className="font-extrabold text-[#FFE6A3]">
+                            {parsedGift.recipientName}
+                          </span>
+                          <span> {parsedGift.giftLabel}</span>
+                        </p>
+                        <div className="w-11 h-11 shrink-0 flex items-center justify-center">
+                          {matchedGift ? (
+                            <GiftIcon giftId={matchedGift.id} size="sm" frameless />
+                          ) : (
+                            <span className="text-2xl">🎁</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="border-t border-white/10 px-3.5 py-1.5 text-[11px] font-semibold text-[#CBD5E1] tabular-nums">
+                        <span>Receiver&apos;s </span>
+                        {parsedGift.coinGain > 0 && (
+                          <>
+                            <span className="font-extrabold text-[#FBBF24]">
+                              Gold +{parsedGift.coinGain.toLocaleString()}
+                            </span>
+                            <span>, </span>
+                          </>
+                        )}
+                        <span className="font-extrabold text-[#FDE047]">
+                          Charm +{parsedGift.charmGain.toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={m.id}
+                  className={`py-1 px-2.5 rounded-xl text-[11px] leading-snug w-fit max-w-full backdrop-blur-sm ${
+                    m.kind === 'gift'
+                      ? 'bg-[#F43F5E]/30 text-[#FFE4E6]'
+                      : m.kind === 'system'
+                        ? 'bg-[#1D4ED8]/30 text-[#DBEAFE] flex items-center gap-1.5 flex-wrap'
+                        : m.kind === 'game'
+                          ? 'bg-[#F5B731]/22 text-[#FEF3C7]'
+                          : 'bg-black/40 text-[#F7F5F0]'
+                  }`}
+                >
+                  {m.kind === 'system' ? (
+                    <>
+                      {senderVipLevel >= 1 ? (
+                        <VipBadge level={senderVipLevel} size="xs" glow />
+                      ) : (
+                        <ShieldCheck className="w-3 h-3 text-[#60A5FA] shrink-0" />
+                      )}
+                      <span
+                        className={`font-bold shrink-0 ${
+                          senderVipLevel >= 11
+                            ? 'text-[#FEF08A]'
+                            : senderVipLevel >= 7
+                              ? 'text-[#FDBA74]'
+                              : senderVipLevel >= 1
+                                ? 'text-[#A5F3FC]'
+                                : 'text-[#93C5FD]'
+                        }`}
+                      >
+                        {m.senderName}
                       </span>
-                    )}
-                    <span className="break-words">: {m.text}</span>
-                  </>
-                ) : (
-                  <span className="inline-flex flex-wrap items-center gap-1">
-                    <span
-                      className={`font-bold ${m.kind === 'gift' ? 'text-[#FB7185]' : 'text-[#F5B731]'}`}
-                    >
-                      {m.senderName}
+                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
+                      {isOwnerBadgeUser(m.senderUid) && (
+                        <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
+                          Owner
+                        </span>
+                      )}
+                      <span className="break-words">{senderVipLevel >= 1 && m.text.startsWith('VIP') ? ` ${m.text}` : `: ${m.text}`}</span>
+                    </>
+                  ) : (
+                    <span className="inline-flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProfileTarget({
+                            uid: m.senderUid,
+                            displayName: m.senderName,
+                            photoURL: senderProf?.photoURL,
+                          })
+                        }
+                        className={`font-bold cursor-pointer hover:underline ${
+                          m.kind === 'gift'
+                            ? 'text-[#FB7185]'
+                            : senderVipLevel >= 11
+                              ? 'text-[#FEF08A]'
+                              : senderVipLevel >= 6
+                                ? 'text-[#FBBF24]'
+                                : senderVipLevel >= 1
+                                  ? 'text-[#FB7185]'
+                                  : 'text-[#F5B731]'
+                        }`}
+                      >
+                        {m.senderName}
+                      </button>
+                      {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
+                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
+                      {isOwnerBadgeUser(m.senderUid) && (
+                        <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3]">
+                          Owner
+                        </span>
+                      )}
+                      <span className="break-words">: {m.text}</span>
                     </span>
-                    {badgeUidSet.has(m.senderUid) && (
-                      <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/50 text-[8px] font-bold text-[#FFE6A3]">
-                        {roomBadgeLabel}
-                      </span>
-                    )}
-                    <span className="break-words">: {m.text}</span>
-                  </span>
-                )}
-              </div>
-            ))}
+                  )}
+                </div>
+              );
+            })}
             <div ref={chatEndRef} />
           </div>
         )}
@@ -2258,10 +2825,10 @@ export function VoiceRoomView({
         </div>
       )}
 
-      {/* BOTTOM CONTROL DOCK: Speaker First, Mic Second, Smaller Sleek Icons */}
-      <footer className="relative z-10 shrink-0 px-3 sm:px-6 pb-3.5 pt-1 flex items-center justify-center">
-        <div className="w-full max-w-md flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-full bg-black/50 backdrop-blur-md shadow-2xl">
-          {/* 1. Speaker Toggle (First Spot - Swapped with Mic) */}
+      {/* BOTTOM CONTROL DOCK (Exact Screenshot Match: Speaker | Mic | Type... | Emoji | Pink Gift | Chest/Box | Grid Menu) */}
+      <footer className="relative z-10 shrink-0 px-3 sm:px-6 pb-3.5 pt-1.5 flex items-center justify-center">
+        <div className="w-full max-w-md flex items-center gap-2">
+          {/* 1. Speaker Toggle */}
           <button
             onClick={() => {
               toggleSpeaker();
@@ -2269,16 +2836,16 @@ export function VoiceRoomView({
             }}
             aria-label={speakerMuted ? 'Unmute speaker' : 'Mute speaker'}
             title={speakerMuted ? 'Turn On Speaker' : 'Mute Speaker'}
-            className={`min-h-[38px] min-w-[38px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+            className={`w-10 h-10 rounded-full border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
               speakerMuted
-                ? 'bg-[#F43F5E]/25 text-[#FDA4AF]'
-                : 'bg-white/10 hover:bg-white/18 text-[#FFE6A3]'
+                ? 'bg-[#F43F5E]/25 border-[#F43F5E]/40 text-[#FDA4AF]'
+                : 'bg-[#102032]/78 border-white/12 hover:bg-[#172C45] text-white'
             }`}
           >
-            {speakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            {speakerMuted ? <VolumeX className="w-[18px] h-[18px]" /> : <Volume2 className="w-[18px] h-[18px]" />}
           </button>
 
-          {/* 2. Mic Toggle (Second Spot - Swapped with Speaker) */}
+          {/* 2. Mic Toggle */}
           <button
             onClick={() => {
               if (!mySeat) {
@@ -2287,7 +2854,7 @@ export function VoiceRoomView({
                   claimSeat(0);
                   startMic();
                 } else {
-                  const freeIdx = Array.from({ length: 9 }).findIndex(
+                  const freeIdx = Array.from({ length: 8 }).findIndex(
                     (_, i) =>
                       !roomState.seats.some((s) => s.seatIndex === i + 1) &&
                       !roomState.lockedSeats.includes(i + 1),
@@ -2296,7 +2863,7 @@ export function VoiceRoomView({
                     claimSeat(freeIdx + 1);
                     startMic();
                   } else {
-                    showNotice('All 9 side seats are currently full or locked.');
+                    showNotice('All 8 seats are currently full or locked.');
                   }
                 }
               } else {
@@ -2306,14 +2873,16 @@ export function VoiceRoomView({
             }}
             aria-label={micActive ? 'Mute microphone' : 'Unmute microphone'}
             title={micActive ? 'Mute Mic' : 'Turn On Mic'}
-            className={`min-h-[38px] min-w-[38px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-              micActive ? 'bg-[#22C55E] text-[#052E16]' : 'bg-white/10 hover:bg-white/18 text-[#F7F5F0]'
+            className={`w-10 h-10 rounded-full border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+              micActive
+                ? 'bg-[#22C55E] border-[#4ADE80] text-[#052E16]'
+                : 'bg-[#102032]/78 border-white/12 hover:bg-[#172C45] text-white'
             }`}
           >
-            {micActive ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+            {micActive ? <Mic className="w-[18px] h-[18px]" /> : <MicOff className="w-[18px] h-[18px]" />}
           </button>
 
-          {/* Quick Message Trigger */}
+          {/* 3. Type... Chat Input Pill */}
           <button
             type="button"
             onClick={() => {
@@ -2325,35 +2894,109 @@ export function VoiceRoomView({
             }}
             aria-label="Send Room Message"
             title="Send Message"
-            className={`min-h-[38px] flex-1 rounded-full flex items-center justify-center gap-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+            className={`h-10 flex-1 min-w-0 px-4 rounded-full border backdrop-blur-md flex items-center justify-start text-[13px] font-medium transition-colors cursor-pointer ${
               chatOff
-                ? 'bg-white/5 text-[#6F6A7A]'
-                : 'bg-white/10 hover:bg-white/18 text-[#E6E2EC]'
+                ? 'bg-[#102032]/50 border-white/6 text-[#64748B]'
+                : 'bg-[#102032]/78 border-white/12 hover:bg-[#172C45] text-[#94A3B8]'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>{chatOff ? 'Chat Off' : 'Say hi...'}</span>
+            <span className="truncate">{chatOff ? 'Chat Off' : 'Type...'}</span>
           </button>
 
+          {/* 4. Emoji / Reactions */}
           {!emoteOff && (
             <button
               onClick={() => setReactionsOpen((p) => !p)}
               aria-label="Reactions"
-              className="min-h-[38px] min-w-[38px] rounded-full bg-white/10 hover:bg-white/18 flex items-center justify-center text-[#FFE6A3] cursor-pointer shrink-0"
+              className="w-10 h-10 rounded-full bg-[#102032]/78 border border-white/12 hover:bg-[#172C45] backdrop-blur-md flex items-center justify-center text-white cursor-pointer shrink-0"
             >
-              <Smile className="w-4 h-4" />
+              <Smile className="w-[18px] h-[18px]" />
             </button>
           )}
 
+          {/* 5. Pink Gift Button */}
           <button
             onClick={() => setGiftDrawerOpen(true)}
             aria-label="Send gift"
-            className="min-h-[38px] min-w-[38px] rounded-full bg-gradient-to-br from-[#EC4899] to-[#BE185D] hover:brightness-110 flex items-center justify-center text-white shadow-lg cursor-pointer shrink-0"
+            className="w-10 h-10 rounded-full bg-gradient-to-br from-[#FB7185] to-[#EC4899] hover:brightness-110 flex items-center justify-center text-white shadow-[0_2px_14px_rgba(236,72,153,0.45)] cursor-pointer shrink-0"
           >
-            <Gift className="w-4 h-4" />
+            <Gift className="w-[18px] h-[18px]" />
+          </button>
+
+          {/* 6. Daily Task Treasure Box Button (Syncs latest watch time instantly on open!) */}
+          <button
+            type="button"
+            onClick={() => {
+              setChestProgress(chestProgressRef.current);
+              setTreasureModalOpen(true);
+            }}
+            aria-label="Daily Task Treasure Boxes"
+            title="Treasure Boxes"
+            className="relative w-10 h-10 rounded-full bg-[#102032]/82 border border-white/12 hover:bg-[#172C45] flex items-center justify-center text-white cursor-pointer shrink-0"
+          >
+            <Briefcase className="w-[17px] h-[17px]" />
+            {claimableChestCount > 0 && (
+              <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-[#FF6A14] ring-2 ring-[#102032]" />
+            )}
+          </button>
+
+          {/* 7. Grid / Room Menu Button */}
+          <button
+            type="button"
+            onClick={() => setRoomMenuOpen(true)}
+            aria-label="Room Controls"
+            title="Room Modes & Tools"
+            className="w-10 h-10 rounded-full bg-[#102032]/78 border border-white/12 hover:bg-[#172C45] backdrop-blur-md flex items-center justify-center text-white cursor-pointer shrink-0"
+          >
+            <LayoutGrid className="w-[17px] h-[17px]" />
           </button>
         </div>
       </footer>
+
+      {/* Lightweight Floating Treasure Box Trigger Icon (Daily Task 3-Hour Chests) */}
+      {!giftDrawerOpen && !treasureModalOpen && !minimized && claimableChestCount > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            setChestProgress(chestProgressRef.current);
+            setTreasureModalOpen(true);
+          }}
+          aria-label="Open Room Daily Task Treasure Boxes"
+          className="fixed bottom-36 right-3 z-30 flex flex-col items-center gap-0.5 cursor-pointer transition-transform active:scale-95"
+        >
+          <div className="relative w-11 h-11 flex items-center justify-center">
+            <img
+              src={chestBlueOpenImg}
+              alt="Daily Task Chest"
+              className="w-11 h-11 object-contain mix-blend-screen animate-chest-glow"
+            />
+            <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#FF6A14] text-white text-[9px] font-black flex items-center justify-center shadow-lg">
+              {claimableChestCount}
+            </span>
+          </div>
+          <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-gradient-to-r from-[#FFA033] to-[#FF6A14] text-white shadow-lg">
+            Claim
+          </span>
+        </button>
+      )}
+
+      {/* Room Daily Task Treasure Box Modal (Screenshot 1 exact theme) */}
+      <RoomTreasureBoxModal
+        open={treasureModalOpen}
+        onClose={() => setTreasureModalOpen(false)}
+        progress={chestProgress}
+        vipActive={vipActive}
+        onClaimChest={handleClaimChest}
+        onOpenVip={() => {
+          setTreasureModalOpen(false);
+          if (onOpenVip) {
+            onOpenVip();
+          } else {
+            showNotice('Activate VIP Subscription from the VIP tab to unlock VIP Chests!');
+          }
+        }}
+        onTaskGo={handleTreasureTaskGo}
+      />
 
       {/* Floating Interactive Gift Combo Button (Matching Screenshot) */}
       {activeCombo && !giftDrawerOpen && (
@@ -2684,6 +3327,23 @@ export function VoiceRoomView({
                 >
                   <ShieldCheck className="w-6 h-6" strokeWidth={1.6} />
                   <span className="text-[11px] font-medium leading-tight">Room Admins</span>
+                </button>
+
+                {/* 9. Send Red Packet */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoomMenuOpen(false);
+                    if (banRedPacket) {
+                      showNotice('Red Packets are currently disabled by the host.');
+                      return;
+                    }
+                    setRedPacketModalOpen(true);
+                  }}
+                  className="flex flex-col items-center gap-1.5 text-[#FCA5A5] hover:text-[#FDE047] cursor-pointer"
+                >
+                  <span className="text-2xl leading-none">🧧</span>
+                  <span className="text-[11px] font-medium leading-tight">Red Packet</span>
                 </button>
               </div>
             </div>
@@ -3587,35 +4247,6 @@ export function VoiceRoomView({
                     type="button"
                     onClick={() => {
                       if (!selectedSeatOccupant) {
-                        showNotice('No member on this seat to mute.');
-                        return;
-                      }
-                      moderateMuteUser(selectedSeatOccupant.userId, !selectedSeatOccupant.muted);
-                      setSelectedSeatIndex(null);
-                    }}
-                    className={`min-h-[44px] px-3 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer ${
-                      selectedSeatOccupant
-                        ? 'bg-white/10 hover:bg-white/15 text-[#FFE6A3]'
-                        : 'bg-white/5 text-[#6F6A7A]'
-                    }`}
-                  >
-                    {selectedSeatOccupant?.muted ? (
-                      <>
-                        <Mic className="w-4 h-4 text-[#22C55E]" />
-                        Unmute
-                      </>
-                    ) : (
-                      <>
-                        <MicOff className="w-4 h-4 text-[#FDA4AF]" />
-                        Mute
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!selectedSeatOccupant) {
                         showNotice('No member on this seat to kick.');
                         return;
                       }
@@ -3765,21 +4396,22 @@ export function VoiceRoomView({
                 )}
               </div>
 
-              {/* Quick 1-10 Level Unlock Strip */}
-              <div className="grid grid-cols-5 gap-1 pt-1">
+              {/* Quick 1-10 Level Unlock Strip with Tiered Shield Icons */}
+              <div className="grid grid-cols-5 gap-1.5 pt-1">
                 {ROOM_LEVEL_TIERS.map((tier) => {
                   const unlocked = roomLevelInfo.current.level >= tier.level;
                   return (
                     <div
                       key={tier.level}
-                      className={`px-1.5 py-1 rounded-lg text-center border text-[9px] tabular-nums ${
+                      className={`px-1 py-1.5 rounded-xl flex flex-col items-center gap-0.5 border text-[9px] tabular-nums ${
                         unlocked
                           ? 'bg-[#22C55E]/15 border-[#22C55E]/40 text-[#86EFAC]'
-                          : 'bg-black/30 border-white/8 text-[#6F6A7A]'
+                          : 'bg-black/30 border-white/8 text-[#9CA3AF]'
                       }`}
                     >
+                      <RoomLevelBadge level={tier.level} size="xs" />
                       <p className="font-bold">Lv.{tier.level}</p>
-                      <p>{tier.maxAdmins} Adm</p>
+                      <p className="text-[8px] opacity-85">{tier.maxAdmins} Adm</p>
                     </div>
                   );
                 })}
@@ -3940,23 +4572,6 @@ export function VoiceRoomView({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  moderateMuteUser(member.userId, !memberSeat.muted);
-                                }}
-                                title={memberSeat.muted ? 'Unmute' : 'Mute'}
-                                className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/15 flex items-center justify-center text-[#FFE6A3] cursor-pointer"
-                              >
-                                {memberSeat.muted ? (
-                                  <Mic className="w-3.5 h-3.5 text-[#22C55E]" />
-                                ) : (
-                                  <MicOff className="w-3.5 h-3.5 text-[#FDA4AF]" />
-                                )}
-                              </button>
-                            )}
-
-                            {canModMember && memberSeat && (
-                              <button
-                                type="button"
-                                onClick={() => {
                                   moderateRemoveSeat(member.userId);
                                 }}
                                 title="Remove from Seat"
@@ -3990,250 +4605,351 @@ export function VoiceRoomView({
         </div>
       )}
 
-      {/* GIFT TRAY BOTTOM SHEET */}
+      {/* GIFT TRAY BOTTOM SHEET (Screenshot 2 Exact Luxury 4-Column Design) */}
       {giftDrawerOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end justify-center p-0"
-          onClick={() => setGiftDrawerOpen(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-end justify-center p-0"
+          onClick={() => {
+            setQtyMenuOpen(false);
+            setGiftDrawerOpen(false);
+          }}
         >
           <div
-            className="w-full max-w-2xl bg-[#191122] rounded-t-3xl border-t border-[#F5B731]/30 p-5 space-y-4 max-h-[85vh] overflow-y-auto"
+            className="w-full max-w-lg bg-[#1A1525]/98 rounded-t-[26px] border-t border-white/10 shadow-[0_-16px_50px_rgba(0,0,0,0.75)] flex flex-col max-h-[82vh]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="font-display text-lg font-bold text-[#F7F5F0]">Send Gift &amp; Charm</h3>
-                <p className="text-[11px] text-[#A9A4B2] flex items-center gap-1.5 mt-0.5">
-                  <span>Balance:</span>
-                  <LioCoinIcon size="xs" />
-                  <strong className="text-[#F5B731]">{user.coins.toLocaleString()} Lio Coin</strong>
-                </p>
+            {/* Top Recipient Header Row */}
+            <div className="flex items-center justify-between gap-2 px-4 pt-3.5 pb-2.5 shrink-0">
+              <div className="relative flex items-center gap-2.5 min-w-0">
+                <div className="relative w-10 h-10 shrink-0">
+                  {selectedRecipientAvatar ? (
+                    <img
+                      src={selectedRecipientAvatar}
+                      alt={selectedRecipientName}
+                      className="w-10 h-10 rounded-full object-cover ring-2 ring-[#F472B6]/80"
+                    />
+                  ) : (
+                    <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#F472B6] to-[#7C3AED] ring-2 ring-[#F472B6]/80 flex items-center justify-center text-white font-bold text-sm">
+                      {selectedRecipientName.slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#F472B6] ring-2 ring-[#1A1525] flex items-center justify-center">
+                    <Star className="w-2.5 h-2.5 text-white fill-white" />
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 min-w-0">
+                  <span className="text-[13px] text-[#C8C3D4]">To</span>
+                  <select
+                    value={recipientUid}
+                    onChange={(e) => setRecipientUid(e.target.value)}
+                    className="bg-transparent text-[14px] font-bold text-white focus:outline-none cursor-pointer truncate max-w-[190px]"
+                  >
+                    {recipientOptions.map((opt) => (
+                      <option key={opt.uid} value={opt.uid} className="bg-[#1A1525] text-white">
+                        {opt.uid === user.uid ? user.displayName : opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowTagBar((p) => !p)}
+                  title="Attach Relationship Tag"
+                  className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                    showTagBar || selectedGiftTag
+                      ? 'bg-[#38BDF8]/25 text-[#7DD3FC]'
+                      : 'bg-white/10 hover:bg-white/18 text-[#CBD5E1]'
+                  }`}
+                >
+                  <Megaphone className="w-4 h-4" />
+                </button>
                 <button
                   type="button"
                   onClick={() => {
+                    setQtyMenuOpen(false);
                     setGiftDrawerOpen(false);
-                    setBffModalOpen(true);
                   }}
-                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[#FFE6A3] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  aria-label="Close Gift Drawer"
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/18 flex items-center justify-center text-[#CBD5E1] cursor-pointer"
                 >
-                  <Heart className="w-3.5 h-3.5 text-[#F472B6]" />
-                  BFF Tags
-                </button>
-                <button
-                  onClick={onOpenTopUp}
-                  className="px-3.5 py-1.5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-bold cursor-pointer hover:brightness-105"
-                >
-                  + Top Up
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-3 text-xs bg-white/5 p-2.5 rounded-xl">
-              <span className="text-[#A9A4B2]">Recipient:</span>
-              <select
-                value={recipientUid}
-                onChange={(e) => setRecipientUid(e.target.value)}
-                className="bg-transparent text-[#FFE6A3] font-semibold focus:outline-none cursor-pointer"
-              >
-                {recipientOptions.map((opt) => (
-                  <option key={opt.uid} value={opt.uid} className="bg-[#191122] text-[#F7F5F0]">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Relationship Tag Selector (Gift se tag dene ka option) */}
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-semibold text-[#C9C3D1]">
-                Attach Relationship Tag (Optional):
-              </p>
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                <button
-                  type="button"
-                  onClick={() => setSelectedGiftTag(null)}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap cursor-pointer border transition-colors ${
-                    selectedGiftTag === null
-                      ? 'bg-white/20 border-white/50 text-white'
-                      : 'bg-white/5 border-white/10 text-[#A9A4B2]'
-                  }`}
-                >
-                  No Tag
-                </button>
-                {RELATIONSHIP_TAGS.map((tag) => {
-                  const active = selectedGiftTag === tag.id;
-                  return (
-                    <button
-                      key={tag.id}
-                      type="button"
-                      onClick={() => setSelectedGiftTag(tag.id)}
-                      className="px-2.5 py-1 rounded-full text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer border transition-all"
-                      style={
-                        active
-                          ? {
-                              background: `linear-gradient(90deg, ${tag.accentFrom}, ${tag.accentTo})`,
-                              borderColor: 'rgba(255,255,255,0.65)',
-                              color: '#FFFFFF',
-                            }
-                          : {
-                              backgroundColor: 'rgba(255,255,255,0.06)',
-                              borderColor: 'rgba(255,255,255,0.12)',
-                              color: '#D6D0DF',
-                            }
-                      }
-                    >
-                      <RelationshipTagIcon tagId={tag.id} className="w-3.5 h-3.5" />
-                      <span>{tag.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-              {(['all', 'classic', 'signature', 'royal', 'package'] as GiftTab[]).map((tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setGiftTab(tab)}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold capitalize whitespace-nowrap cursor-pointer transition-colors flex items-center gap-1 ${
-                    giftTab === tab
-                      ? tab === 'package'
-                        ? 'bg-[#2EC4B6] text-[#052E16]'
-                        : 'bg-[#F5B731] text-[#140E07]'
-                      : 'bg-white/8 text-[#C9C3D1] hover:bg-white/12'
-                  }`}
-                >
-                  <span>{tab === 'package' ? 'Package' : tab}</span>
-                  {tab === 'package' && totalPackageGiftCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-black/25 text-[10px] font-extrabold">
-                      {totalPackageGiftCount}
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-
-            {giftTab === 'package' ? (
-              availablePackageGifts.length === 0 ? (
-                <div className="rounded-2xl bg-white/5 border border-white/10 p-6 text-center space-y-1.5">
-                  <p className="text-2xl">🎁</p>
-                  <p className="text-xs font-bold text-[#F7F5F0]">Gift Package is Empty</p>
-                  <p className="text-[11px] text-[#A9A4B2]">
-                    Spin Family Gacha to win gifts into your Gift Package and send them here for free!
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
-                  {availablePackageGifts.map((pkg) => {
-                    const selected = activePackageGift?.id === pkg.id;
+            {/* Optional Relationship Tag Strip (Toggle via Megaphone icon) */}
+            {(showTagBar || selectedGiftTag) && (
+              <div className="px-4 pb-2 shrink-0">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGiftTag(null)}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-semibold whitespace-nowrap cursor-pointer border ${
+                      selectedGiftTag === null
+                        ? 'bg-white/20 border-white/50 text-white'
+                        : 'bg-white/5 border-white/10 text-[#A9A4B2]'
+                    }`}
+                  >
+                    No Tag
+                  </button>
+                  {RELATIONSHIP_TAGS.map((tag) => {
+                    const active = selectedGiftTag === tag.id;
                     return (
                       <button
-                        key={pkg.id}
+                        key={tag.id}
                         type="button"
-                        onClick={() => setSelectedPackageItemId(pkg.id)}
-                        className={`p-2.5 rounded-2xl flex flex-col items-center gap-1 relative transition-all cursor-pointer ${
-                          selected
-                            ? 'bg-[#12302E] border-2 border-[#2EC4B6] shadow-lg scale-105'
-                            : 'bg-white/5 border border-white/6 hover:bg-white/10'
-                        }`}
+                        onClick={() => setSelectedGiftTag(tag.id)}
+                        className="px-2.5 py-1 rounded-full text-[10px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer border"
+                        style={
+                          active
+                            ? {
+                                background: `linear-gradient(90deg, ${tag.accentFrom}, ${tag.accentTo})`,
+                                borderColor: 'rgba(255,255,255,0.65)',
+                                color: '#FFFFFF',
+                              }
+                            : {
+                                backgroundColor: 'rgba(255,255,255,0.06)',
+                                borderColor: 'rgba(255,255,255,0.12)',
+                                color: '#D6D0DF',
+                              }
+                        }
                       >
-                        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.2 rounded-full bg-[#F5B731] text-[#140E07] text-[9px] font-black">
-                          ×{pkg.count}
+                        <RelationshipTagIcon tagId={tag.id} className="w-3 h-3" />
+                        <span>{tag.label}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGiftDrawerOpen(false);
+                      setBffModalOpen(true);
+                    }}
+                    className="px-2.5 py-1 rounded-full bg-[#F472B6]/20 border border-[#F472B6]/40 text-[#FBCFE8] text-[10px] font-bold whitespace-nowrap cursor-pointer flex items-center gap-1"
+                  >
+                    <Heart className="w-3 h-3" />
+                    BFF
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Tabs Row (Exact Screenshot 2: Package | Gift | Special | VIP) */}
+            <div className="flex items-center gap-6 px-5 border-b border-white/6 shrink-0">
+              {(
+                [
+                  { id: 'package', label: 'Package' },
+                  { id: 'gift', label: 'Gift' },
+                  { id: 'special', label: 'Special' },
+                  { id: 'vip', label: 'VIP' },
+                ] as Array<{ id: GiftTab; label: string }>
+              ).map((tab) => {
+                const active = giftTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setGiftTab(tab.id);
+                      const firstForTab =
+                        tab.id === 'package'
+                          ? null
+                          : GIFTS.find((g) => (g.categoryTab || 'gift') === tab.id);
+                      if (firstForTab) setSelectedGift(firstForTab);
+                    }}
+                    className={`relative pb-2.5 pt-1 text-[14px] font-semibold transition-colors cursor-pointer flex items-center gap-1 ${
+                      active ? 'text-white' : 'text-[#9F9BB0] hover:text-white/85'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.id === 'package' && totalPackageGiftCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-[#F472B6] text-white text-[9px] font-black">
+                        {totalPackageGiftCount}
+                      </span>
+                    )}
+                    {active && (
+                      <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-5 h-[2.5px] rounded-full bg-white" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Sub-info Line: Charm +X , Gain up to Y Gold Coins */}
+            <div className="px-5 py-2.5 shrink-0 flex items-center justify-between gap-2">
+              {giftTab === 'package' ? (
+                <p className="text-[12px] text-[#B8B4C6]">
+                  {activePackageGift
+                    ? `Free Package Gift · Charm +${(activePackageGift.charmValue * Math.min(quantity, activePackageGift.count)).toLocaleString()}`
+                    : 'Spin Family Gacha to collect free Package gifts'}
+                </p>
+              ) : (
+                <p className="text-[12px] text-[#C8C3D4] tabular-nums">
+                  Charm +{totalGiftCharm.toLocaleString()} , Gain up to{' '}
+                  <strong className="text-[#F5B731] font-bold">
+                    {(totalGiftCost > 100 ? totalGiftCost * 2 : totalGiftCost).toLocaleString()} Gold Coins
+                  </strong>
+                </p>
+              )}
+            </div>
+
+            {/* 4-Column Frameless Gift Grid */}
+            <div className="px-3.5 pb-4 overflow-y-auto flex-1 min-h-[260px]">
+              {giftTab === 'package' ? (
+                availablePackageGifts.length === 0 ? (
+                  <div className="rounded-2xl bg-white/5 border border-white/10 p-8 text-center space-y-2 mt-4">
+                    <p className="text-3xl">🎁</p>
+                    <p className="text-sm font-bold text-white">Gift Package is Empty</p>
+                    <p className="text-[12px] text-[#A9A4B2]">
+                      Spin Family Gacha to win gifts into your Package and send them here for free!
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-4 gap-x-2 gap-y-4">
+                    {availablePackageGifts.map((pkg) => {
+                      const selected = activePackageGift?.id === pkg.id;
+                      return (
+                        <button
+                          key={pkg.id}
+                          type="button"
+                          onClick={() => setSelectedPackageItemId(pkg.id)}
+                          className={`relative flex flex-col items-center gap-1 rounded-2xl py-2 px-1 transition-all cursor-pointer ${
+                            selected ? 'bg-white/10 ring-1 ring-[#F472B6]/80' : 'hover:bg-white/5'
+                          }`}
+                        >
+                          <span className="absolute top-1 right-1 px-1.5 py-0.2 rounded-full bg-[#F5B731] text-[#140E07] text-[9px] font-black">
+                            ×{pkg.count}
+                          </span>
+                          <span className="text-4xl leading-none py-2">{pkg.emoji}</span>
+                          <span className="text-[11px] font-medium text-white truncate w-full text-center">
+                            {pkg.name}
+                          </span>
+                          <span className="text-[10px] font-bold text-[#34D399]">Free</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              ) : (
+                <div className="grid grid-cols-4 gap-x-1.5 gap-y-4">
+                  {GIFTS.filter((g) => (g.categoryTab || 'gift') === giftTab).map((gift) => {
+                    const selected = selectedGift.id === gift.id;
+                    const badgeStyle =
+                      gift.badge === 'RIDE'
+                        ? 'bg-[#0EA5E9] text-white'
+                        : gift.badge === 'LUX'
+                          ? 'bg-[#F97316] text-white'
+                          : gift.badge === 'Goddess'
+                            ? 'bg-gradient-to-r from-[#FB7185] to-[#F97316] text-white'
+                            : gift.badge === 'VIP'
+                              ? 'bg-gradient-to-r from-[#C084FC] to-[#F59E0B] text-white'
+                              : '';
+                    return (
+                      <button
+                        key={gift.id}
+                        type="button"
+                        onClick={() => setSelectedGift(gift)}
+                        className={`relative flex flex-col items-center rounded-2xl pt-2 pb-1.5 px-1 transition-all cursor-pointer ${
+                          selected
+                            ? 'scale-105'
+                            : 'hover:scale-[1.03]'
+                        }`}
+                        style={
+                          selected
+                            ? {
+                                background: `radial-gradient(circle at 50% 42%, ${gift.accentHex}38 0%, rgba(255,255,255,0.06) 62%, transparent 100%)`,
+                              }
+                            : undefined
+                        }
+                      >
+                        {gift.badge && (
+                          <span
+                            className={`absolute top-0.5 right-1 z-10 px-1.5 py-[1px] rounded-full text-[8.5px] font-extrabold tracking-wide leading-tight shadow ${badgeStyle}`}
+                          >
+                            {gift.badge}
+                          </span>
+                        )}
+                        <div className="mb-1">
+                          <GiftIcon giftId={gift.id} size="lg" frameless />
+                        </div>
+                        <span className="text-[11px] font-medium text-[#F3F4F6] truncate w-full text-center leading-tight">
+                          {gift.name}
                         </span>
-                        <span className="text-2xl leading-none py-0.5">{pkg.emoji}</span>
-                        <span className="text-[10px] font-bold text-[#F7F5F0] truncate w-full text-center">
-                          {pkg.name}
-                        </span>
-                        <span className="text-[9px] text-[#2EC4B6] font-extrabold">
-                          Free · +{pkg.charmValue}
+                        <span className="mt-0.5 text-[11px] font-semibold text-[#F5C542] flex items-center gap-0.5 tabular-nums">
+                          <LioCoinIcon size="xs" />
+                          <span>{gift.coinCost.toLocaleString()}</span>
                         </span>
                       </button>
                     );
                   })}
                 </div>
-              )
-            ) : (
-              <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
-                {GIFTS.filter((g) => giftTab === 'all' || g.tier === giftTab).map((gift) => {
-                  const selected = selectedGift.id === gift.id;
-                  return (
-                    <button
-                      key={gift.id}
-                      onClick={() => setSelectedGift(gift)}
-                      className={`p-2.5 rounded-2xl flex flex-col items-center gap-1 transition-all cursor-pointer ${
-                        selected
-                          ? 'bg-[#2A1D34] border-2 border-[#F5B731] shadow-lg scale-105'
-                          : 'bg-white/5 border border-white/6 hover:bg-white/10'
-                      }`}
-                    >
-                      <GiftIcon giftId={gift.id} size="sm" />
-                      <span className="text-[10px] font-bold text-[#F7F5F0] truncate w-full text-center">
-                        {gift.name}
-                      </span>
-                      <span className="text-[9px] text-[#F5B731] flex items-center gap-0.5">
-                        <LioCoinIcon size="xs" /> {gift.coinCost}
-                      </span>
-                      <span className="text-[8px] text-[#34D399] font-bold">
-                        +{gift.charmValue} Charm
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {giftTab !== 'package' && (
-              <div
-                className={`rounded-xl px-3 py-2 text-[11px] font-semibold flex items-center justify-between gap-2 border ${
-                  totalGiftCost > 100
-                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
-                    : 'bg-white/5 border-white/10 text-[#C9C3D1]'
-                }`}
-              >
-                <span>
-                  {totalGiftCost > 100
-                    ? '🍀 Receiver Lucky Coin Active: 10%, 30%, 60%, 80%, 100% or DOUBLE (200%)!'
-                    : 'Tip: Send >100 Coins so Receiver wins 10%–200% Lucky Lio Coin!'}
-                </span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-              <div className="flex items-center gap-1.5">
-                {QUANTITIES.map((qty) => (
-                  <button
-                    key={qty}
-                    onClick={() => setQuantity(qty)}
-                    className={`w-8 h-8 rounded-lg text-xs font-bold cursor-pointer ${
-                      quantity === qty ? 'bg-[#F5B731] text-[#140E07]' : 'bg-white/8 text-[#C9C3D1]'
-                    }`}
-                  >
-                    ×{qty}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                onClick={handleGiftSubmit}
-                disabled={sendingGift || (giftTab === 'package' && !activePackageGift)}
-                className="flex-1 min-h-[44px] px-4 rounded-xl bg-gradient-to-r from-[#EC4899] to-[#BE185D] hover:brightness-110 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer shadow-lg disabled:opacity-50"
-              >
-                <Gift className="w-4 h-4" />
-                <span>
-                  {sendingGift
-                    ? 'Sending...'
-                    : giftTab === 'package'
-                      ? activePackageGift
-                        ? `Send Free (+${(activePackageGift.charmValue * Math.min(quantity, activePackageGift.count)).toLocaleString()} Charm)`
-                        : 'Select Package Gift'
-                      : `Send (${totalGiftCost.toLocaleString()} Coins · +${totalGiftCharm.toLocaleString()} Charm)`}
-                </span>
-              </button>
+              )}
             </div>
 
-            {giftError && <p className="text-xs text-[#FDA4AF] text-center">{giftError}</p>}
+            {giftError && (
+              <p className="px-4 pb-1 text-[11px] text-[#FDA4AF] text-center shrink-0">{giftError}</p>
+            )}
+
+            {/* Bottom Action Bar: Left Balance Pill + Right [qty ▾ | Send] Pill */}
+            <div className="px-4 py-3 border-t border-white/6 bg-[#171222] flex items-center justify-between gap-3 shrink-0">
+              {/* Balance Pill */}
+              <div className="h-10 pl-2 pr-2 rounded-full bg-[#2A2336] border border-white/6 flex items-center gap-2 min-w-0">
+                <LioCoinIcon size="md" />
+                <span className="text-[13px] font-bold text-[#F5C542] tabular-nums truncate">
+                  {user.coins.toLocaleString()}
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenTopUp}
+                  aria-label="Top up coins"
+                  className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-[#F5C542] cursor-pointer shrink-0"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={2.8} />
+                </button>
+              </div>
+
+              {/* Quantity Dropdown + Pink Send Button Pill */}
+              <div className="relative h-10 rounded-full bg-[#2A2336] border border-white/8 p-0.5 flex items-center shrink-0">
+                {qtyMenuOpen && (
+                  <div className="absolute bottom-12 left-0 w-16 rounded-2xl bg-[#272033] border border-white/12 shadow-2xl py-1 flex flex-col z-20">
+                    {QUANTITIES.map((qty) => (
+                      <button
+                        key={qty}
+                        type="button"
+                        onClick={() => {
+                          setQuantity(qty);
+                          setQtyMenuOpen(false);
+                        }}
+                        className={`px-3 py-1.5 text-xs font-bold cursor-pointer hover:bg-white/10 ${
+                          quantity === qty ? 'text-[#F472B6]' : 'text-white'
+                        }`}
+                      >
+                        ×{qty}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setQtyMenuOpen((p) => !p)}
+                  className="h-full pl-3.5 pr-2 text-[13px] font-bold text-white flex items-center gap-1 cursor-pointer tabular-nums"
+                >
+                  <span>{quantity}</span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#CBD5E1]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleGiftSubmit}
+                  disabled={sendingGift || (giftTab === 'package' && !activePackageGift)}
+                  className="h-full px-5 rounded-full bg-gradient-to-r from-[#F472B6] to-[#EC4899] hover:brightness-110 text-white text-[13px] font-bold cursor-pointer disabled:opacity-50 shadow-[0_2px_14px_rgba(236,72,153,0.45)]"
+                >
+                  {sendingGift ? 'Sending...' : 'Send'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -4933,6 +5649,38 @@ export function VoiceRoomView({
           currentUser={user}
           room={room}
           publicProfile={leaderboard.find((p) => p.uid === profileTarget.uid)}
+          isCelebrity={celebrityUidSet.has(profileTarget.uid)}
+          isOwner={isOwnerBadgeUser(profileTarget.uid)}
+          liveRoom={(() => {
+            const pUid = profileTarget.uid;
+            const inCur =
+              roomState.participants.some((p) => p.userId === pUid) ||
+              roomState.seats.some((s) => s.userId === pUid);
+            if (inCur) return room;
+            const foundEntry = Object.entries(liveRoomUsers).find(([, uids]) => uids.includes(pUid));
+            return foundEntry ? allRooms.find((r) => r.roomId === foundEntry[0]) || null : null;
+          })()}
+          canLeaveOwnSeat={profileTarget.uid === user.uid && Boolean(mySeat)}
+          onLeaveOwnSeat={() => {
+            leaveSeat();
+            setProfileTarget(null);
+          }}
+          canModerate={canModerateTarget(profileTarget.uid)}
+          targetOnSeat={roomState.seats.some((s) => s.userId === profileTarget.uid)}
+          onRemoveFromSeat={() => {
+            moderateRemoveSeat(profileTarget.uid);
+            setProfileTarget(null);
+          }}
+          onKickFromRoom={() => {
+            moderateKickUser(profileTarget.uid);
+            setProfileTarget(null);
+          }}
+          onEnterRoom={(targetRoom) => {
+            setProfileTarget(null);
+            if (targetRoom.roomId !== room.roomId) {
+              onSelectRoom?.(targetRoom);
+            }
+          }}
           onClose={() => setProfileTarget(null)}
           onSendGift={(member) => {
             setRecipientUid(member.uid);
@@ -4940,7 +5688,7 @@ export function VoiceRoomView({
           }}
           onFlirt={(member) => {
             const text = `👋 Hey @${member.displayName}! Say hi!`;
-            postRoomMessage(room.roomId, user, text, 'chat')
+            postRoomMessage(room.roomId, user, text, 'chat', myFamilyBadge)
               .then((saved) => {
                 appendUniqueMessage(saved);
                 broadcastChat(saved);
@@ -4950,6 +5698,122 @@ export function VoiceRoomView({
           }}
           onToast={showNotice}
         />
+      )}
+
+      {/* DROP SHARED ROOM RED PACKET MODAL */}
+      {redPacketModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setRedPacketModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-gradient-to-b from-[#991B1B] via-[#7F1D1D] to-[#450A0A] border border-[#FDE047]/60 p-5 shadow-2xl text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <span className="text-2xl">🧧</span>
+                <div>
+                  <h3 className="text-base font-black text-[#FEF08A]">Room Red Packet</h3>
+                  <p className="text-[11px] text-[#FECACA]">Every member in this room can claim a share</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRedPacketModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-black/30 flex items-center justify-center text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Total Coins</label>
+                <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                  {[500, 1000, 5000, 10000].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setRpTotalCoins(amt)}
+                      className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
+                        rpTotalCoins === amt
+                          ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
+                          : 'bg-black/25 text-white border-white/15 hover:bg-black/35'
+                      }`}
+                    >
+                      {amt >= 1000 ? `${amt / 1000}K` : amt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Shares (People)</label>
+                <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                  {[3, 5, 10].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setRpTotalShares(cnt)}
+                      className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
+                        rpTotalShares === cnt
+                          ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
+                          : 'bg-black/25 text-white border-white/15 hover:bg-black/35'
+                      }`}
+                    >
+                      {cnt} Shares
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-[#FDE68A] uppercase tracking-wider">Message</label>
+                <input
+                  value={rpMessage}
+                  onChange={(e) => setRpMessage(e.target.value)}
+                  maxLength={60}
+                  className="mt-1.5 w-full rounded-xl bg-black/30 border border-white/20 px-3 py-2 text-xs text-white placeholder-white/50 focus:outline-none focus:border-[#FDE047]"
+                  placeholder="Good luck everyone!"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={rpSubmitting || user.coins < rpTotalCoins || !onCreateRedPacket}
+                onClick={async () => {
+                  if (!onCreateRedPacket) return;
+                  setRpSubmitting(true);
+                  try {
+                    const res = await onCreateRedPacket({
+                      scope: 'room',
+                      targetId: room.roomId,
+                      totalCoins: rpTotalCoins,
+                      totalShares: rpTotalShares,
+                      message: rpMessage.trim() || 'Luck for the whole room!',
+                    });
+                    if (res.success) {
+                      setRedPacketModalOpen(false);
+                      showNotice(`🧧 Dropped ${rpTotalCoins.toLocaleString()} Coin Red Packet (${rpTotalShares} shares)!`);
+                    } else {
+                      showNotice(res.error || 'Could not send red packet.');
+                    }
+                  } finally {
+                    setRpSubmitting(false);
+                  }
+                }}
+                className="w-full py-2.5 rounded-2xl bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-[#7F1D1D] font-black text-sm shadow-lg cursor-pointer disabled:opacity-50"
+              >
+                {user.coins < rpTotalCoins
+                  ? 'Not enough Lio Coins'
+                  : rpSubmitting
+                    ? 'Sending...'
+                    : `Send ${rpTotalCoins.toLocaleString()} Coins`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

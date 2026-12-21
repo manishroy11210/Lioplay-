@@ -51,6 +51,8 @@
         "charmLevel": { "type": "number" },
         "giftsSentCount": { "type": "number" },
         "giftsReceivedCount": { "type": "number" },
+        "vipActive": { "type": "boolean" },
+        "vipLevel": { "type": "number" },
         "banned": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -87,6 +89,7 @@
         "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "senderVipLevel": { "type": "number" },
         "text": { "type": "string", "minLength": 1, "maxLength": 240 },
         "kind": { "type": "string", "enum": ["chat", "gift", "game", "system"] },
         "createdAt": { "type": "string", "format": "date-time" }

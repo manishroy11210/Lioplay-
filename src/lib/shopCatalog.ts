@@ -302,7 +302,7 @@ export const VIP_PLANS: VipPlan[] = [
     priceInr: 599,
     originalInr: 799,
     badge: '25% OFF',
-    growthBonus: 300,
+    growthBonus: 0,
     monthlyCoins: 900,
   },
   {
@@ -310,7 +310,7 @@ export const VIP_PLANS: VipPlan[] = [
     label: '1-Month VIP',
     durationDays: 30,
     priceInr: 799,
-    growthBonus: 350,
+    growthBonus: 100,
     monthlyCoins: 1000,
   },
   {
@@ -320,7 +320,7 @@ export const VIP_PLANS: VipPlan[] = [
     priceInr: 2199,
     originalInr: 2397,
     badge: 'Popular',
-    growthBonus: 1100,
+    growthBonus: 300,
     monthlyCoins: 1200,
   },
   {
@@ -330,19 +330,99 @@ export const VIP_PLANS: VipPlan[] = [
     priceInr: 8999,
     originalInr: 9588,
     badge: 'Best Value',
-    growthBonus: 4800,
+    growthBonus: 380,
     monthlyCoins: 1800,
   },
 ];
 
+export const VIP_COINS_PER_GROWTH_BATCH = 1000;
+export const VIP_GROWTH_PER_BATCH = 2;
+
+export const VIP_COIN_THRESHOLDS = [
+  0,
+  200_000,
+  500_000,
+  1_000_000,
+  2_000_000,
+  50_000_000,
+  100_000_000,
+  200_000_000,
+  500_000_000,
+  1_000_000_000,
+  2_000_000_000,
+  5_000_000_000,
+] as const;
+
+export const VIP_LEVEL_THRESHOLDS = [
+  0, 400, 1000, 2000, 4000, 100000, 200000, 400000, 1000000, 2000000, 4000000, 10000000,
+] as const;
+
 export function getVipLevel(growth: number): number {
-  const thresholds = [0, 300, 700, 1200, 2000, 3000, 4500, 6500, 9000, 12000, 16000, 21000];
   let level = 1;
-  for (let i = 0; i < thresholds.length; i++) {
-    if (growth >= thresholds[i]) level = i + 1;
+  for (let i = 0; i < VIP_LEVEL_THRESHOLDS.length; i++) {
+    if (growth >= VIP_LEVEL_THRESHOLDS[i]) level = i + 1;
   }
   return Math.min(12, level);
 }
+
+export function getVipProgressInfo(growth: number): {
+  level: number;
+  currentMin: number;
+  nextMin: number;
+  pct: number;
+  isMax: boolean;
+} {
+  const safe = Math.max(0, Math.floor(growth || 0));
+  const level = getVipLevel(safe);
+  const currentMin = VIP_LEVEL_THRESHOLDS[level - 1] ?? 0;
+  const isMax = level >= 12;
+  const nextMin = isMax ? currentMin : (VIP_LEVEL_THRESHOLDS[level] ?? currentMin + 5000);
+  const span = Math.max(1, nextMin - currentMin);
+  const pct = isMax ? 100 : Math.min(100, Math.max(0, Math.round(((safe - currentMin) / span) * 100)));
+  return { level, currentMin, nextMin, pct, isMax };
+}
+
+/**
+ * Exact VIP Growth rule: 1,000 Lio Coin spent = +2 VIP Growth Points.
+ * Tracks remainder coins so smaller gifts add up cleanly to the next +2 pts.
+ */
+export function calculateVipGrowthFromSpend(
+  coinsSpent: number,
+  currentRemainder = 0,
+): { growthEarned: number; nextRemainder: number; batches: number } {
+  const safeSpent = Math.max(0, Math.floor(coinsSpent || 0));
+  const safeRem = Math.max(0, Math.floor(currentRemainder || 0));
+  const total = safeSpent + safeRem;
+  const batches = Math.floor(total / VIP_COINS_PER_GROWTH_BATCH);
+  return {
+    growthEarned: batches * VIP_GROWTH_PER_BATCH,
+    nextRemainder: total % VIP_COINS_PER_GROWTH_BATCH,
+    batches,
+  };
+}
+
+export interface VipRelegationRow {
+  level: number;
+  label: string;
+  period: string;
+  target: string;
+  deduct: string;
+}
+
+export const VIP_RELEGATION_TABLE: VipRelegationRow[] = [
+  { level: 1, label: 'VIP1', period: '\\', target: '\\', deduct: '\\' },
+  { level: 2, label: 'VIP2', period: '30 Days', target: '30', deduct: '1,000' },
+  { level: 3, label: 'VIP3', period: '30 Days', target: '100', deduct: '4,000' },
+  { level: 4, label: 'VIP4', period: '45 Days', target: '500', deduct: '20,000' },
+  { level: 5, label: 'VIP5', period: '60 Days', target: '1,000', deduct: '35,000' },
+  { level: 6, label: 'VIP6', period: '60 Days', target: '3,000', deduct: '80,000' },
+  { level: 7, label: 'VIP7', period: '75 Days', target: '6,000', deduct: '160,000' },
+  { level: 8, label: 'VIP8', period: '75 Days', target: '10,000', deduct: '300,000' },
+  { level: 9, label: 'VIP9', period: '90 Days', target: '18,000', deduct: '480,000' },
+  { level: 10, label: 'VIP10', period: '90 Days', target: '30,000', deduct: '920,000' },
+  { level: 11, label: 'VIP11', period: '105 Days', target: '100,000', deduct: '2,800,000' },
+  { level: 12, label: 'VIP12', period: '120 days', target: '120,000', deduct: '3,200,000' },
+];
 
 export function getFrameRingClass(frameId: string | null): string {
   switch (frameId) {
@@ -411,6 +491,7 @@ export interface UserExtras {
   vipActive: boolean;
   vipExpiresAt: number | null;
   vipGrowth: number;
+  vipSpendRemainder: number;
   language: 'English' | 'Hinglish';
   soundEnabled: boolean;
   customAvatarUrl: string | null;
@@ -432,6 +513,7 @@ const DEFAULT_EXTRAS: UserExtras = {
   vipActive: false,
   vipExpiresAt: null,
   vipGrowth: 0,
+  vipSpendRemainder: 0,
   language: 'English',
   soundEnabled: true,
   customAvatarUrl: null,
@@ -458,6 +540,7 @@ export function loadUserExtras(uid: string): UserExtras {
       vipActive: Boolean(parsed.vipActive && (!parsed.vipExpiresAt || parsed.vipExpiresAt > Date.now())),
       vipExpiresAt: parsed.vipExpiresAt ?? null,
       vipGrowth: Number(parsed.vipGrowth || 0),
+      vipSpendRemainder: Math.max(0, Math.floor(Number(parsed.vipSpendRemainder || 0))),
       language: parsed.language === 'Hinglish' ? 'Hinglish' : 'English',
       soundEnabled: parsed.soundEnabled !== false,
       customAvatarUrl: typeof parsed.customAvatarUrl === 'string' ? parsed.customAvatarUrl : null,

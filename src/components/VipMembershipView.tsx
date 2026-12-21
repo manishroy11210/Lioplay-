@@ -6,10 +6,12 @@ import {
   Cloud,
   Crown,
   Gift,
+  HelpCircle,
   IdCard,
   Megaphone,
   MessageSquare,
   Palette,
+  Play,
   Radio,
   Shield,
   ShieldAlert,
@@ -18,10 +20,23 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { getVipLevel, VIP_PLANS, type UserExtras, type VipPlan } from '../lib/shopCatalog';
-import { playWinFanfare } from '../lib/sound';
+import {
+  getVipLevel,
+  getVipProgressInfo,
+  VIP_COIN_THRESHOLDS,
+  VIP_COINS_PER_GROWTH_BATCH,
+  VIP_GROWTH_PER_BATCH,
+  VIP_LEVEL_THRESHOLDS,
+  VIP_PLANS,
+  VIP_RELEGATION_TABLE,
+  type UserExtras,
+  type VipPlan,
+} from '../lib/shopCatalog';
+import { playVipEntrySound, playWinFanfare } from '../lib/sound';
 import type { UserAccount } from '../types';
 import { LioCoinIcon } from './LioCoinIcon';
+import { VipBadge } from './VipBadge';
+import { getVipEntryTheme, VipEntryBanner, type VipEntryEvent } from './VipEntryBanner';
 
 interface VipMembershipViewProps {
   user: UserAccount | null;
@@ -42,13 +57,13 @@ interface PrivilegeItem {
 
 const PRIVILEGES: PrivilegeItem[] = [
   { id: 'signin', title: 'Sign-In Rewards', sub: 'Up to 1,800 Lio Coin/mo', minVip: 1, icon: LioCoinIcon as unknown as typeof Crown },
-  { id: 'upgrades', title: 'Faster Upgrades', sub: 'Unlocks at VIP1', minVip: 1, icon: TrendingUp },
+  { id: 'upgrades', title: 'Faster Upgrades', sub: '1,000 Coin = +2 Growth', minVip: 1, icon: TrendingUp },
   { id: 'room', title: 'VIP Room', sub: 'Spotlight voice rooms', minVip: 1, icon: Radio },
   { id: 'bubble', title: 'Chat Bubble', sub: 'Exclusive chat styles', minVip: 1, icon: MessageSquare },
-  { id: 'badge', title: 'VIP Badge', sub: 'Special V1–V12 shield', minVip: 1, icon: Shield },
+  { id: 'badge', title: 'VIP Badge', sub: 'V1–V12 wing shields', minVip: 1, icon: Shield },
   { id: 'color', title: 'Nickname Color', sub: 'Stand out in room chat', minVip: 1, icon: Palette },
   { id: 'roaming', title: 'Chat Roaming', sub: 'Cloud sync 180 days', minVip: 1, icon: Cloud },
-  { id: 'entrance', title: 'Entrance Effect', sub: 'Unlocks at VIP2', minVip: 2, icon: Sparkles },
+  { id: 'entrance', title: 'Entrance Effect', sub: 'Unlocks at VIP1–12', minVip: 1, icon: Sparkles },
   { id: 'gifts', title: 'VIP Gifts', sub: 'Unlocks at VIP3', minVip: 3, icon: Gift },
   { id: 'notice', title: 'Serverwide Notice', sub: 'Unlocks at VIP5', minVip: 5, icon: Megaphone },
   { id: 'frame', title: 'Advanced Frame', sub: 'Unlocks at VIP6', minVip: 6, icon: Award },
@@ -56,6 +71,24 @@ const PRIVILEGES: PrivilegeItem[] = [
   { id: 'title', title: 'Exclusive Title', sub: 'Unlocks at VIP8', minVip: 8, icon: Crown },
   { id: 'friends', title: 'More Friends', sub: 'Unlocks at VIP2', minVip: 2, icon: Users },
   { id: 'mute', title: 'Mute Protection', sub: 'Unlocks at VIP12', minVip: 12, icon: ShieldAlert },
+];
+
+const VIP_BADGE_PAIRS: Array<{ label: string; levels: [number, number] }> = [
+  { label: 'VIP1-2', levels: [1, 2] },
+  { label: 'VIP3-4', levels: [3, 4] },
+  { label: 'VIP5-6', levels: [5, 6] },
+  { label: 'VIP7-8', levels: [7, 8] },
+  { label: 'VIP9-10', levels: [9, 10] },
+  { label: 'VIP11-12', levels: [11, 12] },
+];
+
+const VIP_ENTRANCE_SHOWCASE: Array<{ level: number; label: string; bg: string }> = [
+  { level: 2, label: 'VIP2', bg: 'bg-[#D1FAE5]' },
+  { level: 4, label: 'VIP4', bg: 'bg-[#E0F2FE]' },
+  { level: 6, label: 'VIP6', bg: 'bg-[#F3E8FF]' },
+  { level: 8, label: 'VIP8', bg: 'bg-[#FEF9C3]' },
+  { level: 10, label: 'VIP10', bg: 'bg-[#FFEDD5]' },
+  { level: 12, label: 'VIP12', bg: 'bg-[#DBEAFE]' },
 ];
 
 export function VipMembershipView({
@@ -68,12 +101,17 @@ export function VipMembershipView({
 }: VipMembershipViewProps) {
   const [selectedPerk, setSelectedPerk] = useState<PrivilegeItem | null>(null);
   const [subscribeOpen, setSubscribeOpen] = useState(false);
+  const [aboutVipOpen, setAboutVipOpen] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<VipPlan>(VIP_PLANS[0]);
   const [agreed, setAgreed] = useState(true);
   const [giftPreviewIdx, setGiftPreviewIdx] = useState<number>(0);
+  const [livePreviewEntry, setLivePreviewEntry] = useState<VipEntryEvent | null>(null);
 
   const vipLevel = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
   const displayLevel = Math.max(1, vipLevel);
+  const progress = getVipProgressInfo(extras.vipGrowth);
+  const coinRemainder = Math.max(0, extras.vipSpendRemainder || 0);
+  const coinsToNextBatch = VIP_COINS_PER_GROWTH_BATCH - (coinRemainder % VIP_COINS_PER_GROWTH_BATCH);
 
   const handleConfirmVip = () => {
     if (!user) {
@@ -84,7 +122,26 @@ export function VipMembershipView({
     onActivateVip(selectedPlan);
     playWinFanfare();
     setSubscribeOpen(false);
-    onShareToast(`VIP activated (${selectedPlan.label}) · Test Mode!`);
+    onShareToast(`VIP activated (${selectedPlan.label}) · +${selectedPlan.growthBonus} Growth Pts!`);
+  };
+
+  const triggerEntrancePreview = (level: number) => {
+    const entry: VipEntryEvent = {
+      id: `prev_${level}_${Date.now()}`,
+      userId: user?.uid || 'preview',
+      displayName: user?.displayName || 'Lio Star',
+      photoURL: extras.customAvatarUrl || user?.photoURL,
+      vipLevel: level,
+      timestamp: Date.now(),
+    };
+    setLivePreviewEntry(entry);
+    if (extras.soundEnabled !== false) {
+      playVipEntrySound(level);
+    }
+    const durMs = Math.round(getVipEntryTheme(level).durationSec * 1000) + 150;
+    window.setTimeout(() => {
+      setLivePreviewEntry((prev) => (prev?.id === entry.id ? null : prev));
+    }, durMs);
   };
 
   const vipGiftsPreview = [
@@ -95,6 +152,16 @@ export function VipMembershipView({
 
   return (
     <div className="space-y-5 pb-28 md:pb-12 max-w-4xl mx-auto">
+      {/* Live Full-Sweep VIP Entry Preview Overlay */}
+      {livePreviewEntry && (
+        <div
+          className="pointer-events-none fixed inset-x-0 z-[90] flex justify-center px-3 overflow-hidden"
+          style={{ top: '22%' }}
+        >
+          <VipEntryBanner key={livePreviewEntry.id} entry={livePreviewEntry} mode="live" />
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -109,27 +176,39 @@ export function VipMembershipView({
             My Membership
           </h1>
         </div>
-        <span className="text-xs font-semibold text-[#F5B731]">
-          {extras.vipActive ? `VIP ${vipLevel} Active` : 'Not Active'}
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAboutVipOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-white/8 hover:bg-white/14 text-[11px] font-semibold text-[#FFE6A3] cursor-pointer"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>About VIP</span>
+          </button>
+        </div>
       </div>
 
       {/* Top Notice Banner */}
-      <div className="rounded-2xl bg-[#3B2A14] border border-[#F5B731]/35 px-4 py-3 text-xs text-[#FFE6A3]">
-        {extras.vipActive && extras.vipExpiresAt
-          ? `Your Lio Play VIP${vipLevel} privileges are active until ${new Date(extras.vipExpiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.`
-          : 'Activate or renew your VIP subscription to unlock exclusive Lio Play privileges.'}
+      <div className="rounded-2xl bg-[#3B2A14] border border-[#F5B731]/35 px-4 py-3 text-xs text-[#FFE6A3] flex items-center justify-between gap-3">
+        <span>
+          {extras.vipActive && extras.vipExpiresAt
+            ? `Your Lio Play VIP${vipLevel} privileges are active until ${new Date(extras.vipExpiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.`
+            : 'Activate or renew your VIP subscription to unlock V1–V12 wing badges & room entry effects.'}
+        </span>
+        <span className="shrink-0 text-[10px] font-extrabold text-[#FDE047] bg-black/30 px-2 py-1 rounded-full">
+          {extras.vipActive ? `VIP${vipLevel}` : 'Inactive'}
+        </span>
       </div>
 
       {/* Hero Metallic VIP Tier Card */}
-      <section className="rounded-3xl bg-gradient-to-br from-[#3D3124] via-[#2B221D] to-[#1A1318] border border-[#E5B869]/40 p-5 sm:p-6 space-y-5 shadow-xl">
-        <div className="flex items-center justify-between gap-4">
+      <section className="rounded-3xl bg-gradient-to-br from-[#3D3124] via-[#2B221D] to-[#1A1318] border border-[#E5B869]/40 p-5 sm:p-6 space-y-5 shadow-xl relative overflow-hidden">
+        <div className="flex items-center justify-between gap-4 relative z-10">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="w-14 h-14 rounded-full overflow-hidden ring-2 ring-[#F5B731]/80 bg-[#1B1218] flex items-center justify-center shrink-0">
-              {user?.photoURL ? (
+              {extras.customAvatarUrl || user?.photoURL ? (
                 <img
-                  src={user.photoURL}
-                  alt={user.displayName}
+                  src={extras.customAvatarUrl || user?.photoURL}
+                  alt={user?.displayName || 'Member'}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
@@ -143,29 +222,60 @@ export function VipMembershipView({
               <p className="font-display text-lg font-bold text-[#F7F5F0] truncate">
                 {user ? user.displayName : 'Guest Member'}
               </p>
-              <p className="text-xs text-[#C9C3D1] tabular-nums">
+              <p className="text-xs text-[#E5B869] tabular-nums font-semibold">
                 Growth {extras.vipGrowth.toLocaleString()} pts
+                {!progress.isMax && (
+                  <span className="text-[#C9C3D1] font-normal">
+                    {' '}
+                    / {progress.nextMin.toLocaleString()}
+                  </span>
+                )}
               </p>
             </div>
           </div>
 
-          <div className="h-14 px-4 rounded-2xl bg-gradient-to-br from-[#FDE68A] via-[#F5B731] to-[#B45309] flex items-center justify-center shadow-lg shrink-0">
-            <span className="font-display text-2xl font-extrabold text-[#1B1209]">
-              V{displayLevel}
+          <button
+            type="button"
+            onClick={() => triggerEntrancePreview(displayLevel)}
+            title="Tap to preview your VIP room entry effect"
+            className="shrink-0 flex flex-col items-center gap-1 cursor-pointer hover:scale-105 transition-transform"
+          >
+            <VipBadge level={displayLevel} size="xl" glow />
+            <span className="text-[9px] font-bold text-[#FDE68A] uppercase tracking-wider">
+              Preview Entry
             </span>
-          </div>
+          </button>
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs tabular-nums text-[#E5B869]">
+        {/* Exact Growth Rule Pill */}
+        <div className="rounded-2xl bg-black/35 border border-[#F5B731]/25 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2 text-[#FFE6A3] font-semibold">
+            <LioCoinIcon size="xs" />
+            <span>
+              {VIP_COINS_PER_GROWTH_BATCH.toLocaleString()} Lio Coin = +{VIP_GROWTH_PER_BATCH} VIP Growth Pts
+            </span>
+          </div>
+          <span className="text-[10px] font-bold text-[#C9C3D1] tabular-nums shrink-0">
+            {coinsToNextBatch.toLocaleString()} more coin → +2 pts
+          </span>
+        </div>
+
+        <div className="space-y-1.5 relative z-10">
+          <div className="flex items-center justify-between text-xs tabular-nums text-[#E5B869] font-semibold">
             <span>V{displayLevel}</span>
-            <span>{extras.vipActive ? 'Privilege Active' : 'Activate VIP to unlock'}</span>
+            <span>
+              {extras.vipActive
+                ? progress.isMax
+                  ? 'MAX VIP12 Sovereign'
+                  : `${progress.pct}% to V${displayLevel + 1}`
+                : 'Activate VIP to unlock'}
+            </span>
             <span>V{Math.min(12, displayLevel + 1)}</span>
           </div>
-          <div className="h-2 rounded-full bg-black/40 overflow-hidden">
+          <div className="h-2.5 rounded-full bg-black/45 overflow-hidden">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-[#F5B731] to-[#FDE68A]"
-              style={{ width: `${Math.min(100, Math.max(8, (extras.vipGrowth % 1000) / 10))}%` }}
+              className="h-full rounded-full bg-gradient-to-r from-[#F59E0B] via-[#FDE047] to-[#F5B731] transition-all duration-300"
+              style={{ width: `${Math.max(4, progress.pct)}%` }}
             />
           </div>
         </div>
@@ -245,16 +355,41 @@ export function VipMembershipView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-3xl bg-[#22171D] border border-[#D4A14E]/35 p-6 space-y-4"
+            className={`w-full rounded-3xl overflow-hidden shadow-2xl ${
+              selectedPerk.id === 'badge' || selectedPerk.id === 'entrance'
+                ? 'max-w-sm bg-white text-[#1E1E2E] p-5 space-y-4'
+                : 'max-w-sm bg-[#22171D] border border-[#D4A14E]/35 p-6 space-y-4 text-[#F7F5F0]'
+            }`}
           >
+            {/* Header tailored to light reference modal for Badge & Entrance Effect */}
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-bold text-[#F7F5F0]">
-                {selectedPerk.title}
-              </h3>
+              <div className="flex-1 text-center pl-8">
+                <h3
+                  className={`font-display text-xl font-extrabold ${
+                    selectedPerk.id === 'badge' || selectedPerk.id === 'entrance'
+                      ? 'text-[#1E1E2E]'
+                      : 'text-[#F7F5F0]'
+                  }`}
+                >
+                  {selectedPerk.title}
+                </h3>
+                {selectedPerk.id === 'badge' && (
+                  <p className="text-xs text-[#6B7280] mt-0.5">Symbols of your glory</p>
+                )}
+                {selectedPerk.id === 'entrance' && (
+                  <p className="text-xs text-[#6B7280] mt-0.5">
+                    The higher your VIP level, the more outstanding the effect!
+                  </p>
+                )}
+              </div>
               <button
                 onClick={() => setSelectedPerk(null)}
                 aria-label="Close preview"
-                className="min-h-[36px] min-w-[36px] rounded-xl bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
+                className={`min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center cursor-pointer shrink-0 ${
+                  selectedPerk.id === 'badge' || selectedPerk.id === 'entrance'
+                    ? 'bg-black/5 text-[#6B7280]'
+                    : 'bg-white/8 text-[#A9A4B2]'
+                }`}
               >
                 <X className="w-4 h-4" />
               </button>
@@ -280,34 +415,52 @@ export function VipMembershipView({
             )}
 
             {selectedPerk.id === 'upgrades' && (
-              <div className="space-y-2 text-xs">
-                <p className="text-[#A9A4B2]">Daily Charm experience caps for active VIPs:</p>
-                {[
-                  ['VIP1', '800', '350', '350'],
-                  ['VIP2', '1,200', '400', '400'],
-                  ['VIP3', '1,700', '450', '450'],
-                  ['VIP5', '2,300', '500', '500'],
-                ].map(([t, v, f, g]) => (
-                  <div key={t} className="grid grid-cols-4 gap-1 rounded-xl bg-[#160F15] px-3 py-2 text-center tabular-nums">
-                    <span className="font-bold text-[#F5B731] text-left">{t}</span>
-                    <span className="text-[#EAE6F0]">{v}</span>
-                    <span className="text-[#EAE6F0]">{f}</span>
-                    <span className="text-[#EAE6F0]">{g}</span>
-                  </div>
-                ))}
-                <p className="text-[10px] text-[#A9A4B2] text-center">
-                  Columns: Voice Room · Friends · Gifts
-                </p>
+              <div className="space-y-2.5 text-xs">
+                <div className="rounded-2xl bg-[#3B2A14] border border-[#F5B731]/40 p-3 text-center space-y-1">
+                  <p className="text-[#FDE68A] font-extrabold text-sm">
+                    1,000 Lio Coin = +2 VIP Growth Pts
+                  </p>
+                  <p className="text-[11px] text-[#E5DFEE]">
+                    Har 1,000 Lio Coin spend karne par exact +2 VIP Growth Points milte hain.
+                  </p>
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+                  {VIP_COIN_THRESHOLDS.slice(1).map((coinsNeeded, idx) => {
+                    const targetLvl = idx + 2;
+                    const ptsNeeded = VIP_LEVEL_THRESHOLDS[idx + 1] ?? 0;
+                    const formatShortCoin = (v: number) =>
+                      v >= 1_000_000_000
+                        ? `${(v / 1_000_000_000).toFixed(v % 1_000_000_000 === 0 ? 0 : 1)}B`
+                        : v >= 1_000_000
+                          ? `${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 1)}M`
+                          : `${(v / 1_000).toFixed(0)}K`;
+                    return (
+                      <div
+                        key={targetLvl}
+                        className="flex items-center justify-between rounded-xl bg-[#160F15] px-3 py-2 tabular-nums"
+                      >
+                        <span className="font-bold text-[#F5B731]">
+                          VIP{targetLvl - 1} → VIP{targetLvl}
+                        </span>
+                        <span className="text-[#EAE6F0] font-semibold">
+                          {formatShortCoin(coinsNeeded)} Lio Coin ({ptsNeeded.toLocaleString()} pts)
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
             {selectedPerk.id === 'bubble' && (
               <div className="space-y-2.5">
                 {[
-                  { label: 'VIP1', bg: 'from-[#38BDF8] to-[#0284C7]' },
-                  { label: 'VIP3', bg: 'from-[#F5B731] to-[#D97706]' },
-                  { label: 'VIP5', bg: 'from-[#F472B6] to-[#BE185D]' },
-                  { label: 'VIP7', bg: 'from-[#34D399] to-[#047857]' },
+                  { label: 'VIP1', bg: 'from-[#818CF8] to-[#6366F1]' },
+                  { label: 'VIP3', bg: 'from-[#38BDF8] to-[#0284C7]' },
+                  { label: 'VIP5', bg: 'from-[#FACC15] to-[#D97706]' },
+                  { label: 'VIP7', bg: 'from-[#C084FC] to-[#7E22CE]' },
+                  { label: 'VIP9', bg: 'from-[#FB7185] to-[#BE123C]' },
+                  { label: 'VIP12', bg: 'from-[#FBBF24] via-[#F43F5E] to-[#9333EA]' },
                 ].map((b) => (
                   <div key={b.label} className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-[#F5B731] w-12">{b.label}</span>
@@ -319,23 +472,32 @@ export function VipMembershipView({
               </div>
             )}
 
+            {/* Exact Screenshot_20261221_175428 Match: VIP Badge V1–V12 Showcase */}
             {selectedPerk.id === 'badge' && (
-              <div className="grid grid-cols-2 gap-2.5">
-                {[
-                  ['V1–V2', 'from-[#94A3B8] to-[#475569]'],
-                  ['V3–V4', 'from-[#38BDF8] to-[#1D4ED8]'],
-                  ['V5–V6', 'from-[#34D399] to-[#047857]'],
-                  ['V7–V8', 'from-[#A78BFA] to-[#6D28D9]'],
-                  ['V9–V10', 'from-[#F45B69] to-[#9F1239]'],
-                  ['V11–V12', 'from-[#FDE047] to-[#B45309]'],
-                ].map(([label, grad]) => (
-                  <div
-                    key={label}
-                    className={`rounded-xl p-3 bg-gradient-to-r ${grad} text-center text-xs font-bold text-white shadow`}
-                  >
-                    {label}
-                  </div>
-                ))}
+              <div className="space-y-3 py-1">
+                {VIP_BADGE_PAIRS.map((row) => {
+                  const unlocked = extras.vipActive && vipLevel >= row.levels[0];
+                  return (
+                    <div key={row.label} className="flex items-center justify-between gap-3 px-1">
+                      <div className="w-[74px] shrink-0">
+                        <p className="text-[13px] font-extrabold text-[#1E1E2E] leading-tight">
+                          {row.label}
+                        </p>
+                        <p
+                          className={`text-[10.5px] font-medium ${
+                            unlocked ? 'text-[#D97706]' : 'text-[#9CA3AF]'
+                          }`}
+                        >
+                          {unlocked ? 'Gained' : 'Obtain'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3 flex-1 justify-end">
+                        <VipBadge level={row.levels[0]} size="lg" glow />
+                        <VipBadge level={row.levels[1]} size="lg" glow />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -344,7 +506,7 @@ export function VipMembershipView({
                 {[
                   { tier: 'VIP1–5', label: 'Eye-catching Crimson', color: 'text-[#FB7185]' },
                   { tier: 'VIP6–10', label: 'Royal Gold', color: 'text-[#F5B731]' },
-                  { tier: 'VIP11–12', label: 'Emerald Legend', color: 'text-[#34D399]' },
+                  { tier: 'VIP11–12', label: 'Sovereign Radiant Gold', color: 'text-[#FEF08A]' },
                 ].map((c) => (
                   <div key={c.tier} className="rounded-xl bg-[#160F15] p-3 flex items-center justify-between">
                     <span className="text-[#A9A4B2]">{c.tier}</span>
@@ -354,22 +516,50 @@ export function VipMembershipView({
               </div>
             )}
 
+            {/* Exact Screenshot_20261221_175408 Match: All 6 VIP Entrance Effects w/ Live Preview */}
             {selectedPerk.id === 'entrance' && (
-              <div className="space-y-2.5">
-                {[
-                  { tier: 'VIP2', text: 'Azure Arrival', grad: 'from-[#38BDF8]/80 to-[#1D4ED8]/80' },
-                  { tier: 'VIP6', text: 'Royal Amethyst', grad: 'from-[#A78BFA]/85 to-[#6D28D9]/85' },
-                  { tier: 'VIP10', text: 'Amber Phoenix', grad: 'from-[#F5B731]/90 to-[#C2410C]/90' },
-                  { tier: 'VIP12', text: 'Emerald Lion Entry', grad: 'from-[#34D399]/90 to-[#065F46]/90' },
-                ].map((e) => (
-                  <div
-                    key={e.tier}
-                    className={`rounded-full px-4 py-2 bg-gradient-to-r ${e.grad} flex items-center justify-between text-xs font-bold text-white`}
-                  >
-                    <span>{e.tier}</span>
-                    <span>{e.text}</span>
-                  </div>
-                ))}
+              <div className="space-y-2.5 max-h-[58vh] overflow-y-auto pr-0.5">
+                {VIP_ENTRANCE_SHOWCASE.map((item) => {
+                  const gained = extras.vipActive && vipLevel >= item.level;
+                  return (
+                    <div key={item.label} className="flex items-center gap-2.5">
+                      <div className="w-12 shrink-0">
+                        <p className="text-[12.5px] font-extrabold text-[#1E1E2E] leading-tight">
+                          {item.label}
+                        </p>
+                        <p
+                          className={`text-[10px] font-medium ${
+                            gained ? 'text-[#D97706]' : 'text-[#9CA3AF]'
+                          }`}
+                        >
+                          {gained ? 'gained' : 'locked'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => triggerEntrancePreview(item.level)}
+                        className={`flex-1 min-w-0 rounded-xl ${item.bg} px-2 py-1.5 flex items-center justify-between gap-1 overflow-hidden cursor-pointer hover:brightness-95 transition`}
+                      >
+                        <div className="flex-1 min-w-0">
+                          <VipEntryBanner
+                            mode="preview"
+                            entry={{
+                              id: `gallery_${item.level}`,
+                              userId: 'preview',
+                              displayName: user?.displayName || 'Lio Star',
+                              vipLevel: item.level,
+                              timestamp: 0,
+                            }}
+                          />
+                        </div>
+                        <span className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-[#6B7280] shrink-0 pl-1">
+                          <Play className="w-2.5 h-2.5 fill-current" />
+                          <span>Preview</span>
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -427,7 +617,85 @@ export function VipMembershipView({
 
             <button
               onClick={() => setSelectedPerk(null)}
-              className="min-h-[44px] w-full rounded-full bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer"
+              className="min-h-[44px] w-full rounded-full bg-gradient-to-r from-[#FDE68A] to-[#E5B869] text-[#5B4010] text-sm font-extrabold cursor-pointer"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* About VIP / Growth Points & Relegation Rules Modal (Exact Screenshot_20261221_175453 Match) */}
+      {aboutVipOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setAboutVipOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-white text-[#1E1E2E] p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-extrabold text-[#1E1E2E]">About VIP</h3>
+              <button
+                type="button"
+                onClick={() => setAboutVipOpen(false)}
+                aria-label="Close About VIP"
+                className="w-8 h-8 rounded-full bg-black/5 flex items-center justify-center text-[#6B7280] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-[#FFF7E6] border border-[#F59E0B]/35 p-3.5 space-y-1">
+              <p className="text-xs font-extrabold text-[#B45309]">
+                VIP Growth Rule: 1,000 Lio Coin = +2 Growth Points
+              </p>
+              <p className="text-[11px] leading-relaxed text-[#78350F]">
+                Gifts aur Shop items par har 1,000 Lio Coin spend karne par exact +2 VIP Growth Points milte hain. Chhote spend automatically jodkar agle +2 pts diye jaate hain.
+              </p>
+            </div>
+
+            <p className="text-[11.5px] leading-relaxed text-[#4B5563]">
+              If a member fails to meet their relegation target within the relegation period, they will lose Growth Pts and their VIP level may drop. Renewing restores active VIP privileges for your current level.
+            </p>
+
+            {/* Exact Table from Screenshot_20261221_175453 */}
+            <div className="overflow-hidden rounded-xl border border-[#F3D8A8]">
+              <table className="w-full text-[11px] text-center tabular-nums border-collapse">
+                <thead className="bg-[#FFF9EE] text-[#9A6B26] font-extrabold">
+                  <tr>
+                    <th className="py-2 px-1.5 border-b border-r border-[#F3D8A8]">Levels</th>
+                    <th className="py-2 px-1.5 border-b border-r border-[#F3D8A8]">Relegation Period</th>
+                    <th className="py-2 px-1.5 border-b border-r border-[#F3D8A8]">Relegation Target</th>
+                    <th className="py-2 px-1.5 border-b border-[#F3D8A8]">Growth To Be Deducted</th>
+                  </tr>
+                </thead>
+                <tbody className="text-[#4B5563]">
+                  {VIP_RELEGATION_TABLE.map((row) => (
+                    <tr key={row.label} className="even:bg-[#FFFDF7]">
+                      <td className="py-1.5 px-1.5 border-b border-r border-[#F3D8A8] font-bold text-[#9A6B26]">
+                        {row.label}
+                      </td>
+                      <td className="py-1.5 px-1.5 border-b border-r border-[#F3D8A8]">
+                        {row.period}
+                      </td>
+                      <td className="py-1.5 px-1.5 border-b border-r border-[#F3D8A8]">
+                        {row.target}
+                      </td>
+                      <td className="py-1.5 px-1.5 border-b border-[#F3D8A8]">
+                        {row.deduct}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setAboutVipOpen(false)}
+              className="min-h-[42px] w-full rounded-full bg-gradient-to-r from-[#FDE68A] to-[#E5B869] text-[#5B4010] text-sm font-extrabold cursor-pointer"
             >
               Got it
             </button>
@@ -484,6 +752,9 @@ export function VipMembershipView({
                     <p className="text-xs font-semibold text-[#F7F5F0]">{plan.label}</p>
                     <p className="font-display text-xl font-bold text-[#FFE6A3] tabular-nums mt-1">
                       ₹{plan.priceInr.toLocaleString()}
+                    </p>
+                    <p className="text-[10px] text-[#E5B869] mt-0.5 tabular-nums">
+                      +{plan.growthBonus.toLocaleString()} Growth Pts
                     </p>
                     {plan.originalInr && (
                       <p className="text-[10px] text-[#A9A4B2] line-through tabular-nums">

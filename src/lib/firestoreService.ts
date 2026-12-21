@@ -17,6 +17,12 @@ import {
   type Unsubscribe,
 } from '@firebase/firestore';
 import { getCharmLevel } from './catalog';
+import {
+  getCurrentWeekKey,
+  getTodayDateKey,
+  getWeeklyActivenessTier,
+  getYesterdayDateKey,
+} from './dateKeys';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { rollReceiverLuckyGift, type LuckyGiftOutcome } from './giftLuck';
 import type { FamilyState } from './socialStore';
@@ -31,6 +37,7 @@ import type {
   RoomCategory,
   RoomCoverKey,
   RoomMessage,
+  SharedRedPacket,
   SupportTicket,
   TopUpPack,
   UserAccount,
@@ -53,6 +60,42 @@ function clampStr(val: string, maxLen: number): string {
   return val.trim().slice(0, maxLen);
 }
 
+function buildDailyCharmRollover(
+  source: {
+    charmDateKey?: string;
+    dailyCharmPoints?: number;
+    yesterdayCharmPoints?: number;
+  },
+  charmDelta: number,
+): {
+  charmDateKey: string;
+  dailyCharmPoints: number;
+  yesterdayCharmPoints: number;
+} {
+  const today = getTodayDateKey();
+  const yesterday = getYesterdayDateKey();
+  const prevDate = source.charmDateKey || '';
+  const prevDaily = Math.max(0, Number(source.dailyCharmPoints || 0));
+  const prevYest = Math.max(0, Number(source.yesterdayCharmPoints || 0));
+
+  let nextDaily = Math.max(0, charmDelta);
+  let nextYest = 0;
+
+  if (prevDate === today) {
+    nextDaily = prevDaily + Math.max(0, charmDelta);
+    nextYest = prevYest;
+  } else if (prevDate === yesterday) {
+    nextDaily = Math.max(0, charmDelta);
+    nextYest = prevDaily;
+  }
+
+  return {
+    charmDateKey: today,
+    dailyCharmPoints: Math.min(100000000, nextDaily),
+    yesterdayCharmPoints: Math.min(100000000, nextYest),
+  };
+}
+
 function mapUserDoc(data: Record<string, unknown>): UserAccount {
   return {
     uid: String(data.uid || ''),
@@ -69,6 +112,10 @@ function mapUserDoc(data: Record<string, unknown>): UserAccount {
     lastDailyClaimAt: tsToMs(data.lastDailyClaimAt),
     lastFreeSpinAt: tsToMs(data.lastFreeSpinAt),
     lastLuckyGiftId: typeof data.lastLuckyGiftId === 'string' ? data.lastLuckyGiftId : undefined,
+    charmDateKey: typeof data.charmDateKey === 'string' ? data.charmDateKey : undefined,
+    dailyCharmPoints: typeof data.dailyCharmPoints === 'number' ? data.dailyCharmPoints : 0,
+    yesterdayCharmPoints:
+      typeof data.yesterdayCharmPoints === 'number' ? data.yesterdayCharmPoints : 0,
     createdAt: tsToMs(data.createdAt),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -106,6 +153,20 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     charmLevel: Number(data.charmLevel || 1),
     giftsSentCount: Number(data.giftsSentCount || 0),
     giftsReceivedCount: Number(data.giftsReceivedCount || 0),
+    charmDateKey: typeof data.charmDateKey === 'string' ? data.charmDateKey : undefined,
+    dailyCharmPoints: typeof data.dailyCharmPoints === 'number' ? data.dailyCharmPoints : 0,
+    yesterdayCharmPoints:
+      typeof data.yesterdayCharmPoints === 'number' ? data.yesterdayCharmPoints : 0,
+    familyId: typeof data.familyId === 'string' ? data.familyId : undefined,
+    familyTag: typeof data.familyTag === 'string' ? data.familyTag : undefined,
+    familyName: typeof data.familyName === 'string' ? data.familyName : undefined,
+    familyLevel: typeof data.familyLevel === 'number' ? data.familyLevel : undefined,
+    familyWeeklyTag: typeof data.familyWeeklyTag === 'string' ? data.familyWeeklyTag : undefined,
+    vipActive: Boolean(data.vipActive),
+    vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    celebrityDates: Array.isArray(data.celebrityDates)
+      ? (data.celebrityDates.filter((x) => typeof x === 'string') as string[])
+      : undefined,
     banned: Boolean(data.banned),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -496,6 +557,14 @@ export async function fetchRoomMessages(roomId: string): Promise<RoomMessage[]> 
           id: String(data.messageId || d.id),
           senderUid: String(data.senderUid || ''),
           senderName: String(data.senderName || 'Guest'),
+          senderFamilyTag:
+            typeof data.senderFamilyTag === 'string' ? data.senderFamilyTag : undefined,
+          senderFamilyLevel:
+            typeof data.senderFamilyLevel === 'number' ? data.senderFamilyLevel : undefined,
+          senderWeeklyTag:
+            typeof data.senderWeeklyTag === 'string' ? data.senderWeeklyTag : undefined,
+          senderVipLevel:
+            typeof data.senderVipLevel === 'number' ? data.senderVipLevel : undefined,
           text: String(data.text || ''),
           kind: (data.kind as RoomMessage['kind']) || 'chat',
           createdAt: tsToMs(data.createdAt) || Date.now(),
@@ -512,25 +581,47 @@ export async function postRoomMessage(
   user: UserAccount,
   text: string,
   kind: RoomMessage['kind'] = 'chat',
+  familyBadge?: { tag?: string; level?: number; weeklyTag?: string; vipLevel?: number },
 ): Promise<RoomMessage> {
   const messageId = makeSafeId('msg');
   const safeText = clampStr(text, 240);
+  const msgPayload: Record<string, unknown> = {
+    messageId,
+    roomId,
+    senderUid: user.uid,
+    senderName: clampStr(user.displayName, 50),
+    text: safeText,
+    kind,
+    createdAt: serverTimestamp(),
+  };
+  const safeTag = familyBadge?.tag ? clampStr(familyBadge.tag, 10) : '';
+  const safeWeekly = familyBadge?.weeklyTag ? clampStr(familyBadge.weeklyTag, 16) : '';
+  if (safeTag) msgPayload.senderFamilyTag = safeTag;
+  if (typeof familyBadge?.level === 'number' && familyBadge.level >= 1) {
+    msgPayload.senderFamilyLevel = Math.min(12, Math.floor(familyBadge.level));
+  }
+  if (safeWeekly) msgPayload.senderWeeklyTag = safeWeekly;
+  const safeVip =
+    typeof familyBadge?.vipLevel === 'number' && familyBadge.vipLevel >= 1
+      ? Math.min(12, Math.floor(familyBadge.vipLevel))
+      : undefined;
+  if (safeVip) msgPayload.senderVipLevel = safeVip;
+
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'rooms', roomId, 'messages', messageId), {
-      messageId,
-      roomId,
-      senderUid: user.uid,
-      senderName: clampStr(user.displayName, 50),
-      text: safeText,
-      kind,
-      createdAt: serverTimestamp(),
-    });
+    batch.set(doc(db, 'rooms', roomId, 'messages', messageId), msgPayload);
     await batch.commit();
     return {
       id: messageId,
       senderUid: user.uid,
       senderName: user.displayName,
+      senderFamilyTag: safeTag || undefined,
+      senderFamilyLevel:
+        typeof msgPayload.senderFamilyLevel === 'number'
+          ? (msgPayload.senderFamilyLevel as number)
+          : undefined,
+      senderWeeklyTag: safeWeekly || undefined,
+      senderVipLevel: safeVip,
       text: safeText,
       kind,
       createdAt: Date.now(),
@@ -634,6 +725,7 @@ export async function sendGiftInRoom(params: {
   quantity: number;
   recipientUid: string;
   recipientName: string;
+  senderFamilyBadge?: { tag?: string; level?: number; weeklyTag?: string };
 }): Promise<{
   newCoins: number;
   newCharm: number;
@@ -651,8 +743,9 @@ export async function sendGiftInRoom(params: {
 
   const senderRef = doc(db, 'users', params.sender.uid);
   const senderSnap = await getDoc(senderRef);
+  const serverData = senderSnap.exists() ? (senderSnap.data() as Record<string, unknown>) : {};
   const serverCoins = senderSnap.exists()
-    ? Number((senderSnap.data() as Record<string, unknown>).coins ?? params.sender.coins)
+    ? Number(serverData.coins ?? params.sender.coins)
     : params.sender.coins;
 
   if (serverCoins < coinCost) {
@@ -663,6 +756,23 @@ export async function sendGiftInRoom(params: {
   const newCharm = params.sender.charmPoints + charmAwarded;
   const newLevel = getCharmLevel(newCharm);
   const newGiftsSent = params.sender.giftsSentCount + qty;
+  const dailyCharm = buildDailyCharmRollover(
+    {
+      charmDateKey:
+        typeof serverData.charmDateKey === 'string'
+          ? serverData.charmDateKey
+          : params.sender.charmDateKey,
+      dailyCharmPoints:
+        typeof serverData.dailyCharmPoints === 'number'
+          ? serverData.dailyCharmPoints
+          : params.sender.dailyCharmPoints,
+      yesterdayCharmPoints:
+        typeof serverData.yesterdayCharmPoints === 'number'
+          ? serverData.yesterdayCharmPoints
+          : params.sender.yesterdayCharmPoints,
+    },
+    charmAwarded,
+  );
 
   const giftId = makeSafeId('gift');
   const txId = makeSafeId('tx');
@@ -675,6 +785,30 @@ export async function sendGiftInRoom(params: {
   const msgText = luck.triggered
     ? `Sent ${params.gift.name}${qty > 1 ? ` x${qty}` : ''} to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm · Lucky ${luck.shortLabel}: +${luck.rewardCoins.toLocaleString()} Coins!)`
     : `Sent ${params.gift.name}${qty > 1 ? ` x${qty}` : ''} to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm)`;
+
+  const safeFamTag = params.senderFamilyBadge?.tag
+    ? clampStr(params.senderFamilyBadge.tag, 10)
+    : '';
+  const safeFamWeekly = params.senderFamilyBadge?.weeklyTag
+    ? clampStr(params.senderFamilyBadge.weeklyTag, 16)
+    : '';
+  const safeFamLevel =
+    typeof params.senderFamilyBadge?.level === 'number' && params.senderFamilyBadge.level >= 1
+      ? Math.min(12, Math.floor(params.senderFamilyBadge.level))
+      : undefined;
+
+  const msgPayload: Record<string, unknown> = {
+    messageId: msgId,
+    roomId: params.room.roomId,
+    senderUid: params.sender.uid,
+    senderName: clampStr(params.sender.displayName, 50),
+    text: clampStr(msgText, 240),
+    kind: 'gift',
+    createdAt: serverTimestamp(),
+  };
+  if (safeFamTag) msgPayload.senderFamilyTag = safeFamTag;
+  if (safeFamLevel) msgPayload.senderFamilyLevel = safeFamLevel;
+  if (safeFamWeekly) msgPayload.senderWeeklyTag = safeFamWeekly;
 
   const giftDocPayload: Record<string, unknown> = {
     giftId,
@@ -703,12 +837,14 @@ export async function sendGiftInRoom(params: {
       charmPoints: newCharm,
       charmLevel: newLevel,
       giftsSentCount: newGiftsSent,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     batch.update(doc(db, 'publicProfiles', params.sender.uid), {
       charmPoints: newCharm,
       charmLevel: newLevel,
       giftsSentCount: newGiftsSent,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     batch.update(doc(db, 'rooms', params.room.roomId), {
@@ -725,15 +861,7 @@ export async function sendGiftInRoom(params: {
       charmDelta: charmAwarded,
       createdAt: serverTimestamp(),
     });
-    batch.set(doc(db, 'rooms', params.room.roomId, 'messages', msgId), {
-      messageId: msgId,
-      roomId: params.room.roomId,
-      senderUid: params.sender.uid,
-      senderName: clampStr(params.sender.displayName, 50),
-      text: clampStr(msgText, 240),
-      kind: 'gift',
-      createdAt: serverTimestamp(),
-    });
+    batch.set(doc(db, 'rooms', params.room.roomId, 'messages', msgId), msgPayload);
 
     if (safeRecipientUid !== params.sender.uid) {
       const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
@@ -795,6 +923,9 @@ export async function sendGiftInRoom(params: {
         id: msgId,
         senderUid: params.sender.uid,
         senderName: params.sender.displayName,
+        senderFamilyTag: safeFamTag || undefined,
+        senderFamilyLevel: safeFamLevel,
+        senderWeeklyTag: safeFamWeekly || undefined,
         text: msgText,
         kind: 'gift',
         createdAt: Date.now(),
@@ -824,14 +955,15 @@ export async function sendFamilyCoinGift(params: {
   tx: WalletTransaction;
 }> {
   const qty = Math.max(1, Math.min(10, Math.floor(params.quantity)));
-  const coinCost = Math.max(1, Math.min(100000, Math.floor(params.coinCost)));
+  const coinCost = Math.max(1, Math.min(2000000, Math.floor(params.coinCost)));
   // Strictly enforce 5:1 ratio (500 coins = 100 charm, 4000 coins = 800 charm)
   const charmAwarded = Math.max(1, Math.floor(coinCost / 5));
 
   const senderRef = doc(db, 'users', params.sender.uid);
   const senderSnap = await getDoc(senderRef);
+  const serverData = senderSnap.exists() ? (senderSnap.data() as Record<string, unknown>) : {};
   const serverCoins = senderSnap.exists()
-    ? Number((senderSnap.data() as Record<string, unknown>).coins ?? params.sender.coins)
+    ? Number(serverData.coins ?? params.sender.coins)
     : params.sender.coins;
 
   if (serverCoins < coinCost) {
@@ -842,6 +974,23 @@ export async function sendFamilyCoinGift(params: {
   const newCharm = params.sender.charmPoints + charmAwarded;
   const newLevel = getCharmLevel(newCharm);
   const newGiftsSent = params.sender.giftsSentCount + qty;
+  const dailyCharm = buildDailyCharmRollover(
+    {
+      charmDateKey:
+        typeof serverData.charmDateKey === 'string'
+          ? serverData.charmDateKey
+          : params.sender.charmDateKey,
+      dailyCharmPoints:
+        typeof serverData.dailyCharmPoints === 'number'
+          ? serverData.dailyCharmPoints
+          : params.sender.dailyCharmPoints,
+      yesterdayCharmPoints:
+        typeof serverData.yesterdayCharmPoints === 'number'
+          ? serverData.yesterdayCharmPoints
+          : params.sender.yesterdayCharmPoints,
+    },
+    charmAwarded,
+  );
 
   const giftId = makeSafeId('fgift');
   const txId = makeSafeId('ftx');
@@ -877,12 +1026,14 @@ export async function sendFamilyCoinGift(params: {
       charmPoints: newCharm,
       charmLevel: newLevel,
       giftsSentCount: newGiftsSent,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     batch.update(doc(db, 'publicProfiles', params.sender.uid), {
       charmPoints: newCharm,
       charmLevel: newLevel,
       giftsSentCount: newGiftsSent,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     batch.set(doc(db, 'gifts', giftId), giftDocPayload);
@@ -1360,6 +1511,7 @@ export async function claimDailyCheckIn(
   const newCoins = user.coins + rewardCoins;
   const newCharm = user.charmPoints + rewardCharm;
   const newLevel = getCharmLevel(newCharm);
+  const dailyCharm = buildDailyCharmRollover(user, rewardCharm);
   const txId = makeSafeId('daily');
 
   try {
@@ -1368,12 +1520,14 @@ export async function claimDailyCheckIn(
       coins: newCoins,
       charmPoints: newCharm,
       charmLevel: newLevel,
+      ...dailyCharm,
       lastDailyClaimAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     batch.update(doc(db, 'publicProfiles', user.uid), {
       charmPoints: newCharm,
       charmLevel: newLevel,
+      ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
     batch.set(doc(db, 'users', user.uid, 'transactions', txId), {
@@ -1876,22 +2030,133 @@ export async function ensureOwnerBonus50m(
   }
 }
 
+// One-time idempotent fresh reset for Super Admin Owner (manishroy11210@gmail.com):
+// Charm = 1,000, VIP = 1, Owned Rooms = Lv.1 (charmTotal = 0)
+export async function ensureOwnerFreshResetV1(
+  fbUser: User,
+  account: UserAccount,
+): Promise<{ resetDone: boolean; account: UserAccount }> {
+  if (!isSuperAdminUser(fbUser)) {
+    return { resetDone: false, account };
+  }
+  const txId = 'owner_fresh_reset_v1';
+  const txRef = doc(db, 'users', fbUser.uid, 'transactions', txId);
+  try {
+    const snap = await getDoc(txRef);
+    if (snap.exists()) {
+      return { resetDone: false, account };
+    }
+    const targetCharm = 1000;
+    const targetLevel = getCharmLevel(targetCharm);
+    const today = getTodayDateKey();
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', fbUser.uid), {
+      coins: account.coins,
+      charmPoints: targetCharm,
+      charmLevel: targetLevel,
+      giftsSentCount: 0,
+      charmDateKey: today,
+      dailyCharmPoints: 0,
+      yesterdayCharmPoints: 0,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', fbUser.uid), {
+      charmPoints: targetCharm,
+      charmLevel: targetLevel,
+      giftsSentCount: 0,
+      charmDateKey: today,
+      dailyCharmPoints: 0,
+      yesterdayCharmPoints: 0,
+      vipActive: true,
+      vipLevel: 1,
+      celebrityDates: [],
+      updatedAt: serverTimestamp(),
+    });
+
+    const roomsSnap = await getDocs(
+      query(collection(db, 'rooms'), where('hostUid', '==', fbUser.uid), limit(50)),
+    );
+    for (const rDoc of roomsSnap.docs) {
+      batch.update(rDoc.ref, {
+        charmTotal: 0,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(txRef, {
+      txId,
+      uid: fbUser.uid,
+      type: 'admin_adjust',
+      title: 'Fresh Account Reset (Charm 1,000 · VIP 1 · Room Lv.1)',
+      coinDelta: 0,
+      charmDelta: 0,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    // Clear giftsReceivedCount cleanly under isAdmin() rule
+    try {
+      const batch2 = writeBatch(db);
+      batch2.update(doc(db, 'users', fbUser.uid), {
+        giftsReceivedCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      batch2.update(doc(db, 'publicProfiles', fbUser.uid), {
+        giftsReceivedCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      await batch2.commit();
+    } catch {
+      // Ignore if secondary count reset is skipped
+    }
+
+    return {
+      resetDone: true,
+      account: {
+        ...account,
+        charmPoints: targetCharm,
+        charmLevel: targetLevel,
+        giftsSentCount: 0,
+        giftsReceivedCount: 0,
+        charmDateKey: today,
+        dailyCharmPoints: 0,
+        yesterdayCharmPoints: 0,
+      },
+    };
+  } catch (err) {
+    console.warn('Could not apply owner fresh reset:', err);
+    return { resetDone: false, account };
+  }
+}
+
 // Welcome 50,000 Lio Coin Red Packet from Lio Bhai (Official)
 export async function claimWelcomeRedPacket50k(
   uid: string,
   currentCoins: number,
-): Promise<{ success: boolean; newCoins: number; tx?: WalletTransaction }> {
+): Promise<{
+  success: boolean;
+  alreadyClaimed?: boolean;
+  newCoins: number;
+  tx?: WalletTransaction;
+  error?: string;
+}> {
   const txId = 'welcome_redpacket_50k';
   const txRef = doc(db, 'users', uid, 'transactions', txId);
+  const userRef = doc(db, 'users', uid);
   try {
-    const snap = await getDoc(txRef);
+    const [snap, userSnap] = await Promise.all([getDoc(txRef), getDoc(userRef)]);
     if (snap.exists()) {
-      return { success: false, newCoins: currentCoins };
+      return { success: false, alreadyClaimed: true, newCoins: currentCoins };
     }
+    const baseCoins = userSnap.exists()
+      ? Number((userSnap.data() as Record<string, unknown>).coins ?? currentCoins)
+      : currentCoins;
     const rewardCoins = 50000;
-    const newCoins = Math.min(500000000, currentCoins + rewardCoins);
+    const newCoins = Math.min(500000000, baseCoins + rewardCoins);
+    const title = 'Lio Bhai Welcome Red Packet (+50,000 Coins)';
     const batch = writeBatch(db);
-    batch.update(doc(db, 'users', uid), {
+    batch.update(userRef, {
       coins: newCoins,
       updatedAt: serverTimestamp(),
     });
@@ -1899,7 +2164,7 @@ export async function claimWelcomeRedPacket50k(
       txId,
       uid,
       type: 'daily_bonus',
-      title: '🧧 Lio Bhai Official Welcome Red Packet (+50,000 Coins)',
+      title,
       coinDelta: rewardCoins,
       charmDelta: 0,
       createdAt: serverTimestamp(),
@@ -1907,19 +2172,26 @@ export async function claimWelcomeRedPacket50k(
     await batch.commit();
     return {
       success: true,
+      alreadyClaimed: false,
       newCoins,
       tx: {
         txId,
         uid,
         type: 'daily_bonus',
-        title: '🧧 Lio Bhai Official Welcome Red Packet (+50,000 Coins)',
+        title,
         coinDelta: rewardCoins,
         charmDelta: 0,
         createdAt: Date.now(),
       },
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+    console.warn('Welcome red packet claim error:', error);
+    return {
+      success: false,
+      alreadyClaimed: false,
+      newCoins: currentCoins,
+      error: error instanceof Error ? error.message : 'Claim failed. Please try again.',
+    };
   }
 }
 
@@ -1934,15 +2206,27 @@ export async function isWelcomeRedPacketClaimed(uid: string): Promise<boolean> {
 }
 
 function mapPublicFamily(data: Record<string, unknown>): PublicFamily {
+  const currentWeek = getCurrentWeekKey();
+  const docWeek = typeof data.weekKey === 'string' ? data.weekKey : currentWeek;
+  const effectiveWeekly =
+    docWeek === currentWeek ? Number(data.weeklyActiveness ?? 0) : 0;
+  const tier = getWeeklyActivenessTier(effectiveWeekly);
   return {
     familyId: String(data.familyId || '01'),
     name: String(data.name || 'Family'),
     tag: String(data.tag || 'LIO'),
+    motto: typeof data.motto === 'string' ? data.motto : undefined,
     leaderUid: String(data.leaderUid || ''),
     leaderName: String(data.leaderName || 'Leader'),
     level: Number(data.level || 1),
     activeness: Number(data.activeness || 0),
-    weeklyActiveness: Number(data.weeklyActiveness ?? data.activeness ?? 0),
+    weeklyActiveness: effectiveWeekly,
+    weekKey: docWeek,
+    weeklyTierTag:
+      typeof data.weeklyTierTag === 'string' && docWeek === currentWeek
+        ? data.weeklyTierTag
+        : tier.tag,
+    memberCount: typeof data.memberCount === 'number' ? data.memberCount : 1,
     growthPoints: Number(data.growthPoints || 0),
     treasuryCoins: Number(data.treasuryCoins || 0),
     familyCoins: Number(data.familyCoins || 0),
@@ -1955,20 +2239,98 @@ function mapPublicFamily(data: Record<string, unknown>): PublicFamily {
   };
 }
 
+export async function syncUserFamilyBadgeToProfile(
+  uid: string,
+  family: {
+    familyId?: string;
+    name?: string;
+    tag?: string;
+    level?: number;
+    weeklyActiveness?: number;
+    joined: boolean;
+  },
+): Promise<void> {
+  try {
+    const pubRef = doc(db, 'publicProfiles', uid);
+    if (!family.joined) {
+      const batch = writeBatch(db);
+      batch.update(pubRef, {
+        familyId: '',
+        familyTag: '',
+        familyName: '',
+        familyLevel: 0,
+        familyWeeklyTag: '',
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      return;
+    }
+    const tier = getWeeklyActivenessTier(family.weeklyActiveness ?? 0);
+    const batch = writeBatch(db);
+    batch.update(pubRef, {
+      familyId: clampStr(family.familyId || '01', 40),
+      familyTag: clampStr((family.tag || 'LIO').toUpperCase(), 10),
+      familyName: clampStr(family.name || 'Family', 40),
+      familyLevel: Math.max(1, Math.min(12, Math.floor(family.level || 1))),
+      familyWeeklyTag: tier.tag,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch {
+    // Non-blocking profile badge sync
+  }
+}
+
+export async function syncUserVipBadgeToProfile(
+  uid: string,
+  vip: { vipActive: boolean; vipLevel: number },
+): Promise<void> {
+  try {
+    const pubRef = doc(db, 'publicProfiles', uid);
+    const safeLevel = vip.vipActive ? Math.max(1, Math.min(12, Math.floor(vip.vipLevel || 1))) : 0;
+    const batch = writeBatch(db);
+    batch.update(pubRef, {
+      vipActive: Boolean(vip.vipActive && safeLevel >= 1),
+      vipLevel: safeLevel,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch {
+    // Non-blocking VIP badge sync
+  }
+}
+
 export async function syncFamilyToFirestore(
   user: UserAccount,
   fam: FamilyState,
 ): Promise<void> {
   if (!fam.joined) return;
-  const familyId = (fam.familyId && !/^O\d+$/.test(fam.familyId) ? fam.familyId : '01')
-    .replace(/[^a-zA-Z0-9_-]/g, '')
-    .slice(0, 40) || '01';
+  const familyId =
+    (fam.familyId && !/^O\d+$/.test(fam.familyId) ? fam.familyId : '01')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 40) || '01';
   const ref = doc(db, 'families', familyId);
+  const currentWeek = getCurrentWeekKey();
+  const isNewWeek = Boolean(fam.weekKey && fam.weekKey !== currentWeek);
+  const nextWeekly = isNewWeek
+    ? 0
+    : Math.max(0, Math.min(100000000, Math.floor(fam.weeklyActiveness ?? 0)));
+  const tier = getWeeklyActivenessTier(nextWeekly);
+
   try {
     const existingSnap = await getDoc(ref);
     if (existingSnap.exists()) {
       const existingData = existingSnap.data() as Record<string, unknown>;
+      // If another member (not leader) updated their local state, contribute weekly reset/badge safely
       if (existingData.leaderUid && existingData.leaderUid !== user.uid) {
+        await syncUserFamilyBadgeToProfile(user.uid, {
+          joined: true,
+          familyId,
+          name: String(existingData.name || fam.name),
+          tag: String(existingData.tag || fam.tag),
+          level: Number(existingData.level || fam.level || 1),
+          weeklyActiveness: Number(existingData.weeklyActiveness || 0),
+        });
         return;
       }
     }
@@ -1976,31 +2338,405 @@ export async function syncFamilyToFirestore(
       familyId,
       name: clampStr(fam.name || 'Family', 40) || 'Family',
       tag: clampStr(fam.tag || 'LIO', 8) || 'LIO',
+      motto: clampStr(fam.motto || 'Voices together, loyalty forever.', 120),
       leaderUid: user.uid,
       leaderName: clampStr(user.displayName || 'Leader', 50) || 'Leader',
       level: Math.max(1, Math.min(12, Math.floor(fam.level || 1))),
       activeness: Math.max(0, Math.min(100000000, Math.floor(fam.activeness || 0))),
-      weeklyActiveness: Math.max(
-        0,
-        Math.min(100000000, Math.floor(fam.weeklyActiveness ?? fam.activeness ?? 0)),
-      ),
+      weeklyActiveness: nextWeekly,
+      weekKey: currentWeek,
+      weeklyTierTag: tier.tag,
       growthPoints: Math.max(0, Math.min(100000000, Math.floor(fam.growthPoints || 0))),
       treasuryCoins: Math.max(0, Math.min(100000000, Math.floor(fam.treasuryCoins || 0))),
       familyCoins: Math.max(0, Math.min(100000000, Math.floor(fam.familyCoins || 0))),
-      barrier: Math.max(0, Math.min(100000, Math.floor(fam.barrier ?? 10))),
+      barrier: Math.max(0, Math.min(10000, Math.floor(fam.barrier ?? 10))),
       crestColorFrom: clampStr(fam.crestColorFrom || '#38BDF8', 20) || '#38BDF8',
       crestColorTo: clampStr(fam.crestColorTo || '#1D4ED8', 20) || '#1D4ED8',
       updatedAt: serverTimestamp(),
     };
+    if (!existingSnap.exists()) {
+      payload.memberCount = 1;
+    }
     if (fam.iconUrl && fam.iconUrl.length <= 400 && !fam.iconUrl.startsWith('data:')) {
       payload.iconUrl = fam.iconUrl;
     }
     const batch = writeBatch(db);
     batch.set(ref, payload, { merge: true });
     await batch.commit();
+    await syncUserFamilyBadgeToProfile(user.uid, {
+      joined: true,
+      familyId,
+      name: String(payload.name),
+      tag: String(payload.tag),
+      level: Number(payload.level),
+      weeklyActiveness: nextWeekly,
+    });
   } catch {
     // Non-blocking sync
   }
+}
+
+export async function joinFamilyInFirestore(
+  user: UserAccount,
+  target: PublicFamily,
+): Promise<PublicFamily> {
+  const safeId = target.familyId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || '01';
+  const ref = doc(db, 'families', safeId);
+  const currentWeek = getCurrentWeekKey();
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await syncUserFamilyBadgeToProfile(user.uid, {
+        joined: true,
+        familyId: safeId,
+        name: target.name,
+        tag: target.tag,
+        level: target.level,
+        weeklyActiveness: target.weeklyActiveness,
+      });
+      return target;
+    }
+    const data = snap.data() as Record<string, unknown>;
+    const mapped = mapPublicFamily(data);
+    const nextMemberCount = Math.min(500, (mapped.memberCount || 1) + 1);
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      memberCount: nextMemberCount,
+      activeness: mapped.activeness,
+      weeklyActiveness: mapped.weeklyActiveness,
+      weekKey: currentWeek,
+      weeklyTierTag: getWeeklyActivenessTier(mapped.weeklyActiveness).tag,
+      growthPoints: mapped.growthPoints,
+      treasuryCoins: mapped.treasuryCoins,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    await syncUserFamilyBadgeToProfile(user.uid, {
+      joined: true,
+      familyId: mapped.familyId,
+      name: mapped.name,
+      tag: mapped.tag,
+      level: mapped.level,
+      weeklyActiveness: mapped.weeklyActiveness,
+    });
+    return { ...mapped, memberCount: nextMemberCount };
+  } catch (err) {
+    console.warn('Join family sync warning:', err);
+    await syncUserFamilyBadgeToProfile(user.uid, {
+      joined: true,
+      familyId: safeId,
+      name: target.name,
+      tag: target.tag,
+      level: target.level,
+      weeklyActiveness: target.weeklyActiveness,
+    });
+    return target;
+  }
+}
+
+export async function leaveFamilyInFirestore(uid: string, familyId: string): Promise<void> {
+  const safeId = familyId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  try {
+    if (safeId) {
+      const ref = doc(db, 'families', safeId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const mapped = mapPublicFamily(snap.data() as Record<string, unknown>);
+        const batch = writeBatch(db);
+        batch.update(ref, {
+          memberCount: Math.max(0, (mapped.memberCount || 1) - 1),
+          activeness: mapped.activeness,
+          weeklyActiveness: mapped.weeklyActiveness,
+          weekKey: getCurrentWeekKey(),
+          weeklyTierTag: getWeeklyActivenessTier(mapped.weeklyActiveness).tag,
+          growthPoints: mapped.growthPoints,
+          treasuryCoins: mapped.treasuryCoins,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
+    }
+    await syncUserFamilyBadgeToProfile(uid, { joined: false });
+  } catch {
+    // Non-blocking leave sync
+  }
+}
+
+export async function contributeFamilyActivityInFirestore(
+  familyId: string,
+  deltas: {
+    activeness?: number;
+    weeklyActiveness?: number;
+    growthPoints?: number;
+    treasuryCoins?: number;
+  },
+): Promise<void> {
+  const safeId = familyId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  if (!safeId) return;
+  const currentWeek = getCurrentWeekKey();
+  try {
+    const ref = doc(db, 'families', safeId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const raw = snap.data() as Record<string, unknown>;
+    const mapped = mapPublicFamily(raw);
+    const nextAct = Math.min(100000000, mapped.activeness + Math.max(0, deltas.activeness || 0));
+    const isNewWeek = !raw.weekKey || raw.weekKey !== currentWeek;
+    const baseWeekly = isNewWeek ? 0 : mapped.weeklyActiveness;
+    const nextWeekly = Math.min(
+      100000000,
+      baseWeekly + Math.max(0, deltas.weeklyActiveness ?? deltas.activeness ?? 0),
+    );
+    const nextGrowth = Math.min(
+      100000000,
+      mapped.growthPoints + Math.max(0, deltas.growthPoints || 0),
+    );
+    const nextFund = Math.min(
+      100000000,
+      mapped.treasuryCoins + Math.max(0, deltas.treasuryCoins || 0),
+    );
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      activeness: nextAct,
+      weeklyActiveness: nextWeekly,
+      weekKey: currentWeek,
+      weeklyTierTag: getWeeklyActivenessTier(nextWeekly).tag,
+      growthPoints: nextGrowth,
+      treasuryCoins: nextFund,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch {
+    // Non-blocking family activity sync
+  }
+}
+
+// =========================================================================
+// MULTIPLAYER SHARED RED PACKETS (Rooms, Family & Global Chats)
+// =========================================================================
+
+function mapRedPacket(id: string, data: Record<string, unknown>): SharedRedPacket {
+  return {
+    packetId: String(data.packetId || id),
+    senderUid: String(data.senderUid || ''),
+    senderName: String(data.senderName || 'Member'),
+    senderPhoto: typeof data.senderPhoto === 'string' ? data.senderPhoto : undefined,
+    scope: (data.scope as SharedRedPacket['scope']) || 'global',
+    targetId: String(data.targetId || 'global'),
+    message: String(data.message || 'Lucky Red Packet!'),
+    totalCoins: Number(data.totalCoins || 0),
+    remainingCoins: Number(data.remainingCoins || 0),
+    totalShares: Number(data.totalShares || 1),
+    remainingShares: Number(data.remainingShares || 0),
+    claimedByUids: Array.isArray(data.claimedByUids)
+      ? (data.claimedByUids.filter((u) => typeof u === 'string') as string[])
+      : [],
+    createdAt: tsToMs(data.createdAt) || Date.now(),
+  };
+}
+
+export async function createSharedRedPacket(params: {
+  sender: UserAccount;
+  scope: SharedRedPacket['scope'];
+  targetId: string;
+  totalCoins: number;
+  totalShares: number;
+  message?: string;
+}): Promise<{ packet: SharedRedPacket; newCoins: number; tx: WalletTransaction }> {
+  const totalCoins = Math.max(10, Math.min(5000000, Math.floor(params.totalCoins)));
+  const totalShares = Math.max(1, Math.min(50, Math.floor(params.totalShares)));
+
+  const userRef = doc(db, 'users', params.sender.uid);
+  const userSnap = await getDoc(userRef);
+  const serverCoins = userSnap.exists()
+    ? Number((userSnap.data() as Record<string, unknown>).coins ?? params.sender.coins)
+    : params.sender.coins;
+
+  if (serverCoins < totalCoins) {
+    throw new Error(`Red Packet ke liye ${totalCoins.toLocaleString()} Lio Coin chahiye.`);
+  }
+
+  const packetId = makeSafeId('rp');
+  const txId = makeSafeId('rptx');
+  const safeMsg = clampStr(params.message || 'Sabke liye Lucky Red Packet! 🧧', 120);
+  const safeTargetId = clampStr(params.targetId || 'global', 80);
+  const newCoins = Math.max(0, serverCoins - totalCoins);
+
+  const payload: Record<string, unknown> = {
+    packetId,
+    senderUid: params.sender.uid,
+    senderName: clampStr(params.sender.displayName, 50),
+    scope: params.scope,
+    targetId: safeTargetId,
+    message: safeMsg,
+    totalCoins,
+    remainingCoins: totalCoins,
+    totalShares,
+    remainingShares: totalShares,
+    claimedByUids: [],
+    createdAt: serverTimestamp(),
+  };
+  if (params.sender.photoURL && params.sender.photoURL.length <= 400 && !params.sender.photoURL.startsWith('data:')) {
+    payload.senderPhoto = params.sender.photoURL;
+  }
+
+  const batch = writeBatch(db);
+  batch.update(userRef, {
+    coins: newCoins,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'redPackets', packetId), payload);
+  batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
+    txId,
+    uid: params.sender.uid,
+    type: 'gift_sent',
+    title: clampStr(`Sent Red Packet (${totalCoins.toLocaleString()} / ${totalShares})`, 80),
+    coinDelta: -totalCoins,
+    charmDelta: 0,
+    createdAt: serverTimestamp(),
+  });
+  await batch.commit();
+
+  return {
+    packet: {
+      packetId,
+      senderUid: params.sender.uid,
+      senderName: params.sender.displayName,
+      senderPhoto: params.sender.photoURL,
+      scope: params.scope,
+      targetId: safeTargetId,
+      message: safeMsg,
+      totalCoins,
+      remainingCoins: totalCoins,
+      totalShares,
+      remainingShares: totalShares,
+      claimedByUids: [],
+      createdAt: Date.now(),
+    },
+    newCoins,
+    tx: {
+      txId,
+      uid: params.sender.uid,
+      type: 'gift_sent',
+      title: `Sent Red Packet (${totalCoins.toLocaleString()} / ${totalShares})`,
+      coinDelta: -totalCoins,
+      charmDelta: 0,
+      createdAt: Date.now(),
+    },
+  };
+}
+
+export async function claimSharedRedPacket(
+  user: UserAccount,
+  packetId: string,
+): Promise<{
+  success: boolean;
+  rewardCoins: number;
+  newCoins: number;
+  tx?: WalletTransaction;
+  error?: string;
+}> {
+  const safeId = packetId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeId) return { success: false, rewardCoins: 0, newCoins: user.coins, error: 'Invalid packet' };
+
+  const packetRef = doc(db, 'redPackets', safeId);
+  const userRef = doc(db, 'users', user.uid);
+  try {
+    const [pSnap, uSnap] = await Promise.all([getDoc(packetRef), getDoc(userRef)]);
+    if (!pSnap.exists()) {
+      return { success: false, rewardCoins: 0, newCoins: user.coins, error: 'Red Packet not found.' };
+    }
+    const pkt = mapRedPacket(pSnap.id, pSnap.data() as Record<string, unknown>);
+    if (pkt.claimedByUids.includes(user.uid)) {
+      return { success: false, rewardCoins: 0, newCoins: user.coins, error: 'Already claimed!' };
+    }
+    if (pkt.remainingShares <= 0 || pkt.remainingCoins <= 0) {
+      return { success: false, rewardCoins: 0, newCoins: user.coins, error: 'Red Packet khatam ho gaya!' };
+    }
+
+    let reward = pkt.remainingCoins;
+    if (pkt.remainingShares > 1) {
+      const avg = Math.floor(pkt.remainingCoins / pkt.remainingShares);
+      const minShare = Math.max(1, Math.floor(avg * 0.5));
+      const maxShare = Math.min(pkt.remainingCoins - (pkt.remainingShares - 1), Math.max(minShare, Math.floor(avg * 1.6)));
+      reward = Math.floor(minShare + Math.random() * (maxShare - minShare + 1));
+    }
+
+    const nextRemainingCoins = Math.max(0, pkt.remainingCoins - reward);
+    const nextRemainingShares = Math.max(0, pkt.remainingShares - 1);
+    const currentCoins = uSnap.exists()
+      ? Number((uSnap.data() as Record<string, unknown>).coins ?? user.coins)
+      : user.coins;
+    const newCoins = Math.min(500000000, currentCoins + reward);
+    const txId = `rpclaim_${safeId}`.slice(0, 80);
+    const title = clampStr(`Red Packet from ${pkt.senderName} (+${reward.toLocaleString()} Coins)`, 80);
+
+    const batch = writeBatch(db);
+    batch.update(packetRef, {
+      remainingCoins: nextRemainingCoins,
+      remainingShares: nextRemainingShares,
+      claimedByUids: [...pkt.claimedByUids, user.uid],
+    });
+    batch.update(userRef, {
+      coins: newCoins,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', user.uid, 'transactions', txId), {
+      txId,
+      uid: user.uid,
+      type: 'daily_bonus',
+      title,
+      coinDelta: reward,
+      charmDelta: 0,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      success: true,
+      rewardCoins: reward,
+      newCoins,
+      tx: {
+        txId,
+        uid: user.uid,
+        type: 'daily_bonus',
+        title,
+        coinDelta: reward,
+        charmDelta: 0,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (err) {
+    console.warn('Red packet claim failed:', err);
+    return {
+      success: false,
+      rewardCoins: 0,
+      newCoins: user.coins,
+      error: err instanceof Error ? err.message : 'Claim failed, try again.',
+    };
+  }
+}
+
+export function subscribeToSharedRedPackets(
+  onData: (packets: SharedRedPacket[]) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'redPackets'),
+    where('remainingShares', '>=', 0),
+    limit(25),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapRedPacket(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (error) => {
+      console.warn('Red packets live sync paused:', error.message);
+    },
+  );
 }
 
 export async function stealFromFamilyInFirestore(

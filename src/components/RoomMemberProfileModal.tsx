@@ -5,8 +5,11 @@ import {
   Check,
   Copy,
   Gift,
-  Smile,
+  LogOut,
+  ShieldAlert,
+  User,
   UserCheck,
+  UserMinus,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -20,6 +23,8 @@ import {
 } from '../lib/friendsService';
 import type { PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { CharmLevelPill } from './CharmBadge';
+import { FamilyTagBadge } from './FamilyTagBadge';
+import { VipBadge } from './VipBadge';
 
 export interface RoomMemberTarget {
   uid: string;
@@ -30,11 +35,22 @@ export interface RoomMemberTarget {
 interface RoomMemberProfileModalProps {
   target: RoomMemberTarget;
   currentUser: UserAccount;
-  room: VoiceRoom;
+  room?: VoiceRoom;
   publicProfile?: PublicProfile;
+  isCelebrity?: boolean;
+  isOwner?: boolean;
+  liveRoom?: VoiceRoom | null;
+  initialFullView?: boolean;
+  canLeaveOwnSeat?: boolean;
+  onLeaveOwnSeat?: () => void;
+  canModerate?: boolean;
+  targetOnSeat?: boolean;
+  onRemoveFromSeat?: () => void;
+  onKickFromRoom?: () => void;
+  onEnterRoom?: (room: VoiceRoom) => void;
   onClose: () => void;
   onSendGift: (target: RoomMemberTarget) => void;
-  onFlirt: (target: RoomMemberTarget) => void;
+  onFlirt?: (target: RoomMemberTarget) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -45,15 +61,28 @@ export function RoomMemberProfileModal({
   currentUser,
   room,
   publicProfile,
+  isOwner = false,
+  liveRoom,
+  initialFullView = false,
+  canLeaveOwnSeat = false,
+  onLeaveOwnSeat,
+  canModerate = false,
+  targetOnSeat = false,
+  onRemoveFromSeat,
+  onKickFromRoom,
+  onEnterRoom,
   onClose,
   onSendGift,
-  onFlirt,
   onToast,
 }: RoomMemberProfileModalProps) {
-  const [fullView, setFullView] = useState(false);
+  const [fullView, setFullView] = useState<boolean>(initialFullView);
   const [copied, setCopied] = useState(false);
   const [connections, setConnections] = useState<FriendRequestRecord[]>([]);
   const [adding, setAdding] = useState(false);
+
+  useEffect(() => {
+    setFullView(Boolean(initialFullView));
+  }, [initialFullView, target.uid]);
 
   const isMe = target.uid === currentUser.uid;
   const shortId = format10DigitId(target.uid);
@@ -62,6 +91,7 @@ export function RoomMemberProfileModal({
   const charmPoints = publicProfile?.charmPoints || 0;
   const tier = getCharmTierInfo(charmPoints);
   const rel = getRelationshipWithUser(connections, currentUser.uid, target.uid);
+  const activeLiveRoom = liveRoom ?? room ?? null;
 
   useEffect(() => {
     let alive = true;
@@ -102,7 +132,7 @@ export function RoomMemberProfileModal({
     }
   };
 
-  // ============ FULL MEMBER PROFILE (Screenshot 7) ============
+  // ============ FULL MAIN MEMBER PROFILE ============
   if (fullView) {
     return (
       <div
@@ -129,7 +159,7 @@ export function RoomMemberProfileModal({
               <div className="absolute top-0 inset-x-0 px-3.5 pt-4 flex items-center justify-between">
                 <button
                   type="button"
-                  onClick={() => setFullView(false)}
+                  onClick={() => (initialFullView ? onClose() : setFullView(false))}
                   aria-label="Back"
                   className="w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm flex items-center justify-center text-white cursor-pointer"
                 >
@@ -158,19 +188,48 @@ export function RoomMemberProfileModal({
                       Lv.{Math.max(1, tier.current.level)}
                     </span>
                     <CharmLevelPill charmPoints={charmPoints} size="xs" />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleCopyId}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
-                  >
-                    <span>ID:{shortId}</span>
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-[#10B981]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
+                    {publicProfile?.vipActive && (publicProfile?.vipLevel || 0) >= 1 && (
+                      <VipBadge level={publicProfile.vipLevel!} size="sm" />
                     )}
-                  </button>
+                    {publicProfile?.familyTag && (
+                      <FamilyTagBadge tag={publicProfile.familyTag} size="xs" glow={false} />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleCopyId}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
+                    >
+                      <span>ID:{shortId}</span>
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-[#10B981]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    {isOwner && (
+                      <span className="px-2 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#B45309]">
+                        Owner
+                      </span>
+                    )}
+                    {activeLiveRoom && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onEnterRoom) {
+                            onEnterRoom(activeLiveRoom);
+                          } else {
+                            onClose();
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#DCFCE7] border border-[#4ADE80] text-[#15803D] text-[10.5px] font-extrabold cursor-pointer"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse" />
+                        <span>In the Room</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6B7280] shrink-0 pt-2">
@@ -209,16 +268,28 @@ export function RoomMemberProfileModal({
             </div>
           </div>
 
-          {/* Bottom Action Bar (Matches Screenshot 7) */}
+          {/* Bottom Action Bar */}
           <div className="absolute bottom-0 inset-x-0 px-4 py-3 bg-white/95 backdrop-blur-md border-t border-[#F1F2F6] flex items-center gap-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex-1 min-h-[46px] rounded-full bg-gradient-to-r from-[#4ADE80] to-[#22C55E] text-white text-sm font-bold flex items-center justify-center gap-2 px-4 truncate cursor-pointer shadow-md shadow-[#22C55E]/25"
-            >
-              <span className="w-2 h-2 rounded-full bg-white animate-pulse shrink-0" />
-              <span className="truncate">In {room.title}</span>
-            </button>
+            {activeLiveRoom ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onEnterRoom) {
+                    onEnterRoom(activeLiveRoom);
+                  } else {
+                    onClose();
+                  }
+                }}
+                className="flex-1 min-h-[46px] rounded-full bg-gradient-to-r from-[#4ADE80] to-[#22C55E] text-white text-sm font-bold flex items-center justify-center gap-2 px-4 truncate cursor-pointer shadow-md shadow-[#22C55E]/25"
+              >
+                <span className="w-2 h-2 rounded-full bg-white animate-pulse shrink-0" />
+                <span className="truncate">In the Room · {activeLiveRoom.title}</span>
+              </button>
+            ) : (
+              <div className="flex-1 min-h-[46px] rounded-full bg-[#F3F4F6] text-[#6B7280] text-xs font-bold flex items-center justify-center px-4">
+                Not in a Room
+              </div>
+            )}
 
             {!isMe && (
               <button
@@ -259,7 +330,7 @@ export function RoomMemberProfileModal({
     );
   }
 
-  // ============ COMPACT MEMBER MINI-CARD (Screenshot 8) ============
+  // ============ COMPACT MEMBER MINI-CARD ============
   return (
     <div
       className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-4 pb-8"
@@ -269,7 +340,7 @@ export function RoomMemberProfileModal({
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-[360px] rounded-[28px] bg-white text-[#1E1E2E] px-5 pt-14 pb-6 shadow-2xl relative"
       >
-        {/* Overlapping Avatar (Tap to Open Full Profile) */}
+        {/* Overlapping Avatar (Tap to Open Full Main Profile) */}
         <button
           type="button"
           onClick={() => setFullView(true)}
@@ -284,7 +355,7 @@ export function RoomMemberProfileModal({
           />
         </button>
 
-        {/* Report / Close top-right */}
+        {/* Report top-right */}
         <div className="absolute top-3.5 right-3.5 flex items-center gap-1">
           <button
             type="button"
@@ -296,7 +367,7 @@ export function RoomMemberProfileModal({
           </button>
         </div>
 
-        {/* Name + ID + Badges */}
+        {/* Name + ID + Owner + Live Status + Badges */}
         <div className="text-center space-y-2">
           <button
             type="button"
@@ -306,49 +377,60 @@ export function RoomMemberProfileModal({
             {name}
           </button>
 
-          <button
-            type="button"
-            onClick={handleCopyId}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
-          >
-            <span>ID:{shortId}</span>
-            {copied ? (
-              <Check className="w-3.5 h-3.5 text-[#10B981]" />
-            ) : (
-              <Copy className="w-3.5 h-3.5" />
+          <div className="flex items-center justify-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={handleCopyId}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
+            >
+              <span>ID:{shortId}</span>
+              {copied ? (
+                <Check className="w-3.5 h-3.5 text-[#10B981]" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+            {isOwner && (
+              <span className="px-1.5 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#B45309]">
+                Owner
+              </span>
             )}
-          </button>
+          </div>
+
+          {activeLiveRoom && (
+            <div className="flex justify-center">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#DCFCE7] border border-[#86EFAC] text-[#15803D] text-[10px] font-extrabold">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse" />
+                <span className="truncate max-w-[200px]">In the Room · {activeLiveRoom.title}</span>
+              </span>
+            </div>
+          )}
 
           <div className="flex items-center justify-center gap-2 flex-wrap pt-0.5">
             <CharmLevelPill charmPoints={charmPoints} size="xs" />
+            {publicProfile?.vipActive && (publicProfile?.vipLevel || 0) >= 1 && (
+              <VipBadge level={publicProfile.vipLevel!} size="sm" />
+            )}
             <span className="inline-flex items-center h-[22px] px-2 rounded-md bg-gradient-to-r from-[#A855F7] to-[#EC4899] text-white text-[10px] font-extrabold tabular-nums">
               Lv.{Math.max(1, tier.current.level)}
             </span>
+            {publicProfile?.familyTag && (
+              <FamilyTagBadge tag={publicProfile.familyTag} size="xs" glow={false} />
+            )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setFullView(true)}
-            className="text-[11px] font-semibold text-[#6366F1] hover:underline cursor-pointer pt-0.5"
-          >
-            View Full Profile ›
-          </button>
         </div>
 
-        {/* 3 Circular Action Buttons (Matches Screenshot 8) */}
+        {/* 3 Circular Action Buttons: Profile | Gift | Add */}
         <div className="grid grid-cols-3 gap-4 pt-5 text-center">
           <button
             type="button"
-            onClick={() => {
-              onClose();
-              onFlirt(target);
-            }}
+            onClick={() => setFullView(true)}
             className="flex flex-col items-center gap-1.5 cursor-pointer group"
           >
-            <span className="w-14 h-14 rounded-full bg-gradient-to-br from-[#60A5FA] to-[#3B82F6] text-white flex items-center justify-center shadow-lg shadow-[#3B82F6]/30 group-hover:scale-105 transition-transform">
-              <Smile className="w-6 h-6" />
+            <span className="w-14 h-14 rounded-full bg-gradient-to-br from-[#60A5FA] to-[#4F46E5] text-white flex items-center justify-center shadow-lg shadow-[#4F46E5]/30 group-hover:scale-105 transition-transform">
+              <User className="w-6 h-6" />
             </span>
-            <span className="text-xs font-medium text-[#6B7280]">Flirt</span>
+            <span className="text-xs font-semibold text-[#4B5563]">Profile</span>
           </button>
 
           <button
@@ -362,7 +444,7 @@ export function RoomMemberProfileModal({
             <span className="w-14 h-14 rounded-full bg-gradient-to-br from-[#FB7185] to-[#EC4899] text-white flex items-center justify-center shadow-lg shadow-[#EC4899]/30 group-hover:scale-105 transition-transform">
               <Gift className="w-6 h-6" />
             </span>
-            <span className="text-xs font-medium text-[#6B7280]">Gift</span>
+            <span className="text-xs font-semibold text-[#4B5563]">Gift</span>
           </button>
 
           <button
@@ -386,7 +468,7 @@ export function RoomMemberProfileModal({
                 <UserPlus className="w-6 h-6" />
               )}
             </span>
-            <span className="text-xs font-medium text-[#6B7280]">
+            <span className="text-xs font-semibold text-[#4B5563]">
               {isMe
                 ? 'You'
                 : rel.state === 'friends'
@@ -399,6 +481,42 @@ export function RoomMemberProfileModal({
             </span>
           </button>
         </div>
+
+        {/* Own Seat Exit OR Room Moderation Actions */}
+        {(canLeaveOwnSeat || canModerate) && (
+          <div className="mt-4 pt-3 border-t border-[#F1F2F6] flex items-center justify-center gap-2 flex-wrap">
+            {canLeaveOwnSeat && onLeaveOwnSeat && (
+              <button
+                type="button"
+                onClick={onLeaveOwnSeat}
+                className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#FEF3C7] border border-[#FCD34D] text-[#B45309] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Leave Seat
+              </button>
+            )}
+            {canModerate && targetOnSeat && onRemoveFromSeat && (
+              <button
+                type="button"
+                onClick={onRemoveFromSeat}
+                className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#FFF7ED] border border-[#FDBA74] text-[#C2410C] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <UserMinus className="w-3.5 h-3.5" />
+                Remove Seat
+              </button>
+            )}
+            {canModerate && onKickFromRoom && (
+              <button
+                type="button"
+                onClick={onKickFromRoom}
+                className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#FFF1F2] border border-[#FECDD3] text-[#E11D48] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                Kick
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

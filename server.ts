@@ -51,6 +51,7 @@ interface Participant {
   userId: string;
   displayName: string;
   photoURL?: string;
+  vipLevel?: number;
   roomId: string;
   ws: WebSocket;
 }
@@ -227,6 +228,7 @@ function serializeRoom(room: RoomLiveState) {
       userId: p.userId,
       displayName: p.displayName,
       photoURL: p.photoURL,
+      vipLevel: p.vipLevel || 0,
     })),
     lastPrompt: room.lastPrompt,
   };
@@ -311,11 +313,15 @@ async function startServer() {
   });
 
   app.get('/api/rooms/live', (_req, res) => {
-    const summary: Record<string, { speakers: number; listeners: number }> = {};
+    const summary: Record<string, { speakers: number; listeners: number; userIds: string[] }> = {};
     for (const [roomId, room] of rooms.entries()) {
+      const userIds = Array.from(
+        new Set(Array.from(room.participants.values()).map((p) => p.userId)),
+      );
       summary[roomId] = {
         speakers: room.seats.length,
         listeners: room.participants.size,
+        userIds,
       };
     }
     res.json({ rooms: summary });
@@ -450,11 +456,14 @@ async function startServer() {
         activeClientId = clientId;
         activeRoomId = roomId;
 
+        const vipLevel = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || 0)));
+
         room.participants.set(clientId, {
           clientId,
           userId,
           displayName,
           photoURL,
+          vipLevel,
           roomId,
           ws,
         });
@@ -507,10 +516,39 @@ async function startServer() {
             clientId,
             userId,
             displayName,
+            vipLevel,
             state: serializeRoom(room),
           },
           clientId,
         );
+
+        // Broadcast VIP room entry effect + chat notice to EVERY member in the room (including entering VIP)
+        if (vipLevel >= 1) {
+          const entryId = `vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          broadcast(room, {
+            type: 'vip:entry',
+            entry: {
+              id: entryId,
+              userId,
+              displayName,
+              photoURL,
+              vipLevel,
+              timestamp: Date.now(),
+            },
+          });
+          broadcast(room, {
+            type: 'chat:message',
+            message: {
+              id: `vipmsg_${entryId}`,
+              senderUid: userId,
+              senderName: displayName,
+              senderVipLevel: vipLevel,
+              text: `VIP${vipLevel} arrived in the room ✨`,
+              kind: 'system',
+              createdAt: Date.now(),
+            },
+          });
+        }
         return;
       }
 
@@ -793,17 +831,44 @@ async function startServer() {
         const text = sanitizeText(msg.text, 240);
         const msgId = sanitizeText(msg.id, 80) || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         if (!text) return;
+        const senderVipLevel =
+          Math.max(0, Math.min(12, Math.floor(Number(msg.senderVipLevel) || sender.vipLevel || 0))) || undefined;
         broadcast(room, {
           type: 'chat:message',
           message: {
             id: msgId,
             senderUid: sender.userId,
             senderName: sender.displayName,
+            senderFamilyTag: sanitizeText(msg.senderFamilyTag, 10) || undefined,
+            senderFamilyLevel: Number(msg.senderFamilyLevel) >= 1 ? Math.min(12, Math.floor(Number(msg.senderFamilyLevel))) : undefined,
+            senderWeeklyTag: sanitizeText(msg.senderWeeklyTag, 16) || undefined,
+            senderVipLevel,
             text,
             kind: sanitizeText(msg.kind, 20) || 'chat',
             createdAt: Date.now(),
           },
         });
+        return;
+      }
+
+      if (type === 'vip:announce') {
+        const lvl = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || sender.vipLevel || 0)));
+        if (lvl >= 1) {
+          sender.vipLevel = lvl;
+          const entryId = `vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          broadcast(room, {
+            type: 'vip:entry',
+            entry: {
+              id: entryId,
+              userId: sender.userId,
+              displayName: sender.displayName,
+              photoURL: sender.photoURL,
+              vipLevel: lvl,
+              timestamp: Date.now(),
+            },
+          });
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        }
         return;
       }
 
@@ -833,11 +898,18 @@ async function startServer() {
             id: eventId,
             senderUid: sender.userId,
             senderName: sender.displayName,
+            senderFamilyTag: sanitizeText(msg.senderFamilyTag, 10) || undefined,
+            senderFamilyLevel: Number(msg.senderFamilyLevel) >= 1 ? Math.min(12, Math.floor(Number(msg.senderFamilyLevel))) : undefined,
+            senderWeeklyTag: sanitizeText(msg.senderWeeklyTag, 16) || undefined,
+            senderVipLevel:
+              Math.max(0, Math.min(12, Math.floor(Number(msg.senderVipLevel) || sender.vipLevel || 0))) || undefined,
             recipientName: recipientName || 'Room Stage',
             giftTypeId,
             giftName,
             quantity,
             charmAwarded,
+            coinCost: Number(msg.coinCost) > 0 ? Math.min(2000000, Math.floor(Number(msg.coinCost))) : undefined,
+            receiverRewardCoins: Number(msg.receiverRewardCoins) >= 0 ? Math.min(4000000, Math.floor(Number(msg.receiverRewardCoins))) : undefined,
             ...(tagId ? { tagId, tagLevel } : {}),
             createdAt: Date.now(),
           },

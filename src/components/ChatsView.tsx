@@ -28,7 +28,7 @@ import {
 import { isWelcomeRedPacketClaimed } from '../lib/firestoreService';
 import { playWinFanfare } from '../lib/sound';
 import type { SocialStoreData } from '../lib/socialStore';
-import type { GiftRecord, PublicProfile, UserAccount, VoiceRoom } from '../types';
+import type { GiftRecord, PublicProfile, SharedRedPacket, UserAccount, VoiceRoom } from '../types';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { LioCoinIcon } from './LioCoinIcon';
 
@@ -38,6 +38,15 @@ interface ChatsViewProps {
   giftsSent: GiftRecord[];
   leaderboard?: PublicProfile[];
   social?: SocialStoreData;
+  sharedRedPackets?: SharedRedPacket[];
+  onCreateRedPacket?: (params: {
+    scope: 'room' | 'global' | 'family';
+    targetId: string;
+    totalCoins: number;
+    totalShares: number;
+    message: string;
+  }) => Promise<{ success: boolean; error?: string }>;
+  onClaimRedPacket?: (packetId: string) => Promise<{ success: boolean; coinsClaimed?: number; error?: string }>;
   onSignIn: () => void;
   onSelectRoom: (room: VoiceRoom) => void;
   onOpenRooms: () => void;
@@ -47,7 +56,12 @@ interface ChatsViewProps {
   onOpenTeam?: () => void;
   onOpenPartner?: () => void;
   onToast?: (msg: string) => void;
-  onClaimWelcomeRedPacket?: () => Promise<{ success: boolean; newCoins: number }>;
+  onClaimWelcomeRedPacket?: () => Promise<{
+    success: boolean;
+    alreadyClaimed?: boolean;
+    newCoins: number;
+    error?: string;
+  }>;
 }
 
 type ChatsSubView = 'inbox' | 'friends' | 'newFriends' | 'addFriends';
@@ -61,6 +75,9 @@ export function ChatsView({
   giftsSent,
   leaderboard = [],
   social,
+  sharedRedPackets = [],
+  onCreateRedPacket,
+  onClaimRedPacket,
   onSignIn,
   onSelectRoom,
   onOpenRooms,
@@ -73,6 +90,16 @@ export function ChatsView({
   onClaimWelcomeRedPacket,
 }: ChatsViewProps) {
   const [subView, setSubView] = useState<ChatsSubView>('inbox');
+  const [globalRpOpen, setGlobalRpOpen] = useState(false);
+  const [globalRpCoins, setGlobalRpCoins] = useState(1000);
+  const [globalRpShares, setGlobalRpShares] = useState(5);
+  const [globalRpMsg, setGlobalRpMsg] = useState('Lio Play community luck!');
+  const [globalRpBusy, setGlobalRpBusy] = useState(false);
+  const [claimingRpId, setClaimingRpId] = useState<string | null>(null);
+  const globalPackets = useMemo(
+    () => sharedRedPackets.filter((rp) => rp.remainingShares > 0),
+    [sharedRedPackets],
+  );
   const [menuOpen, setMenuOpen] = useState(false);
   const [friendsTab, setFriendsTab] = useState<FriendsTab>('friends');
   const [editMode, setEditMode] = useState(false);
@@ -1019,6 +1046,78 @@ export function ChatsView({
         })}
       </div>
 
+      {/* Live Multiplayer Shared Red Packets Strip */}
+      <div className="rounded-3xl bg-gradient-to-r from-[#7F1D1D]/90 via-[#991B1B]/88 to-[#450A0A]/92 border border-[#FDE047]/45 p-3.5 space-y-2.5 shadow-lg">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-lg">🧧</span>
+            <div>
+              <p className="text-xs font-black text-[#FEF08A]">Live Red Packets</p>
+              <p className="text-[10px] text-[#FECACA]">
+                {globalPackets.length > 0
+                  ? `${globalPackets.length} active across Lio Play`
+                  : 'Drop a shared red packet for everyone!'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => (user ? setGlobalRpOpen(true) : onSignIn())}
+            className="px-3 py-1.5 rounded-full bg-[#FDE047] hover:bg-[#FEF08A] text-[#7F1D1D] text-[10px] font-black uppercase tracking-wider cursor-pointer shadow"
+          >
+            + Send
+          </button>
+        </div>
+
+        {globalPackets.length > 0 && (
+          <div className="flex gap-2 overflow-x-auto pb-0.5">
+            {globalPackets.slice(0, 6).map((rp) => {
+              const claimed = Boolean(user && rp.claimedByUids.includes(user.uid));
+              return (
+                <div
+                  key={rp.packetId}
+                  className="shrink-0 w-[210px] rounded-2xl bg-black/30 border border-[#FDE047]/35 px-3 py-2 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-extrabold text-[#FEF9C3] truncate">
+                      {rp.senderName} ({rp.remainingShares}/{rp.totalShares})
+                    </p>
+                    <p className="text-[10px] text-[#FECACA] truncate">{rp.message}</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={claimed || claimingRpId === rp.packetId}
+                    onClick={async () => {
+                      if (!user) return onSignIn();
+                      if (!onClaimRedPacket) return;
+                      setClaimingRpId(rp.packetId);
+                      try {
+                        const res = await onClaimRedPacket(rp.packetId);
+                        if (res.success) {
+                          playWinFanfare();
+                          onToast?.(`🧧 Claimed +${(res.coinsClaimed || 0).toLocaleString()} Lio Coins!`);
+                        } else {
+                          onToast?.(res.error || 'Could not claim red packet.');
+                        }
+                      } finally {
+                        setClaimingRpId(null);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-black shrink-0 cursor-pointer ${
+                      claimed
+                        ? 'bg-white/15 text-white/60 cursor-default'
+                        : 'bg-[#FDE047] text-[#7F1D1D]'
+                    }`}
+                  >
+                    {claimed ? 'Got it' : claimingRpId === rp.packetId ? '...' : 'Claim'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Pinned Official Message from Lio Bhai (Official) */}
       <button
         type="button"
@@ -1307,17 +1406,21 @@ export function ChatsView({
                         }
                         setClaimingRedPacket(true);
                         try {
-                          playWinFanfare();
                           if (onClaimWelcomeRedPacket) {
                             const res = await onClaimWelcomeRedPacket();
                             if (res.success) {
+                              playWinFanfare();
                               setClaimedRedPacket(true);
                               onToast?.('🎉 50,000 Lio Coin added to your wallet!');
-                            } else {
-                              onToast?.('Red packet already claimed.');
+                            } else if (res.alreadyClaimed) {
                               setClaimedRedPacket(true);
+                              onToast?.('Red packet already claimed.');
+                            } else {
+                              onToast?.(res.error || 'Could not claim red packet. Please try again.');
                             }
                           }
+                        } catch (err) {
+                          onToast?.(err instanceof Error ? err.message : 'Could not claim red packet.');
                         } finally {
                           setClaimingRedPacket(false);
                         }
@@ -1377,6 +1480,105 @@ export function ChatsView({
               className="h-10 px-4 rounded-full bg-[#F5B731] text-[#140E07] text-xs font-extrabold cursor-pointer hover:brightness-110"
             >
               Send
+            </button>
+          </div>
+        </div>
+      )}
+      {globalRpOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setGlobalRpOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-gradient-to-b from-[#991B1B] via-[#7F1D1D] to-[#450A0A] border border-[#FDE047]/60 p-5 shadow-2xl text-white space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="text-2xl">🧧</span>
+                <div>
+                  <h3 className="text-base font-black text-[#FEF08A]">Global Red Packet</h3>
+                  <p className="text-[11px] text-[#FECACA]">Any Lio Play member can claim a share</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGlobalRpOpen(false)}
+                className="w-8 h-8 rounded-full bg-black/30 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[500, 1000, 5000, 10000].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => setGlobalRpCoins(amt)}
+                  className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
+                    globalRpCoins === amt
+                      ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
+                      : 'bg-black/25 text-white border-white/15'
+                  }`}
+                >
+                  {amt >= 1000 ? `${amt / 1000}K` : amt}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {[3, 5, 10].map((cnt) => (
+                <button
+                  key={cnt}
+                  type="button"
+                  onClick={() => setGlobalRpShares(cnt)}
+                  className={`py-2 rounded-xl text-xs font-black cursor-pointer border ${
+                    globalRpShares === cnt
+                      ? 'bg-[#FDE047] text-[#7F1D1D] border-[#FEF08A]'
+                      : 'bg-black/25 text-white border-white/15'
+                  }`}
+                >
+                  {cnt} Shares
+                </button>
+              ))}
+            </div>
+            <input
+              value={globalRpMsg}
+              onChange={(e) => setGlobalRpMsg(e.target.value)}
+              maxLength={60}
+              className="w-full rounded-xl bg-black/30 border border-white/20 px-3 py-2 text-xs text-white placeholder-white/50 focus:outline-none"
+              placeholder="Write a lucky message..."
+            />
+            <button
+              type="button"
+              disabled={globalRpBusy || !user || user.coins < globalRpCoins || !onCreateRedPacket}
+              onClick={async () => {
+                if (!onCreateRedPacket) return;
+                setGlobalRpBusy(true);
+                try {
+                  const res = await onCreateRedPacket({
+                    scope: 'global',
+                    targetId: 'global',
+                    totalCoins: globalRpCoins,
+                    totalShares: globalRpShares,
+                    message: globalRpMsg.trim() || 'Good luck everyone!',
+                  });
+                  if (res.success) {
+                    setGlobalRpOpen(false);
+                    onToast?.(`🧧 Dropped ${globalRpCoins.toLocaleString()} Coin Global Red Packet!`);
+                  } else {
+                    onToast?.(res.error || 'Could not send red packet.');
+                  }
+                } finally {
+                  setGlobalRpBusy(false);
+                }
+              }}
+              className="w-full py-2.5 rounded-2xl bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-[#7F1D1D] font-black text-sm shadow-lg cursor-pointer disabled:opacity-50"
+            >
+              {user && user.coins < globalRpCoins
+                ? 'Not enough Lio Coins'
+                : globalRpBusy
+                  ? 'Sending...'
+                  : `Send ${globalRpCoins.toLocaleString()} Coins`}
             </button>
           </div>
         </div>

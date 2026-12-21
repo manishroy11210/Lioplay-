@@ -1,3 +1,5 @@
+import { getCurrentWeekKey, getWeeklyActivenessTier } from './dateKeys';
+
 export interface FamilyMemberRole {
   uid: string;
   role: 'Leader' | 'Co-Leader' | 'Elder' | 'Member';
@@ -41,6 +43,7 @@ export interface FamilyChatMessage {
   taggedName?: string;
   taggedUid?: string;
   meta?: {
+    giftTypeId?: string;
     giftName?: string;
     giftEmoji?: string;
     giftQty?: number;
@@ -90,6 +93,7 @@ export interface FamilyState {
   level: number;
   activeness: number;
   weeklyActiveness?: number;
+  weekKey?: string;
   growthPoints?: number;
   treasuryCoins: number;
   familyCoins?: number; // silver Family Lio Coin
@@ -197,6 +201,7 @@ function getTodayKey(): string {
 
 export function createDefaultSocialStore(displayName?: string): SocialStoreData {
   const today = getTodayKey();
+  const weekKey = getCurrentWeekKey();
   return {
     family: {
       joined: false,
@@ -208,6 +213,7 @@ export function createDefaultSocialStore(displayName?: string): SocialStoreData 
       level: 1,
       activeness: 0,
       weeklyActiveness: 0,
+      weekKey,
       growthPoints: 0,
       treasuryCoins: 0,
       familyCoins: 0,
@@ -278,7 +284,9 @@ export function loadSocialStore(uid: string, displayName?: string): SocialStoreD
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SocialStoreData>;
     const today = getTodayKey();
+    const weekKey = getCurrentWeekKey();
     const isNewDay = parsed.lastResetDay !== today;
+    const isNewWeek = Boolean(parsed.family?.weekKey && parsed.family.weekKey !== weekKey);
 
     return {
       family: {
@@ -289,6 +297,7 @@ export function loadSocialStore(uid: string, displayName?: string): SocialStoreD
           : [],
         dailyActiveness: isNewDay ? 0 : (parsed.family?.dailyActiveness ?? 0),
         claimedDailyChests: isNewDay ? [] : (parsed.family?.claimedDailyChests ?? []),
+        claimedWeeklyChests: isNewWeek ? [] : (parsed.family?.claimedWeeklyChests ?? []),
         completedTaskIds: isNewDay ? [] : (parsed.family?.completedTaskIds ?? []),
         claimedTaskIds: isNewDay ? [] : (Array.isArray(parsed.family?.claimedTaskIds) ? parsed.family.claimedTaskIds : []),
         taskProgress: {
@@ -303,7 +312,10 @@ export function loadSocialStore(uid: string, displayName?: string): SocialStoreD
         stealingAttempts: parsed.family?.stealingAttempts ?? 2,
         gachaCards: parsed.family?.gachaCards ?? 1,
         lastFreeGachaDay: parsed.family?.lastFreeGachaDay,
-        weeklyActiveness: parsed.family?.weeklyActiveness ?? parsed.family?.activeness ?? 0,
+        weeklyActiveness: isNewWeek
+          ? 0
+          : (parsed.family?.weeklyActiveness ?? parsed.family?.activeness ?? 0),
+        weekKey,
         growthPoints: parsed.family?.growthPoints ?? 0,
         weeklyRank:
           parsed.family?.weeklyRank && parsed.family.weeklyRank !== 342
@@ -383,6 +395,8 @@ export interface RankedFamilyItem {
   tag: string;
   level: number;
   activeness: number;
+  totalActiveness?: number;
+  weeklyTierTag?: string;
   iconUrl?: string;
   isMine: boolean;
 }
@@ -396,15 +410,20 @@ export function getAllRankedFamilies(
     level: number;
     weeklyActiveness: number;
     activeness: number;
+    weekKey?: string;
+    weeklyTierTag?: string;
     iconUrl?: string;
   }>,
 ): RankedFamilyItem[] {
   const byFamilyId = new Map<string, RankedFamilyItem>();
+  const currentWeek = getCurrentWeekKey();
 
   if (Array.isArray(remoteFamilies)) {
     for (const rf of remoteFamilies) {
       const fid = rf.familyId || '01';
-      const score = rf.weeklyActiveness ?? rf.activeness ?? 0;
+      const isFreshWeek = !rf.weekKey || rf.weekKey === currentWeek;
+      const score = isFreshWeek ? (rf.weeklyActiveness ?? 0) : 0;
+      const tier = getWeeklyActivenessTier(score);
       byFamilyId.set(fid, {
         id: `fam_${fid}`,
         familyId: fid,
@@ -412,6 +431,8 @@ export function getAllRankedFamilies(
         tag: rf.tag,
         level: rf.level,
         activeness: score,
+        totalActiveness: rf.activeness ?? score,
+        weeklyTierTag: rf.weeklyTierTag || tier.tag,
         iconUrl: rf.iconUrl,
         isMine: false,
       });

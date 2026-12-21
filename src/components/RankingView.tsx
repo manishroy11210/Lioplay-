@@ -16,9 +16,16 @@ import {
   type SocialStoreData,
 } from '../lib/socialStore';
 import type { PublicFamily, PublicProfile, UserAccount, VoiceRoom } from '../types';
+import {
+  formatShortDayMonth,
+  getEffectiveDailyCharm,
+  getEffectiveYesterdayCharm,
+  getWeeklyActivenessTier,
+} from '../lib/dateKeys';
 import { getCharmLevel } from '../lib/catalog';
 import { CharmTierIcon } from './CharmBadge';
 import { FamilyTagBadge } from './FamilyTagBadge';
+import { VipBadge } from './VipBadge';
 
 type RankingCategory = 'popularity' | 'vip' | 'couple' | 'room' | 'bff' | 'family';
 
@@ -187,6 +194,10 @@ interface RankRow {
   badgeText?: string;
   familyTag?: string;
   familyLevel?: number;
+  weeklyTierTag?: string;
+  celebrityDateLabel?: string;
+  isCelebrity?: boolean;
+  vipLevel?: number;
   levelNumber?: number;
   isLive?: boolean;
   isLocked?: boolean;
@@ -643,11 +654,13 @@ function PodiumRibbonCard({
                     {entry.partnerName}
                   </p>
                 )}
-                {entry.badgeText && !entry.familyTag && (
+                {entry.vipLevel && entry.vipLevel >= 1 ? (
+                  <VipBadge level={entry.vipLevel} size="xs" glow />
+                ) : entry.badgeText && !entry.familyTag ? (
                   <span className="px-1.5 py-[1px] rounded bg-gradient-to-r from-[#FDE68A] to-[#D97706] text-[9px] font-black text-[#3B1E02] leading-tight tracking-wide">
                     {entry.badgeText}
                   </span>
-                )}
+                ) : null}
                 {entry.familyTag && (
                   <div className="flex items-center justify-center gap-1 max-w-[94%]">
                     {entry.familyLevel ? (
@@ -745,41 +758,90 @@ export function RankingView({
     setPeriodByCat((prev) => ({ ...prev, [category]: val }));
   };
 
+  const topCelebrityUidSet = useMemo(() => {
+    const top = [...leaderboard]
+      .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0))
+      .slice(0, 12);
+    return new Set(top.map((p) => p.uid));
+  }, [leaderboard]);
+
   const rows: RankRow[] = useMemo(() => {
     if (category === 'popularity') {
-      const sorted = [...leaderboard].sort((a, b) => b.charmPoints - a.charmPoints);
-      // Period multiplier keeps interactive period filters responsive while staying rooted in real scores
-      const filtered =
+      const getScore = (p: PublicProfile) => {
+        if (activePeriod === 'Today') return getEffectiveDailyCharm(p);
+        if (activePeriod === 'Yesterday') return getEffectiveYesterdayCharm(p);
+        return p.charmPoints || 0;
+      };
+
+      const filteredBase =
         region === 'Friends' && user
-          ? sorted.filter(
+          ? leaderboard.filter(
               (p) =>
                 p.uid === user.uid ||
                 (social.partnerName && p.displayName === social.partnerName) ||
                 (social.bffName && p.displayName === social.bffName),
             )
-          : sorted;
-      return filtered.map((p) => ({
+          : leaderboard;
+
+      const sorted = [...filteredBase].sort((a, b) => {
+        const diff = getScore(b) - getScore(a);
+        if (diff !== 0) return diff;
+        return (b.charmPoints || 0) - (a.charmPoints || 0);
+      });
+
+      const showOnlyWithDaily =
+        (activePeriod === 'Today' || activePeriod === 'Yesterday') &&
+        sorted.some((p) => getScore(p) > 0);
+      const finalRows = showOnlyWithDaily ? sorted.filter((p) => getScore(p) > 0) : sorted;
+
+      return finalRows.map((p, idx) => ({
         id: p.uid,
         name: p.displayName,
-        scoreValue: p.charmPoints,
+        scoreValue: getScore(p),
         photoURL: p.photoURL,
+        familyTag: p.familyTag,
+        weeklyTierTag: p.familyWeeklyTag,
+        isCelebrity: topCelebrityUidSet.has(p.uid),
+        celebrityDateLabel: p.celebrityDates?.[0]
+          ? formatShortDayMonth(p.celebrityDates[0])
+          : formatShortDayMonth(-idx),
         levelNumber: getCharmLevel(p.charmPoints),
+        vipLevel: p.vipActive ? p.vipLevel : undefined,
       }));
     }
 
     if (category === 'vip') {
-      const items: RankRow[] = [];
+      const vipRows: RankRow[] = [];
+      const seenUids = new Set<string>();
       if (user && extras.vipActive) {
         const lvl = getVipLevel(extras.vipGrowth);
-        items.push({
+        seenUids.add(user.uid);
+        vipRows.push({
           id: user.uid,
           name: user.displayName,
           badgeText: `V${lvl}`,
+          vipLevel: lvl,
           scoreValue: extras.vipGrowth,
           photoURL: extras.customAvatarUrl || user.photoURL,
+          familyTag: social.family.joined ? social.family.tag : undefined,
         });
       }
-      return items;
+      for (const p of leaderboard) {
+        if (seenUids.has(p.uid)) continue;
+        if (p.vipActive && (p.vipLevel || 0) >= 1) {
+          seenUids.add(p.uid);
+          vipRows.push({
+            id: p.uid,
+            name: p.displayName,
+            badgeText: `V${p.vipLevel}`,
+            vipLevel: p.vipLevel,
+            scoreValue: p.charmPoints || 0,
+            photoURL: p.photoURL,
+            familyTag: p.familyTag,
+          });
+        }
+      }
+      return vipRows.sort((a, b) => (b.vipLevel || 0) - (a.vipLevel || 0) || b.scoreValue - a.scoreValue);
     }
 
     if (category === 'couple') {
@@ -834,10 +896,23 @@ export function RankingView({
       name: f.name,
       familyTag: f.tag,
       familyLevel: f.level,
+      weeklyTierTag: f.weeklyTierTag || getWeeklyActivenessTier(f.activeness).tag,
       scoreValue: f.activeness,
       photoURL: f.iconUrl,
     }));
-  }, [category, leaderboard, rooms, remoteFamilies, liveCounts, user, extras, social, region]);
+  }, [
+    category,
+    activePeriod,
+    leaderboard,
+    topCelebrityUidSet,
+    rooms,
+    remoteFamilies,
+    liveCounts,
+    user,
+    extras,
+    social,
+    region,
+  ]);
 
   const top3 = rows.slice(0, 3);
   const rest = rows.slice(3);
@@ -987,49 +1062,143 @@ export function RankingView({
           </div>
         </div>
 
-        {/* Top 3 Podium Shield Banners (#2 Left · #1 Center Tallest · #3 Right) */}
-        <section className="px-2.5 sm:px-5 pt-4 pb-3">
-          <div className="grid grid-cols-3 items-end gap-2 sm:gap-3.5">
-            <PodiumRibbonCard
-              rank={2}
-              entry={top3[1]}
-              category={category}
-              onClick={top3[1]?.roomRef ? () => onSelectRoom(top3[1].roomRef!) : undefined}
-            />
-            <PodiumRibbonCard
-              rank={1}
-              entry={top3[0]}
-              category={category}
-              onClick={top3[0]?.roomRef ? () => onSelectRoom(top3[0].roomRef!) : undefined}
-            />
-            <PodiumRibbonCard
-              rank={3}
-              entry={top3[2]}
-              category={category}
-              onClick={top3[2]?.roomRef ? () => onSelectRoom(top3[2].roomRef!) : undefined}
-            />
+        {/* Weekly Reset Note for Family Ranking */}
+        {category === 'family' && (
+          <div className="px-4 pb-1 flex justify-center">
+            <span className="px-3 py-1 rounded-full bg-black/25 border border-white/15 text-[10.5px] font-semibold text-white/85">
+              Weekly Activeness resets every Monday · Bonus charm & tier tag awarded
+            </span>
           </div>
-        </section>
+        )}
 
-        {/* Rounded Geometric Star-Lattice Container for #4+ List */}
-        <section
-          className="relative flex-1 rounded-t-[26px] mx-1.5 sm:mx-4 overflow-hidden min-h-[280px]"
-          style={{
-            backgroundColor: theme.listBg,
-            borderTop: `1px solid ${theme.listBorder}`,
-            borderLeft: `1px solid ${theme.listBorder}`,
-            borderRight: `1px solid ${theme.listBorder}`,
-          }}
-        >
-          <GeometricLatticeOverlay id={`lattice_${category}`} stroke={theme.latticeStroke} />
+        {category === 'popularity' && activePeriod === 'Celebrity' ? (
+          /* EXACT WEPLAY CELEBRITY GRID (Screenshot Match: < This Month > + 3-col golden curved square frames + date) */
+          <section className="px-3 sm:px-5 pt-2 pb-10">
+            {/* Centered < This Month > Banner */}
+            <div className="flex items-center justify-center gap-2.5 my-3">
+              <span className="h-[1px] flex-1 max-w-[80px] bg-gradient-to-r from-transparent to-[#FDE68A]/70" />
+              <div className="px-4 py-1 rounded-full bg-gradient-to-b from-[#6B21A8]/90 to-[#3B0764]/95 border border-[#FDE68A]/65 shadow-[0_0_16px_rgba(253,230,138,0.28)] flex items-center gap-2.5">
+                <span className="text-[#FDE68A]/85 text-xs font-bold">‹</span>
+                <span className="text-[13px] font-extrabold text-white tracking-wide">This Month</span>
+                <span className="text-[#FDE68A]/85 text-xs font-bold">›</span>
+              </div>
+              <span className="h-[1px] flex-1 max-w-[80px] bg-gradient-to-l from-transparent to-[#FDE68A]/70" />
+            </div>
 
-          <div className="relative z-10 px-3 sm:px-5 py-3">
             {rows.length === 0 ? (
-              <div className="py-16 px-4 text-center space-y-3">
-                <Sparkles className="w-9 h-9 text-white/75 mx-auto" />
-                <h2 className="text-base font-bold text-white">
-                  No entries on {theme.label} ranking yet
-                </h2>
+              <div className="py-16 text-center text-white/70 text-sm">
+                No celebrities ranked yet. Send gifts to shine on the Hall of Fame!
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-x-3 gap-y-5 pt-2">
+                {rows.slice(0, 12).map((item, idx) => {
+                  const nameColor =
+                    idx % 3 === 0
+                      ? 'text-[#FDE68A]'
+                      : idx % 3 === 1
+                        ? 'text-[#FCA5A5]'
+                        : 'text-[#FDBA74]';
+                  return (
+                    <div key={item.id} className="flex flex-col items-center text-center">
+                      {/* Ornate Golden Curved Square Frame with bottom diamond crest */}
+                      <div className="relative w-full aspect-square rounded-[14px] p-[2.5px] bg-gradient-to-b from-[#FEF08A] via-[#D97706] to-[#FDE68A] shadow-[0_6px_18px_rgba(0,0,0,0.45),0_0_14px_rgba(251,191,36,0.25)]">
+                        <div className="relative w-full h-full rounded-[11.5px] overflow-hidden bg-[#1E0E38]">
+                          {item.photoURL ? (
+                            <img
+                              src={item.photoURL}
+                              alt={item.name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#581C87] to-[#1E1B4B] text-2xl font-black text-[#FDE68A]">
+                              {item.name.charAt(0).toUpperCase()}
+                            </div>
+                          )}
+                          {/* Curved metallic golden bottom ribbon arc */}
+                          <svg
+                            viewBox="0 0 120 34"
+                            className="absolute inset-x-0 bottom-0 w-full h-[28%] pointer-events-none"
+                            preserveAspectRatio="none"
+                          >
+                            <defs>
+                              <linearGradient id={`celebGoldArc_${idx}`} x1="0" y1="0" x2="1" y2="0">
+                                <stop offset="0%" stopColor="#B45309" />
+                                <stop offset="28%" stopColor="#FDE68A" />
+                                <stop offset="50%" stopColor="#FFFFFF" />
+                                <stop offset="72%" stopColor="#F59E0B" />
+                                <stop offset="100%" stopColor="#92400E" />
+                              </linearGradient>
+                            </defs>
+                            <path
+                              d="M0 10 Q60 32 120 10 L120 34 L0 34 Z"
+                              fill={`url(#celebGoldArc_${idx})`}
+                            />
+                            <path
+                              d="M52 24 L60 11 L68 24 L60 31 Z"
+                              fill="#FEF9C3"
+                              stroke="#92400E"
+                              strokeWidth="1.2"
+                            />
+                          </svg>
+                        </div>
+                      </div>
+                      <p className={`mt-2 text-[12px] font-extrabold truncate w-full ${nameColor}`}>
+                        {item.name}
+                      </p>
+                      <p className="text-[11px] font-semibold text-white/75 tabular-nums leading-tight mt-0.5">
+                        {item.celebrityDateLabel || formatShortDayMonth(-idx)}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        ) : (
+          <>
+            {/* Top 3 Podium Shield Banners (#2 Left · #1 Center Tallest · #3 Right) */}
+            <section className="px-2.5 sm:px-5 pt-4 pb-3">
+              <div className="grid grid-cols-3 items-end gap-2 sm:gap-3.5">
+                <PodiumRibbonCard
+                  rank={2}
+                  entry={top3[1]}
+                  category={category}
+                  onClick={top3[1]?.roomRef ? () => onSelectRoom(top3[1].roomRef!) : undefined}
+                />
+                <PodiumRibbonCard
+                  rank={1}
+                  entry={top3[0]}
+                  category={category}
+                  onClick={top3[0]?.roomRef ? () => onSelectRoom(top3[0].roomRef!) : undefined}
+                />
+                <PodiumRibbonCard
+                  rank={3}
+                  entry={top3[2]}
+                  category={category}
+                  onClick={top3[2]?.roomRef ? () => onSelectRoom(top3[2].roomRef!) : undefined}
+                />
+              </div>
+            </section>
+
+            {/* Rounded Geometric Star-Lattice Container for #4+ List */}
+            <section
+              className="relative flex-1 rounded-t-[26px] mx-1.5 sm:mx-4 overflow-hidden min-h-[280px]"
+              style={{
+                backgroundColor: theme.listBg,
+                borderTop: `1px solid ${theme.listBorder}`,
+                borderLeft: `1px solid ${theme.listBorder}`,
+                borderRight: `1px solid ${theme.listBorder}`,
+              }}
+            >
+              <GeometricLatticeOverlay id={`lattice_${category}`} stroke={theme.latticeStroke} />
+
+              <div className="relative z-10 px-3 sm:px-5 py-3">
+                {rows.length === 0 ? (
+                  <div className="py-16 px-4 text-center space-y-3">
+                    <Sparkles className="w-9 h-9 text-white/75 mx-auto" />
+                    <h2 className="text-base font-bold text-white">
+                      No entries on {theme.label} ranking yet
+                    </h2>
                 <p className="text-xs text-white/65 max-w-xs mx-auto leading-relaxed">
                   {category === 'vip'
                     ? 'Activate VIP Membership to appear on the Royal VIP Ranking.'
@@ -1159,14 +1328,44 @@ export function RankingView({
                             </p>
                           )}
 
-                          {category === 'family' && item.familyTag && (
+                          {category === 'popularity' && (item.vipLevel || item.familyTag) && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {item.vipLevel && item.vipLevel >= 1 ? (
+                                <VipBadge level={item.vipLevel} size="xs" glow />
+                              ) : null}
+                              {item.familyTag && (
+                                <FamilyTagBadge tag={item.familyTag} size="xs" glow />
+                              )}
+                              {item.weeklyTierTag && (
+                                <span className="px-1.5 py-[1px] rounded-full bg-gradient-to-r from-[#F59E0B] to-[#EC4899] text-[8.5px] font-black text-white uppercase tracking-wider">
+                                  {item.weeklyTierTag}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {category === 'vip' && item.vipLevel && item.vipLevel >= 1 && (
                             <div className="flex items-center gap-1.5">
+                              <VipBadge level={item.vipLevel} size="xs" glow />
+                              <span className="text-[11px] font-bold text-[#FDE68A]">
+                                VIP{item.vipLevel}
+                              </span>
+                            </div>
+                          )}
+
+                          {category === 'family' && item.familyTag && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               {item.familyLevel ? (
                                 <span className="px-1.5 py-[1px] rounded bg-[#1E88E5] text-[9.5px] font-extrabold text-white tabular-nums">
                                   {item.familyLevel}
                                 </span>
                               ) : null}
                               <FamilyTagBadge tag={item.familyTag} size="xs" glow />
+                              {item.weeklyTierTag && (
+                                <span className="px-1.5 py-[1px] rounded-full bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-[8.5px] font-black text-[#3B1E02] uppercase tracking-wider">
+                                  {item.weeklyTierTag}
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1196,6 +1395,8 @@ export function RankingView({
             )}
           </div>
         </section>
+          </>
+        )}
       </div>
 
       {/* Sticky Bottom Personal Rank Bar — Exact Match to Each Screenshot */}

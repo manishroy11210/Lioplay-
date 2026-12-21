@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from '@firebase/auth';
 import {
   Compass,
@@ -37,14 +37,19 @@ import { VisitorsView } from './components/VisitorsView';
 import { VoiceRoomView } from './components/VoiceRoomView';
 import { WalletTopUpView } from './components/WalletTopUpView';
 import { auth, testConnection } from './lib/firebase';
+import { getCurrentWeekKey, getWeeklyActivenessTier } from './lib/dateKeys';
 import {
   checkIsAdminUser,
   claimDailyCheckIn,
   claimLuckyGiftReward,
+  claimSharedRedPacket,
   claimWelcomeRedPacket50k,
+  contributeFamilyActivityInFirestore,
+  createSharedRedPacket,
   createVoiceRoom,
   ensureOwnerBonus50k,
   ensureOwnerBonus50m,
+  ensureOwnerFreshResetV1,
   ensureUserAccount,
   fetchActiveRooms,
   fetchCharmLeaderboard,
@@ -52,6 +57,8 @@ import {
   fetchUserGiftsSent,
   fetchUserTransactions,
   fetchVoiceRoomById,
+  joinFamilyInFirestore,
+  leaveFamilyInFirestore,
   pinOwnerRooms,
   processDemoTopUp,
   purchaseShopItemWithLioCoin,
@@ -66,12 +73,17 @@ import {
   subscribeToFamilies,
   subscribeToIncomingGifts,
   subscribeToLeaderboard,
+  subscribeToSharedRedPackets,
   subscribeToUserAccount,
   syncFamilyToFirestore,
+  syncUserFamilyBadgeToProfile,
+  syncUserVipBadgeToProfile,
   updateUserProfileInfo,
 } from './lib/firestoreService';
 import {
+  calculateVipGrowthFromSpend,
   getFrameRingClass,
+  getVipLevel,
   loadUserExtras,
   saveUserExtras,
   type ShopCategory,
@@ -97,6 +109,7 @@ import type {
   PublicProfile,
   RoomCategory,
   RoomCoverKey,
+  SharedRedPacket,
   TopUpPack,
   UserAccount,
   VoiceRoom,
@@ -120,6 +133,7 @@ function LioPlayApp() {
   const [recentRoomIds, setRecentRoomIds] = useState<string[]>([]);
   const [roomsLoading, setRoomsLoading] = useState(true);
   const [liveCounts, setLiveCounts] = useState<Record<string, { speakers: number; listeners: number }>>({});
+  const [liveRoomUsers, setLiveRoomUsers] = useState<Record<string, string[]>>({});
   const [activeRoom, setActiveRoom] = useState<VoiceRoom | null>(null);
   const [roomMinimized, setRoomMinimized] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -128,6 +142,7 @@ function LioPlayApp() {
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [leaderboard, setLeaderboard] = useState<PublicProfile[]>([]);
   const [remoteFamilies, setRemoteFamilies] = useState<PublicFamily[]>([]);
+  const [sharedRedPackets, setSharedRedPackets] = useState<SharedRedPacket[]>([]);
   const [liveBanner, setLiveBanner] = useState<string | null>(null);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [giftsSent, setGiftsSent] = useState<GiftRecord[]>([]);
@@ -283,14 +298,50 @@ function LioPlayApp() {
       const res = await fetch('/api/rooms/live');
       if (res.ok) {
         const data = (await res.json()) as {
-          rooms: Record<string, { speakers: number; listeners: number }>;
+          rooms: Record<string, { speakers: number; listeners: number; userIds?: string[] }>;
         };
-        setLiveCounts(data.rooms || {});
+        const nextCounts: Record<string, { speakers: number; listeners: number }> = {};
+        const nextUsers: Record<string, string[]> = {};
+        for (const [rid, info] of Object.entries(data.rooms || {})) {
+          nextCounts[rid] = { speakers: info.speakers, listeners: info.listeners };
+          if (Array.isArray(info.userIds)) {
+            nextUsers[rid] = info.userIds;
+          }
+        }
+        setLiveCounts(nextCounts);
+        setLiveRoomUsers(nextUsers);
       }
     } catch {
       // Ignore transient network errors
     }
   }, []);
+
+  const appOwnerUids = useMemo(() => {
+    const set = new Set<string>();
+    rooms.filter((r) => r.isOwnerPinned).forEach((r) => set.add(r.hostUid));
+    if (isSuperAdmin && user?.uid) set.add(user.uid);
+    return set;
+  }, [rooms, isSuperAdmin, user?.uid]);
+
+  const getUserLiveRoom = useCallback(
+    (uid?: string): VoiceRoom | null => {
+      if (!uid) return null;
+      if (activeRoom && uid === user?.uid) return activeRoom;
+      const found = Object.entries(liveRoomUsers).find(([, uids]) => uids.includes(uid));
+      if (!found) return null;
+      const [roomId] = found;
+      return rooms.find((r) => r.roomId === roomId) || (activeRoom?.roomId === roomId ? activeRoom : null);
+    },
+    [activeRoom, user?.uid, liveRoomUsers, rooms],
+  );
+
+  useEffect(() => {
+    void refreshLiveCounts();
+    const timer = window.setInterval(() => {
+      void refreshLiveCounts();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshLiveCounts]);
 
   const loadRooms = useCallback(async () => {
     setRoomsLoading(true);
@@ -371,8 +422,25 @@ function LioPlayApp() {
             finalAccount = { ...finalAccount, coins: bonus50m.newCoins };
             showToast('👑 Super Admin Grant: +50,000,000 (50M) Lio Coin credited to your account!');
           }
+          let nextExtras = loadUserExtras(fbUser.uid);
+          const resetRes = await ensureOwnerFreshResetV1(fbUser, finalAccount);
+          if (resetRes.resetDone) {
+            finalAccount = resetRes.account;
+            nextExtras = {
+              ...nextExtras,
+              vipActive: true,
+              vipExpiresAt: Date.now() + 365 * 86400000,
+              vipGrowth: 0,
+              vipSpendRemainder: 0,
+            };
+            saveUserExtras(fbUser.uid, nextExtras);
+            setRooms((prev) =>
+              prev.map((r) => (r.hostUid === fbUser.uid ? { ...r, charmTotal: 0 } : r)),
+            );
+            showToast('Fresh ID Ready: Charm 1,000 · VIP 1 · Room Lv.1!');
+          }
           setUser(finalAccount);
-          setExtras(loadUserExtras(fbUser.uid));
+          setExtras(nextExtras);
           setSocial(loadSocialStore(fbUser.uid, finalAccount.displayName));
           try {
             const raw = localStorage.getItem(`lio_play_recent_rooms_${fbUser.uid}`);
@@ -440,6 +508,7 @@ function LioPlayApp() {
     const uid = user?.uid;
     if (!uid) {
       setRemoteFamilies([]);
+      setSharedRedPackets([]);
       return;
     }
 
@@ -453,6 +522,9 @@ function LioPlayApp() {
       setRooms(list);
       setRoomsLoading(false);
     });
+    const unsubRedPackets = subscribeToSharedRedPackets((list) => {
+      setSharedRedPackets(list);
+    });
     const unsubFamilies = subscribeToFamilies((list) => {
       setRemoteFamilies(list);
       setSocial((prev) => {
@@ -460,29 +532,41 @@ function LioPlayApp() {
         if (Date.now() - lastLocalFamilyMutationRef.current <= 4000) return prev;
         const myCode =
           prev.family.familyId && !/^O\d+$/.test(prev.family.familyId) ? prev.family.familyId : '01';
-        const match = list.find((f) => f.familyId === myCode && f.leaderUid === uid);
+        const match = list.find((f) => f.familyId === myCode);
         if (!match) return prev;
+        const currentWeek = getCurrentWeekKey();
+        const rolledWeekly = match.weekKey && match.weekKey !== currentWeek ? 0 : match.weeklyActiveness;
         const changed =
           match.level !== prev.family.level ||
           match.activeness !== prev.family.activeness ||
-          match.weeklyActiveness !== (prev.family.weeklyActiveness ?? prev.family.activeness) ||
+          rolledWeekly !== (prev.family.weeklyActiveness ?? prev.family.activeness) ||
           match.growthPoints !== prev.family.growthPoints ||
           match.treasuryCoins !== prev.family.treasuryCoins ||
           match.familyCoins !== prev.family.familyCoins ||
-          match.barrier !== prev.family.barrier;
+          match.barrier !== prev.family.barrier ||
+          match.name !== prev.family.name ||
+          match.tag !== prev.family.tag ||
+          (match.weekKey || currentWeek) !== (prev.family.weekKey || currentWeek);
         if (!changed) return prev;
         skipNextCloudFamilySyncRef.current = true;
         const nextSocial: SocialStoreData = {
           ...prev,
           family: {
             ...prev.family,
+            name: match.name,
+            tag: match.tag,
             level: match.level,
             activeness: match.activeness,
-            weeklyActiveness: match.weeklyActiveness,
+            weeklyActiveness: rolledWeekly,
+            weekKey: currentWeek,
             growthPoints: match.growthPoints,
             treasuryCoins: match.treasuryCoins,
             familyCoins: match.familyCoins,
             barrier: match.barrier,
+            claimedWeeklyChests:
+              match.weekKey && match.weekKey !== currentWeek
+                ? []
+                : prev.family.claimedWeeklyChests,
           },
         };
         saveSocialStore(uid, nextSocial);
@@ -558,11 +642,35 @@ function LioPlayApp() {
       unsubUser();
       unsubLeaderboard();
       unsubRooms();
+      unsubRedPackets();
       unsubFamilies();
       unsubMeta();
       unsubIncomingGifts();
     };
   }, [user?.uid, showToast]);
+
+  // Publish current user's Family tag & weekly tier badge to publicProfiles so other players see it everywhere
+  useEffect(() => {
+    if (!user?.uid) return;
+    syncUserFamilyBadgeToProfile(user.uid, social.family).catch(() => {});
+  }, [
+    user?.uid,
+    social.family.joined,
+    social.family.familyId,
+    social.family.tag,
+    social.family.name,
+    social.family.level,
+    social.family.weeklyActiveness,
+  ]);
+
+  // Publish current user's VIP level badge to publicProfiles so all multiplayer users see it
+  useEffect(() => {
+    if (!user?.uid) return;
+    syncUserVipBadgeToProfile(user.uid, {
+      vipActive: Boolean(extras.vipActive),
+      vipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : 0,
+    }).catch(() => {});
+  }, [user?.uid, extras.vipActive, extras.vipGrowth]);
 
   // Automatic build/server version detection so other phones auto-refresh when updates are pushed
   useEffect(() => {
@@ -766,6 +874,53 @@ function LioPlayApp() {
     }
   }, [rooms, activeRoom, user, recordRecentRoom]);
 
+  const handleCreateSharedRedPacket = useCallback(
+    async (params: {
+      scope: 'room' | 'global' | 'family';
+      targetId: string;
+      totalCoins: number;
+      totalShares: number;
+      message: string;
+    }): Promise<{ success: boolean; error?: string }> => {
+      if (!user) return { success: false, error: 'Please sign in first.' };
+      try {
+        const res = await createSharedRedPacket({
+          sender: user,
+          scope: params.scope,
+          targetId: params.targetId,
+          totalCoins: params.totalCoins,
+          totalShares: params.totalShares,
+          message: params.message,
+        });
+        setUser((prev) => (prev ? { ...prev, coins: res.newCoins } : null));
+        setTransactions((prev) => [res.tx, ...prev]);
+        return { success: true };
+      } catch (err) {
+        return {
+          success: false,
+          error: err instanceof Error ? err.message : 'Could not create red packet.',
+        };
+      }
+    },
+    [user],
+  );
+
+  const handleClaimSharedRedPacket = useCallback(
+    async (packetId: string): Promise<{ success: boolean; coinsClaimed?: number; error?: string }> => {
+      if (!user) return { success: false, error: 'Please sign in first.' };
+      const res = await claimSharedRedPacket(user, packetId);
+      if (res.success) {
+        setUser((prev) => (prev ? { ...prev, coins: res.newCoins } : null));
+        if (res.tx) {
+          setTransactions((prev) => [res.tx!, ...prev]);
+        }
+        return { success: true, coinsClaimed: res.rewardCoins };
+      }
+      return { success: false, error: res.error };
+    },
+    [user],
+  );
+
   const handleSendGift = async (params: {
     room: VoiceRoom;
     gift: GiftDefinition;
@@ -774,6 +929,13 @@ function LioPlayApp() {
     recipientName: string;
   }): Promise<GiftEventOverlay | null> => {
     if (!user) return null;
+    const senderFamilyBadge = social.family.joined
+      ? {
+          tag: social.family.tag,
+          level: social.family.level,
+          weeklyTag: getWeeklyActivenessTier(social.family.weeklyActiveness).tag,
+        }
+      : undefined;
     const res = await sendGiftInRoom({
       sender: user,
       room: params.room,
@@ -781,6 +943,7 @@ function LioPlayApp() {
       quantity: params.quantity,
       recipientUid: params.recipientUid,
       recipientName: params.recipientName,
+      senderFamilyBadge,
     });
 
     setUser((prev) =>
@@ -812,10 +975,38 @@ function LioPlayApp() {
       );
     }
 
+    const coinsSpent = Number(res.giftRecord.coinCost || 0);
+    const activeVipLevel = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+    const { growthEarned, nextRemainder } = calculateVipGrowthFromSpend(
+      coinsSpent,
+      extras.vipSpendRemainder || 0,
+    );
+    const nextVipGrowth = extras.vipGrowth + growthEarned;
+    const nextVipLevel = extras.vipActive ? getVipLevel(nextVipGrowth) : 0;
+    if (coinsSpent > 0) {
+      handleUpdateExtras((prev) => ({
+        ...prev,
+        vipGrowth: prev.vipGrowth + growthEarned,
+        vipSpendRemainder: nextRemainder,
+      }));
+      if (growthEarned > 0 && extras.vipActive && user) {
+        syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLevel });
+        if (nextVipLevel > activeVipLevel) {
+          showToast(`VIP Level Up! V${nextVipLevel} badge & entry unlocked!`);
+        } else {
+          showToast(`+${growthEarned} VIP Growth Pts (1,000 Lio Coin = +2 pts)`);
+        }
+      }
+    }
+
     return {
       id: res.giftRecord.giftId,
       senderUid: user.uid,
       senderName: user.displayName,
+      senderFamilyTag: senderFamilyBadge?.tag,
+      senderFamilyLevel: senderFamilyBadge?.level,
+      senderWeeklyTag: senderFamilyBadge?.weeklyTag,
+      senderVipLevel: (nextVipLevel || activeVipLevel) || undefined,
       recipientName: res.giftRecord.recipientName,
       giftTypeId: params.gift.id,
       giftName: params.gift.name,
@@ -898,10 +1089,22 @@ function LioPlayApp() {
     setTransactions((prev) => [res.tx, ...prev]);
     loadLeaderboard();
 
+    const senderFamilyBadge = social.family.joined
+      ? {
+          tag: social.family.tag,
+          level: social.family.level,
+          weeklyTag: getWeeklyActivenessTier(social.family.weeklyActiveness).tag,
+        }
+      : undefined;
+
     return {
       id: res.giftId,
       senderUid: user.uid,
       senderName: user.displayName,
+      senderFamilyTag: senderFamilyBadge?.tag,
+      senderFamilyLevel: senderFamilyBadge?.level,
+      senderWeeklyTag: senderFamilyBadge?.weeklyTag,
+      senderVipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : undefined,
       recipientName: params.recipientName,
       giftTypeId: mapPackageGiftVisualId(params.item.id),
       giftName: `${params.item.name} (Package)`,
@@ -1033,17 +1236,32 @@ function LioPlayApp() {
         : null,
     );
     setTransactions((prev) => [res.tx, ...prev]);
+    const { growthEarned: shopGrowthEarned, nextRemainder: shopNextRem } =
+      calculateVipGrowthFromSpend(item.price, extras.vipSpendRemainder || 0);
+    const cardBonus = item.id === 'item_growth' ? 200 : 0;
+    const totalGrowthAdd = shopGrowthEarned + cardBonus;
+    const prevVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+    const nextVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth + totalGrowthAdd) : 0;
+
     handleUpdateExtras((prev) => ({
       ...prev,
       ownedItemIds: prev.ownedItemIds.includes(item.id)
         ? prev.ownedItemIds
         : [...prev.ownedItemIds, item.id],
-      vipGrowth: item.id === 'item_growth' ? prev.vipGrowth + 200 : prev.vipGrowth,
+      vipGrowth: prev.vipGrowth + totalGrowthAdd,
+      vipSpendRemainder: shopNextRem,
       equippedFrameId: item.category === 'decorations' ? item.id : prev.equippedFrameId,
       equippedRingId: item.category === 'relationship' ? item.id : prev.equippedRingId,
       equippedEffectId: item.category === 'voiceroom' ? item.id : prev.equippedEffectId,
     }));
-    showToast(`${item.name} unlocked!`);
+    if (totalGrowthAdd > 0 && extras.vipActive) {
+      syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
+    }
+    showToast(
+      totalGrowthAdd > 0
+        ? `${item.name} unlocked! +${totalGrowthAdd} VIP Growth Pts${nextVipLvl > prevVipLvl ? ` · VIP${nextVipLvl}!` : ''}`
+        : `${item.name} unlocked!`,
+    );
   };
 
   const handleSpendCoins = async (title: string, price: number, bonusCharm = 0) => {
@@ -1055,6 +1273,21 @@ function LioPlayApp() {
         : null,
     );
     setTransactions((prev) => [res.tx, ...prev]);
+    const { growthEarned, nextRemainder } = calculateVipGrowthFromSpend(
+      price,
+      extras.vipSpendRemainder || 0,
+    );
+    if (price > 0) {
+      const nextVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth + growthEarned) : 0;
+      handleUpdateExtras((prev) => ({
+        ...prev,
+        vipGrowth: prev.vipGrowth + growthEarned,
+        vipSpendRemainder: nextRemainder,
+      }));
+      if (growthEarned > 0 && extras.vipActive) {
+        syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
+      }
+    }
     loadLeaderboard();
   };
 
@@ -1126,15 +1359,22 @@ function LioPlayApp() {
   };
 
   const handleActivateVip = (plan: VipPlan) => {
-    handleUpdateExtras((prev) => {
-      const baseTime = prev.vipActive && prev.vipExpiresAt ? Math.max(Date.now(), prev.vipExpiresAt) : Date.now();
-      return {
-        ...prev,
-        vipActive: true,
-        vipExpiresAt: baseTime + plan.durationDays * 24 * 60 * 60 * 1000,
-        vipGrowth: prev.vipGrowth + plan.growthBonus,
-      };
-    });
+    const baseTime =
+      extras.vipActive && extras.vipExpiresAt
+        ? Math.max(Date.now(), extras.vipExpiresAt)
+        : Date.now();
+    const nextGrowth = extras.vipGrowth + plan.growthBonus;
+    const nextVipLevel = getVipLevel(nextGrowth);
+    handleUpdateExtras((prev) => ({
+      ...prev,
+      vipActive: true,
+      vipExpiresAt: baseTime + plan.durationDays * 24 * 60 * 60 * 1000,
+      vipGrowth: nextGrowth,
+    }));
+    if (user) {
+      syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLevel });
+      loadLeaderboard();
+    }
   };
 
   const bottomNavItems: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
@@ -1325,6 +1565,16 @@ function LioPlayApp() {
           customAvatarUrl={extras.customAvatarUrl}
           giftPackage={extras.giftPackage}
           leaderboard={leaderboard}
+          social={social}
+          appOwnerUids={appOwnerUids}
+          liveRoomUsers={liveRoomUsers}
+          rooms={rooms}
+          sharedRedPackets={sharedRedPackets}
+          onCreateRedPacket={handleCreateSharedRedPacket}
+          onClaimRedPacket={handleClaimSharedRedPacket}
+          vipActive={Boolean(extras.vipActive)}
+          vipLevel={extras.vipActive ? getVipLevel(extras.vipGrowth) : 0}
+          onAwardCoins={handleAwardUserCoins}
           minimized={roomMinimized}
           onMinimize={() => setRoomMinimized(true)}
           onExpand={() => setRoomMinimized(false)}
@@ -1334,6 +1584,7 @@ function LioPlayApp() {
             loadRooms();
             refreshLiveCounts();
           }}
+          onSelectRoom={handleSelectRoom}
           onSendGift={handleSendGift}
           onSendPackageGift={handleSendPackageGift}
           onOpenTopUp={() => {
@@ -1441,6 +1692,9 @@ function LioPlayApp() {
             giftsSent={giftsSent}
             leaderboard={leaderboard}
             social={social}
+            sharedRedPackets={sharedRedPackets}
+            onCreateRedPacket={handleCreateSharedRedPacket}
+            onClaimRedPacket={handleClaimSharedRedPacket}
             onSignIn={handleSignIn}
             onSelectRoom={handleSelectRoom}
             onOpenRooms={() => setTab('rooms')}
@@ -1508,6 +1762,8 @@ function LioPlayApp() {
             rooms={rooms}
             isAdmin={isAdmin}
             isSuperAdmin={isSuperAdmin}
+            isOwner={Boolean(isSuperAdmin || (user && appOwnerUids.has(user.uid)))}
+            liveRoom={getUserLiveRoom(user?.uid)}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onOpenWallet={() => setTab('wallet')}
@@ -1597,11 +1853,20 @@ function LioPlayApp() {
             remoteFamilies={remoteFamilies}
             social={social}
             extras={extras}
+            rooms={rooms}
+            liveRoomUsers={liveRoomUsers}
+            appOwnerUids={appOwnerUids}
+            giftsSent={giftsSent}
+            giftsReceived={giftsReceived}
             initialView={familyInitialView}
             onBack={() => setTab(familyInitialView === 'chat' ? 'chats' : familyBackTab)}
             onSignIn={handleSignIn}
             onUpdateSocial={handleUpdateSocial}
             onUpdateExtras={handleUpdateExtras}
+            onUpdateProfile={handleUpdateProfile}
+            onUpdatePhoto={handleUpdateProfilePhoto}
+            onUpdateBackground={handleUpdateProfileBackground}
+            onSelectRoom={handleSelectRoom}
             onSpendCoins={handleSpendCoins}
             onSendFamilyCoinGift={async (params) => {
               if (!user) return { receiverRewardCoins: 0, receiverLuckPct: 0 };
@@ -1622,6 +1887,30 @@ function LioPlayApp() {
               );
               setGiftsSent((prev) => [res.giftRecord, ...prev]);
               setTransactions((prev) => [res.tx, ...prev]);
+
+              const coinsSpent = Number(params.coinCost || 0);
+              const prevVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+              const { growthEarned, nextRemainder } = calculateVipGrowthFromSpend(
+                coinsSpent,
+                extras.vipSpendRemainder || 0,
+              );
+              const nextVipLvl = extras.vipActive
+                ? getVipLevel(extras.vipGrowth + growthEarned)
+                : 0;
+              if (coinsSpent > 0) {
+                handleUpdateExtras((prev) => ({
+                  ...prev,
+                  vipGrowth: prev.vipGrowth + growthEarned,
+                  vipSpendRemainder: nextRemainder,
+                }));
+                if (growthEarned > 0 && extras.vipActive) {
+                  syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
+                  if (nextVipLvl > prevVipLvl) {
+                    showToast(`VIP Level Up! V${nextVipLvl} badge & entry unlocked!`);
+                  }
+                }
+              }
+
               loadLeaderboard();
               return {
                 receiverRewardCoins: res.luck.rewardCoins,
@@ -1632,6 +1921,59 @@ function LioPlayApp() {
             onStealRemoteFamily={(targetFamilyId, hasBarrier, stolenAmt) =>
               stealFromFamilyInFirestore(targetFamilyId, hasBarrier, stolenAmt)
             }
+            onJoinFamily={async (fam) => {
+              if (!user) return;
+              const synced = await joinFamilyInFirestore(user, fam);
+              lastLocalFamilyMutationRef.current = Date.now();
+              handleUpdateSocial((prev) => ({
+                ...prev,
+                family: {
+                  ...prev.family,
+                  joined: true,
+                  familyId: synced.familyId,
+                  name: synced.name,
+                  tag: synced.tag,
+                  level: synced.level,
+                  crestColorFrom: synced.crestColorFrom,
+                  crestColorTo: synced.crestColorTo,
+                  iconUrl: synced.iconUrl,
+                  role: 'Member',
+                  announcement: synced.motto || prev.family.announcement,
+                  activeness: synced.activeness,
+                  weeklyActiveness: synced.weeklyActiveness,
+                  weekKey: getCurrentWeekKey(),
+                  growthPoints: synced.growthPoints,
+                  treasuryCoins: synced.treasuryCoins,
+                  familyCoins: synced.familyCoins,
+                  barrier: synced.barrier,
+                },
+              }));
+              loadLeaderboard();
+            }}
+            onLeaveFamily={async () => {
+              if (!user) return;
+              const oldId = social.family.familyId || '';
+              await leaveFamilyInFirestore(user.uid, oldId);
+              lastLocalFamilyMutationRef.current = Date.now();
+              handleUpdateSocial((prev) => ({
+                ...prev,
+                family: {
+                  ...createDefaultSocialStore().family,
+                  joined: false,
+                },
+              }));
+              loadLeaderboard();
+            }}
+            onContributeActivity={async (deltas) => {
+              const famId = social.family.familyId;
+              if (!famId) return;
+              await contributeFamilyActivityInFirestore(famId, {
+                activeness: deltas.activenessDelta,
+                weeklyActiveness: deltas.weeklyDelta,
+                growthPoints: deltas.growthDelta,
+                treasuryCoins: deltas.treasuryDelta,
+              });
+            }}
             onOpenWallet={() => setTab('wallet')}
             onOpenRooms={() => setTab('rooms')}
             onOpenFamilyRanking={() => {
@@ -1839,6 +2181,8 @@ function LioPlayApp() {
           giftsReceived={giftsReceived}
           leaderboard={leaderboard}
           rooms={rooms}
+          isOwner={Boolean(isSuperAdmin || appOwnerUids.has(user.uid))}
+          liveRoom={getUserLiveRoom(user.uid)}
           initialTab="about"
           onClose={() => setHomeProfileOpen(false)}
           onUpdateBio={handleUpdateProfile}

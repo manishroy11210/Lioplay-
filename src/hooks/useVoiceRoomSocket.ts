@@ -19,9 +19,18 @@ interface UseVoiceRoomSocketOptions {
   user: UserAccount | null;
   initialAdminUids?: string[];
   hasRoomBadge?: boolean;
+  vipLevel?: number;
   initialUserTag?: UserRoomTagSummary | null;
   onRemoteMessage?: (message: RoomMessage) => void;
   onRemoteGift?: (gift: GiftEventOverlay) => void;
+  onVipEntry?: (entry: {
+    id: string;
+    userId: string;
+    displayName: string;
+    photoURL?: string;
+    vipLevel: number;
+    timestamp: number;
+  }) => void;
   onPartyPrompt?: (prompt: PartyPrompt) => void;
   onModerationEvent?: (event: {
     action: 'muted' | 'removed_seat' | 'kicked' | 'lifted';
@@ -189,9 +198,11 @@ export function useVoiceRoomSocket({
   user,
   initialAdminUids,
   hasRoomBadge = false,
+  vipLevel = 0,
   initialUserTag = null,
   onRemoteMessage,
   onRemoteGift,
+  onVipEntry,
   onPartyPrompt,
   onModerationEvent,
   onModerationAudit,
@@ -234,6 +245,7 @@ export function useVoiceRoomSocket({
   const callbacksRef = useRef({
     onRemoteMessage,
     onRemoteGift,
+    onVipEntry,
     onPartyPrompt,
     onModerationEvent,
     onModerationAudit,
@@ -241,6 +253,7 @@ export function useVoiceRoomSocket({
   callbacksRef.current = {
     onRemoteMessage,
     onRemoteGift,
+    onVipEntry,
     onPartyPrompt,
     onModerationEvent,
     onModerationAudit,
@@ -249,6 +262,8 @@ export function useVoiceRoomSocket({
   initialAdminUidsRef.current = initialAdminUids || [];
   const hasRoomBadgeRef = useRef<boolean>(hasRoomBadge);
   hasRoomBadgeRef.current = hasRoomBadge;
+  const vipLevelRef = useRef<number>(vipLevel);
+  vipLevelRef.current = vipLevel;
   const initialUserTagRef = useRef<UserRoomTagSummary | null>(initialUserTag);
   initialUserTagRef.current = initialUserTag;
 
@@ -794,6 +809,7 @@ export function useVoiceRoomSocket({
             photoURL: user.photoURL,
             adminUids: initialAdminUidsRef.current,
             hasRoomBadge: hasRoomBadgeRef.current,
+            vipLevel: vipLevelRef.current,
             userTag: initialUserTagRef.current,
           }),
         );
@@ -880,6 +896,20 @@ export function useVoiceRoomSocket({
 
         if (type === 'gift:event' && msg.gift) {
           callbacksRef.current.onRemoteGift?.(msg.gift as GiftEventOverlay);
+          return;
+        }
+
+        if (type === 'vip:entry' && msg.entry) {
+          callbacksRef.current.onVipEntry?.(
+            msg.entry as {
+              id: string;
+              userId: string;
+              displayName: string;
+              photoURL?: string;
+              vipLevel: number;
+              timestamp: number;
+            },
+          );
           return;
         }
 
@@ -1013,6 +1043,10 @@ export function useVoiceRoomSocket({
         id: message.id,
         text: message.text,
         kind: message.kind,
+        senderFamilyTag: message.senderFamilyTag,
+        senderFamilyLevel: message.senderFamilyLevel,
+        senderWeeklyTag: message.senderWeeklyTag,
+        senderVipLevel: message.senderVipLevel,
       });
     },
     [sendRaw],
@@ -1028,6 +1062,12 @@ export function useVoiceRoomSocket({
         recipientName: gift.recipientName,
         quantity: gift.quantity,
         charmAwarded: gift.charmAwarded,
+        coinCost: gift.coinCost,
+        receiverRewardCoins: gift.receiverRewardCoins,
+        senderFamilyTag: gift.senderFamilyTag,
+        senderFamilyLevel: gift.senderFamilyLevel,
+        senderWeeklyTag: gift.senderWeeklyTag,
+        senderVipLevel: gift.senderVipLevel,
         tagId: gift.tagId,
         tagLevel: gift.tagLevel,
       });
@@ -1158,6 +1198,13 @@ export function useVoiceRoomSocket({
     [sendRaw],
   );
 
+  const announceVipEntry = useCallback(
+    (level: number) => {
+      sendRaw({ type: 'vip:announce', vipLevel: level });
+    },
+    [sendRaw],
+  );
+
   return {
     connected,
     roomState,
@@ -1186,6 +1233,7 @@ export function useVoiceRoomSocket({
     triggerRoomGame,
     broadcastChat,
     broadcastGift,
+    announceVipEntry,
     awardRoomUserTag,
     broadcastPartyPrompt,
   };

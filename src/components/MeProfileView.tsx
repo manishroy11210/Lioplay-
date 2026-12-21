@@ -26,7 +26,6 @@ import { format10DigitId, getCharmTierInfo } from '../lib/catalog';
 import { CharmLevelPill } from './CharmBadge';
 import {
   getFrameRingClass,
-  getVipLevel,
   loadUserBffBonds,
   updateBffBondMotto,
   type UserExtras,
@@ -47,6 +46,8 @@ interface MeProfileViewProps {
   rooms?: VoiceRoom[];
   isAdmin: boolean;
   isSuperAdmin: boolean;
+  isOwner?: boolean;
+  liveRoom?: VoiceRoom | null;
   onSignIn: () => void;
   onSignOut: () => void;
   onOpenWallet: () => void;
@@ -81,6 +82,8 @@ export function MeProfileView({
   rooms = [],
   isAdmin,
   isSuperAdmin,
+  isOwner = false,
+  liveRoom = null,
   onSignIn,
   onSignOut,
   onOpenWallet,
@@ -139,7 +142,6 @@ export function MeProfileView({
   const tier = getCharmTierInfo(user.charmPoints);
   const shortId = user.uid.slice(0, 10).toUpperCase();
   const frameClass = getFrameRingClass(extras.equippedFrameId);
-  const vipLevel = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
 
   const openProfile = (tab: 'about' | 'moments' | 'relationship' | 'badges') => {
     setProfileInitialTab(tab);
@@ -289,14 +291,9 @@ export function MeProfileView({
               <h1 className="font-display text-2xl font-bold text-[#F7F5F0] truncate">
                 {user.displayName}
               </h1>
-              {extras.vipActive && (
-                <span className="px-2 py-0.5 rounded-md bg-[#F5B731] text-[#1B1209] text-[10px] font-extrabold">
-                  V{vipLevel}
-                </span>
-              )}
               <CharmLevelPill charmPoints={user.charmPoints} size="xs" />
             </div>
-            <div className="flex items-center gap-2 text-xs text-[#C9C3D1] tabular-nums">
+            <div className="flex items-center gap-2 text-xs text-[#C9C3D1] tabular-nums flex-wrap">
               <span>ID: {shortId}</span>
               <span
                 onClick={(e) => {
@@ -311,6 +308,17 @@ export function MeProfileView({
                   <Copy className="w-3.5 h-3.5" />
                 )}
               </span>
+              {isOwner && (
+                <span className="px-2 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#FFE6A3]">
+                  Owner
+                </span>
+              )}
+              {liveRoom && (
+                <span className="inline-flex items-center gap-1 px-2 py-[1px] rounded-full bg-[#22C55E]/20 border border-[#4ADE80]/60 text-[10px] font-extrabold text-[#86EFAC]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#4ADE80] animate-pulse" />
+                  In the Room
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -405,6 +413,8 @@ export function MeProfileView({
           giftsReceived={giftsReceived}
           leaderboard={leaderboard}
           rooms={rooms}
+          isOwner={isOwner}
+          liveRoom={liveRoom}
           initialTab={profileInitialTab}
           onClose={() => setProfileCardOpen(false)}
           onUpdateBio={onUpdateProfile}

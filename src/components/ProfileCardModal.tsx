@@ -52,6 +52,7 @@ import type {
 import { CharmLevelPill } from './CharmBadge';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftIcon } from './GiftIcon';
+import { VipBadge } from './VipBadge';
 
 export type ProfileModalView =
   | 'profile'
@@ -71,6 +72,8 @@ interface ProfileCardModalProps {
   giftsReceived?: GiftRecord[];
   leaderboard?: PublicProfile[];
   rooms?: VoiceRoom[];
+  isOwner?: boolean;
+  liveRoom?: VoiceRoom | null;
   initialTab?: 'about' | 'moments' | 'relationship' | 'badges' | 'guard' | 'giftwall';
   onClose: () => void;
   onUpdateBio: (displayName: string, bio: string) => Promise<void>;
@@ -145,6 +148,8 @@ export function ProfileCardModal({
   giftsReceived = [],
   leaderboard = [],
   rooms = [],
+  isOwner = false,
+  liveRoom = null,
   initialTab = 'about',
   onClose,
   onUpdateBio,
@@ -387,7 +392,7 @@ export function ProfileCardModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
     >
       <div
@@ -484,12 +489,6 @@ export function ProfileCardModal({
                   <div className="min-w-0 pb-1 space-y-0.5">
                     <h2 className="text-[20px] font-extrabold text-[#1E1E2E] leading-tight truncate flex items-center gap-1.5">
                       <span className="truncate">{user.displayName}</span>
-                      {vipLevel > 0 && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-gradient-to-r from-[#FDE68A] to-[#F59E0B] text-[#451A03] text-[10px] font-black shrink-0">
-                          <Crown className="w-2.5 h-2.5" />
-                          V{vipLevel}
-                        </span>
-                      )}
                     </h2>
                     <div className="flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3]">
                       <span className="text-sm leading-none">{getCountryFlag(region)}</span>
@@ -529,12 +528,15 @@ export function ProfileCardModal({
                     {/* Charm Badge Pill */}
                     <CharmLevelPill charmPoints={user.charmPoints} size="xs" />
 
+                    {/* VIP Badge Shield (V1–V12) */}
+                    {vipLevel >= 1 && <VipBadge level={vipLevel} size="sm" />}
+
                     {/* Family Rank Tag Ribbon — ONLY shown when joined to a family */}
                     {inFamily && (
                       <FamilyTagBadge
                         tag={social.family.tag || 'FAMILY'}
                         size="sm"
-                        glow
+                        glow={false}
                         onClick={
                           onOpenFamily
                             ? () => {
@@ -547,19 +549,41 @@ export function ProfileCardModal({
                     )}
                   </div>
 
-                  {/* 6. 10-digit ID + Copy Button */}
-                  <button
-                    type="button"
-                    onClick={handleCopyId}
-                    className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
-                  >
-                    <span>ID:{shortId}</span>
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-[#10B981]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-[#A0A4B8]" />
+                  {/* 6. 10-digit ID + Copy Button + Owner + Live Room Status */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleCopyId}
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#8B8FA3] hover:text-[#1E1E2E] tabular-nums cursor-pointer"
+                    >
+                      <span>ID:{shortId}</span>
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-[#10B981]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[#A0A4B8]" />
+                      )}
+                    </button>
+                    {isOwner && (
+                      <span className="px-2 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#B45309]">
+                        Owner
+                      </span>
                     )}
-                  </button>
+                    {liveRoom && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onSelectRoom) {
+                            onClose();
+                            onSelectRoom(liveRoom);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#DCFCE7] border border-[#4ADE80] text-[#15803D] text-[10.5px] font-extrabold cursor-pointer hover:brightness-95"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse" />
+                        <span>In the Room</span>
+                      </button>
+                    )}
+                  </div>
 
                   {/* Small earned achievement medals */}
                   <div className="flex items-center gap-2 pt-0.5">
@@ -888,8 +912,25 @@ export function ProfileCardModal({
               </div>
             </div>
 
-            {/* 13. Bottom Pinned Dual Action Buttons */}
-            <div className="absolute bottom-0 inset-x-0 px-4 py-3 bg-white/95 backdrop-blur-md border-t border-[#F1F2F6] grid grid-cols-2 gap-3">
+            {/* 13. Bottom Pinned Action Buttons */}
+            <div
+              className={`absolute bottom-0 inset-x-0 px-4 py-3 bg-white/95 backdrop-blur-md border-t border-[#F1F2F6] grid gap-2.5 ${
+                liveRoom && onSelectRoom ? 'grid-cols-3' : 'grid-cols-2'
+              }`}
+            >
+              {liveRoom && onSelectRoom && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSelectRoom(liveRoom);
+                  }}
+                  className="min-h-[46px] rounded-full bg-gradient-to-r from-[#22C55E] to-[#16A34A] text-white text-[13px] font-bold flex items-center justify-center gap-1.5 px-2 shadow-md shadow-[#22C55E]/30 cursor-pointer hover:brightness-105 truncate"
+                >
+                  <span className="w-2 h-2 rounded-full bg-white animate-pulse shrink-0" />
+                  <span className="truncate">In the Room</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

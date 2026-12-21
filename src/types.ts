@@ -37,6 +37,9 @@ export interface UserAccount {
   lastDailyClaimAt?: number;
   lastFreeSpinAt?: number;
   lastLuckyGiftId?: string;
+  charmDateKey?: string;
+  dailyCharmPoints?: number;
+  yesterdayCharmPoints?: number;
   createdAt?: number;
   updatedAt?: number;
 }
@@ -59,6 +62,17 @@ export interface PublicProfile {
   charmLevel: number;
   giftsSentCount: number;
   giftsReceivedCount: number;
+  charmDateKey?: string;
+  dailyCharmPoints?: number;
+  yesterdayCharmPoints?: number;
+  familyId?: string;
+  familyTag?: string;
+  familyName?: string;
+  familyLevel?: number;
+  familyWeeklyTag?: string;
+  vipActive?: boolean;
+  vipLevel?: number;
+  celebrityDates?: string[];
   banned?: boolean;
   updatedAt?: number;
 }
@@ -112,6 +126,7 @@ export interface RoomParticipant {
   userId: string;
   displayName: string;
   photoURL?: string;
+  vipLevel?: number;
 }
 
 export interface PartyPrompt {
@@ -199,6 +214,10 @@ export interface RoomMessage {
   id: string;
   senderUid: string;
   senderName: string;
+  senderFamilyTag?: string;
+  senderFamilyLevel?: number;
+  senderWeeklyTag?: string;
+  senderVipLevel?: number;
   text: string;
   kind: 'chat' | 'gift' | 'game' | 'system';
   createdAt: number;
@@ -211,14 +230,36 @@ export interface GiftDefinition {
   coinCost: number;
   charmValue: number;
   accentHex: string;
-  tier: 'classic' | 'signature' | 'royal';
+  tier: 'classic' | 'signature' | 'royal' | 'special' | 'vip';
+  badge?: 'RIDE' | 'LUX' | 'Goddess' | 'VIP';
+  categoryTab?: 'gift' | 'special' | 'vip';
+  fxPreset?:
+    | 'sports_car'
+    | 'dream_palace'
+    | 'filthy_rich'
+    | 'flower_goddess'
+    | 'golden_castle'
+    | 'sailing_ship'
+    | 'sakura_kiss'
+    | 'rainbow_ferrari'
+    | 'a_kiss'
+    | 'rose_car'
+    | 'beer'
+    | 'deepsea_treasure'
+    | 'imperial_phoenix';
+  emoji?: string;
   imageUrl?: string;
+  isLuxury3d?: boolean;
 }
 
 export interface GiftEventOverlay {
   id: string;
   senderUid: string;
   senderName: string;
+  senderFamilyTag?: string;
+  senderFamilyLevel?: number;
+  senderWeeklyTag?: string;
+  senderVipLevel?: number;
   recipientName: string;
   giftTypeId: string;
   giftName: string;
@@ -307,11 +348,15 @@ export interface PublicFamily {
   familyId: string;
   name: string;
   tag: string;
+  motto?: string;
   leaderUid: string;
   leaderName: string;
   level: number;
   activeness: number;
   weeklyActiveness: number;
+  weekKey?: string;
+  weeklyTierTag?: string;
+  memberCount?: number;
   growthPoints: number;
   treasuryCoins: number;
   familyCoins: number;
@@ -321,6 +366,22 @@ export interface PublicFamily {
   iconUrl?: string;
   weeklyRankOverride?: number;
   updatedAt?: number;
+}
+
+export interface SharedRedPacket {
+  packetId: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto?: string;
+  scope: 'global' | 'room' | 'family';
+  targetId: string;
+  message: string;
+  totalCoins: number;
+  remainingCoins: number;
+  totalShares: number;
+  remainingShares: number;
+  claimedByUids: string[];
+  createdAt: number;
 }
 
 export interface AppMeta {

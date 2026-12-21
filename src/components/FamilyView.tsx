@@ -25,9 +25,11 @@ import {
   Store,
   Swords,
   Trash2,
+  User,
   Wallet,
   X,
 } from 'lucide-react';
+import { GIFTS } from '../lib/catalog';
 import {
   CHEST_META,
   CREST_GRADIENTS,
@@ -62,17 +64,23 @@ import {
   type FamilyState,
   type SocialStoreData,
 } from '../lib/socialStore';
-import type { PublicFamily, PublicProfile, UserAccount } from '../types';
+import type { GiftRecord, PublicFamily, PublicProfile, UserAccount, VoiceRoom } from '../types';
 import {
   FamilyBenefitsModal,
   FamilyGachaModal,
   FamilyShopModal,
   FamilyStealModal,
 } from './FamilyModals';
+import { getWeeklyActivenessTier } from '../lib/dateKeys';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftComboButton } from './GiftComboButton';
+import { GiftIcon } from './GiftIcon';
 import { LioCoinIcon } from './LioCoinIcon';
+import { ProfileCardModal } from './ProfileCardModal';
+import { RoomMemberProfileModal, type RoomMemberTarget } from './RoomMemberProfileModal';
 import { SilverFamilyCoinIcon } from './SilverFamilyCoinIcon';
+
+type ExtendedFamilyGiftOption = FamilyGiftOption & { catalogGiftId?: string };
 
 interface FamilyViewProps {
   user: UserAccount | null;
@@ -80,11 +88,20 @@ interface FamilyViewProps {
   remoteFamilies?: PublicFamily[];
   social: SocialStoreData;
   extras?: UserExtras;
+  rooms?: VoiceRoom[];
+  liveRoomUsers?: Record<string, string[]>;
+  appOwnerUids?: Set<string>;
+  giftsSent?: GiftRecord[];
+  giftsReceived?: GiftRecord[];
   initialView?: 'hub' | 'chat';
   onBack: () => void;
   onSignIn: () => void;
   onUpdateSocial: (updater: (prev: SocialStoreData) => SocialStoreData) => void;
   onUpdateExtras?: (updater: (prev: UserExtras) => UserExtras) => void;
+  onUpdateProfile?: (displayName: string, bio: string) => Promise<void>;
+  onUpdatePhoto?: (url: string) => Promise<void> | void;
+  onUpdateBackground?: (url: string | null) => void;
+  onSelectRoom?: (room: VoiceRoom) => void;
   onSpendCoins: (title: string, price: number, bonusCharm?: number) => Promise<void>;
   onSendFamilyCoinGift?: (params: {
     giftId: string;
@@ -97,6 +114,14 @@ interface FamilyViewProps {
   }) => Promise<{ receiverRewardCoins: number; receiverLuckPct: number }>;
   onAwardCoins?: (title: string, coinDelta: number, charmDelta?: number) => Promise<void> | void;
   onStealRemoteFamily?: (targetFamilyId: string, hasBarrier: boolean, stolenAmt: number) => Promise<void> | void;
+  onJoinFamily?: (fam: PublicFamily) => Promise<void> | void;
+  onLeaveFamily?: () => Promise<void> | void;
+  onContributeActivity?: (deltas: {
+    activenessDelta?: number;
+    weeklyDelta?: number;
+    growthDelta?: number;
+    treasuryDelta?: number;
+  }) => Promise<void> | void;
   onOpenWallet?: () => void;
   onOpenRooms: () => void;
   onOpenFamilyRanking?: () => void;
@@ -119,21 +144,57 @@ export function FamilyView({
   remoteFamilies = [],
   social,
   extras,
+  rooms = [],
+  liveRoomUsers = {},
+  appOwnerUids,
+  giftsSent = [],
+  giftsReceived = [],
   initialView = 'hub',
   onBack,
   onSignIn,
   onUpdateSocial,
   onUpdateExtras,
+  onUpdateProfile,
+  onUpdatePhoto,
+  onUpdateBackground,
+  onSelectRoom,
   onSpendCoins,
   onSendFamilyCoinGift,
   onAwardCoins,
   onStealRemoteFamily,
+  onJoinFamily,
+  onLeaveFamily,
+  onContributeActivity,
   onOpenWallet,
   onOpenRooms,
   onOpenFamilyRanking,
   onToast,
 }: FamilyViewProps) {
   const family = social.family;
+  const allFamilyGifts: ExtendedFamilyGiftOption[] = useMemo(() => {
+    const base: ExtendedFamilyGiftOption[] = FAMILY_GIFTS.map((fg) => {
+      const match = GIFTS.find((g) => g.name.toLowerCase() === fg.name.toLowerCase());
+      return { ...fg, catalogGiftId: match?.id };
+    });
+    const seen = new Set(base.map((b) => b.name.toLowerCase()));
+    for (const g of GIFTS) {
+      if (seen.has(g.name.toLowerCase())) continue;
+      seen.add(g.name.toLowerCase());
+      base.push({
+        id: g.id,
+        name: g.name,
+        emoji: g.emoji || '🎁',
+        cost: g.coinCost,
+        charm: g.charmValue,
+        tagline: g.hindiTag || `${g.name} Gift`,
+        catalogGiftId: g.id,
+      });
+    }
+    return base;
+  }, []);
+
+  const [familyDiscoverSearch, setFamilyDiscoverSearch] = useState('');
+  const [joiningFamilyId, setJoiningFamilyId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'hub' | 'chat'>(initialView);
   const [subTab, setSubTab] = useState<FamilyTab>('profile');
   const [benefitsOpen, setBenefitsOpen] = useState(false);
@@ -148,11 +209,13 @@ export function FamilyView({
   const [giftPickerOpen, setGiftPickerOpen] = useState(false);
   const [giftPickerTab, setGiftPickerTab] = useState<'gifts' | 'package'>('gifts');
   const [giftQty, setGiftQty] = useState(1);
-  const [selectedGift, setSelectedGift] = useState<FamilyGiftOption>(FAMILY_GIFTS[0]);
+  const [selectedGift, setSelectedGift] = useState<ExtendedFamilyGiftOption>(
+    () => allFamilyGifts[0] || FAMILY_GIFTS[0],
+  );
   const [selectedPackageId, setSelectedPackageId] = useState<string | null>(null);
   const [sendingGift, setSendingGift] = useState(false);
   const [familyCombo, setFamilyCombo] = useState<{
-    gift: FamilyGiftOption;
+    gift: ExtendedFamilyGiftOption;
     recipientUid: string;
     recipientName: string;
     count: number;
@@ -186,7 +249,10 @@ export function FamilyView({
   const [longPressMsg, setLongPressMsg] = useState<FamilyChatMessage | null>(null);
   const [giftTarget, setGiftTarget] = useState<{ uid?: string; name: string; photo?: string } | null>(null);
   const [taggedMember, setTaggedMember] = useState<{ uid?: string; name: string } | null>(null);
+  const [memberProfileTarget, setMemberProfileTarget] = useState<RoomMemberTarget | null>(null);
+  const [selfProfileOpen, setSelfProfileOpen] = useState(false);
 
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -197,11 +263,24 @@ export function FamilyView({
     setViewMode(initialView);
   }, [initialView]);
 
-  useEffect(() => {
-    if (viewMode === 'chat') {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const resolveMemberLiveRoom = (uid?: string): VoiceRoom | null => {
+    if (!uid) return null;
+    const found = Object.entries(liveRoomUsers).find(([, uids]) => uids.includes(uid));
+    return found ? rooms.find((r) => r.roomId === found[0]) || null : null;
+  };
+
+  const openMemberMainProfile = (target: RoomMemberTarget) => {
+    if (!user) {
+      onSignIn();
+      return;
     }
-  }, [viewMode, family.chatMessages?.length]);
+    if (!target.uid) return;
+    if (target.uid === user.uid) {
+      setSelfProfileOpen(true);
+      return;
+    }
+    setMemberProfileTarget(target);
+  };
 
   const myCode =
     family.familyId && !/^O\d+$/.test(family.familyId) ? family.familyId : '01';
@@ -244,6 +323,7 @@ export function FamilyView({
   );
   const gachaCards = family.gachaCards ?? 1;
   const weeklyAct = family.weeklyActiveness ?? family.activeness;
+  const weeklyTier = getWeeklyActivenessTier(weeklyAct);
   const chests = family.chests ?? [];
   const taskProgress = family.taskProgress ?? {
     gachaSpins: 0,
@@ -314,6 +394,20 @@ export function FamilyView({
         !(msg.hiddenForUids && msg.hiddenForUids.includes(viewerUid)),
     );
   }, [family.chatMessages, family.name, viewerUid]);
+
+  const lastDisplayMsgId = displayMessages[displayMessages.length - 1]?.id;
+  useEffect(() => {
+    if (viewMode !== 'chat') return;
+    const raf = window.requestAnimationFrame(() => {
+      const container = messagesContainerRef.current;
+      if (container) {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+      } else {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [viewMode, displayMessages.length, lastDisplayMsgId]);
 
   const clearLongPressTimer = () => {
     if (longPressTimerRef.current !== null) {
@@ -524,6 +618,14 @@ export function FamilyView({
           createdAt: Date.now(),
         },
       );
+      if (onContributeActivity) {
+        onContributeActivity({
+          activenessDelta: actGain * 10,
+          weeklyDelta: actGain * 10,
+          growthDelta: actGain,
+          treasuryDelta: donateAmount,
+        });
+      }
       setDonateOpen(false);
       onToast(`Donated ${donateAmount.toLocaleString()} Lio Coin to Family Fund!`);
     } catch (err) {
@@ -778,6 +880,7 @@ export function FamilyView({
           senderCharmLevel: user.charmLevel,
           text: selectedGift.tagline,
           meta: {
+            giftTypeId: selectedGift.catalogGiftId,
             giftName: selectedGift.name,
             giftEmoji: selectedGift.emoji,
             giftQty,
@@ -873,6 +976,7 @@ export function FamilyView({
           text: `Combo x${nextCount} ${familyCombo.gift.emoji} ${familyCombo.gift.name} sent to ${familyCombo.recipientName}! (+${totalCharm} Charm${luckSuffix})`,
           kind: 'gift',
           meta: {
+            giftTypeId: familyCombo.gift.catalogGiftId,
             giftName: familyCombo.gift.name,
             giftEmoji: familyCombo.gift.emoji,
             giftQty: 1,
@@ -1389,10 +1493,16 @@ export function FamilyView({
     setEditField(null);
   };
 
-  // Filtered Members List
+  // Filtered Members List (prioritize real members matching this family's familyId)
   const membersList = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
-    return leaderboard
+    const famId = family.familyId;
+    const realFamMembers = famId ? leaderboard.filter((m) => m.familyId === famId) : [];
+    const base =
+      realFamMembers.length > 0
+        ? realFamMembers
+        : leaderboard;
+    return base
       .filter((m) => m.displayName.toLowerCase().includes(q))
       .map((m, idx) => ({
         ...m,
@@ -1412,7 +1522,7 @@ export function FamilyView({
             : Math.floor(m.charmPoints / 4),
       }))
       .sort((a, b) => b.score - a.score);
-  }, [leaderboard, memberSearch, memberMetric, memberRankTab, user?.uid, family.role]);
+  }, [leaderboard, memberSearch, memberMetric, memberRankTab, user?.uid, family.role, family.familyId]);
 
   // ========== NOT JOINED ONBOARDING ==========
   if (!family.joined) {
@@ -1532,12 +1642,184 @@ export function FamilyView({
               Create Family (Free Starter Pack)
             </button>
           </div>
+
+          {/* DISCOVER & JOIN EXISTING MULTIPLAYER FAMILIES */}
+          <div className="rounded-3xl bg-white p-5 shadow-sm border border-[#EEF0F4] space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-extrabold text-[#1E1E2E]">Discover &amp; Join Families</h2>
+                <p className="text-[11px] text-[#64748B]">
+                  {remoteFamilies.length > 0
+                    ? `${remoteFamilies.length} active famil${remoteFamilies.length === 1 ? 'y' : 'ies'} available across Lio Play`
+                    : 'No public families created yet — create the first one above!'}
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-[#ECFDF5] text-[#059669] text-[10px] font-extrabold shrink-0">
+                Live Sync
+              </span>
+            </div>
+
+            {remoteFamilies.length > 0 && (
+              <>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={familyDiscoverSearch}
+                    onChange={(e) => setFamilyDiscoverSearch(e.target.value)}
+                    placeholder="Search family name or tag..."
+                    className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#F5F6FA] text-xs text-[#1E1E2E] focus:outline-none focus:ring-2 focus:ring-[#2DD4BF]"
+                  />
+                </div>
+
+                <div className="space-y-2.5">
+                  {remoteFamilies
+                    .filter((rf) => {
+                      const q = familyDiscoverSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        rf.name.toLowerCase().includes(q) ||
+                        rf.tag.toLowerCase().includes(q) ||
+                        (rf.leaderName || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((rf) => {
+                      const tier = getWeeklyActivenessTier(rf.weeklyActiveness);
+                      return (
+                        <div
+                          key={rf.familyId}
+                          className="p-3 rounded-2xl bg-[#FAFBFD] border border-[#EEF0F4] flex items-center gap-3"
+                        >
+                          <div
+                            className="w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-white font-black text-xs shrink-0 shadow"
+                            style={{
+                              background: rf.iconUrl
+                                ? undefined
+                                : `linear-gradient(135deg, ${rf.crestColorFrom || '#F59E0B'}, ${rf.crestColorTo || '#EC4899'})`,
+                            }}
+                          >
+                            {rf.iconUrl ? (
+                              <img src={rf.iconUrl} alt={rf.name} className="w-full h-full object-cover" />
+                            ) : (
+                              rf.tag.slice(0, 3)
+                            )}
+                          </div>
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-extrabold text-[#1E1E2E] truncate">
+                                {rf.name}
+                              </span>
+                              <FamilyTagBadge tag={rf.tag} size="xs" />
+                              <span
+                                className={`px-1.5 py-[1px] rounded-full bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black uppercase`}
+                              >
+                                {rf.weeklyTierTag || tier.tag}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#64748B] truncate mt-0.5">
+                              Lv.{rf.level} · Leader: {rf.leaderName} · Weekly: {rf.weeklyActiveness.toLocaleString()}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={joiningFamilyId === rf.familyId}
+                            onClick={async () => {
+                              if (!user) return onSignIn();
+                              if (!onJoinFamily) return;
+                              setJoiningFamilyId(rf.familyId);
+                              try {
+                                await onJoinFamily(rf);
+                                onToast(`Joined ${rf.name} [${rf.tag}]!`);
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : 'Could not join family.');
+                              } finally {
+                                setJoiningFamilyId(null);
+                              }
+                            }}
+                            className="px-3.5 py-1.5 rounded-full bg-gradient-to-r from-[#2DD4BF] to-[#10B981] text-white text-xs font-extrabold shadow-xs cursor-pointer shrink-0 disabled:opacity-60"
+                          >
+                            {joiningFamilyId === rf.familyId ? '...' : 'Join'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         {benefitsOpen && <FamilyBenefitsModal onClose={() => setBenefitsOpen(false)} />}
       </div>
     );
   }
+
+  const memberProfileOverlays = (
+    <>
+      {memberProfileTarget && user && (
+        <RoomMemberProfileModal
+          target={memberProfileTarget}
+          currentUser={user}
+          publicProfile={leaderboard.find((p) => p.uid === memberProfileTarget.uid)}
+          isOwner={Boolean(appOwnerUids?.has(memberProfileTarget.uid))}
+          liveRoom={resolveMemberLiveRoom(memberProfileTarget.uid)}
+          initialFullView
+          onEnterRoom={(targetRoom) => {
+            setMemberProfileTarget(null);
+            onSelectRoom?.(targetRoom);
+          }}
+          onClose={() => setMemberProfileTarget(null)}
+          onSendGift={(member) => {
+            setGiftTarget({
+              uid: member.uid,
+              name: member.displayName,
+              photo: member.photoURL,
+            });
+            setViewMode('chat');
+            setGiftPickerOpen(true);
+          }}
+          onToast={onToast}
+        />
+      )}
+
+      {selfProfileOpen && user && extras && (
+        <ProfileCardModal
+          user={user}
+          bio={leaderboard.find((p) => p.uid === user.uid)?.bio || ''}
+          extras={extras}
+          social={social}
+          giftsSent={giftsSent}
+          giftsReceived={giftsReceived}
+          leaderboard={leaderboard}
+          rooms={rooms}
+          isOwner={Boolean(appOwnerUids?.has(user.uid))}
+          liveRoom={resolveMemberLiveRoom(user.uid)}
+          initialTab="about"
+          onClose={() => setSelfProfileOpen(false)}
+          onUpdateBio={onUpdateProfile || (async () => {})}
+          onUpdatePhoto={onUpdatePhoto}
+          onUpdateBackground={onUpdateBackground}
+          onUpdateSocial={onUpdateSocial}
+          onSendGift={() => {
+            setSelfProfileOpen(false);
+            setViewMode('chat');
+            setGiftPickerOpen(true);
+          }}
+          onOpenChat={() => {
+            setSelfProfileOpen(false);
+            setViewMode('chat');
+          }}
+          onOpenFamily={() => setSelfProfileOpen(false)}
+          onSelectRoom={(targetRoom) => {
+            setSelfProfileOpen(false);
+            onSelectRoom?.(targetRoom);
+          }}
+          onToast={onToast}
+        />
+      )}
+    </>
+  );
 
   // ========== FAMILY GROUP CHAT (Clean White Theme + Typing Section) ==========
   if (viewMode === 'chat') {
@@ -1615,7 +1897,7 @@ export function FamilyView({
         )}
 
         {/* Messages Feed */}
-        <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
+        <div ref={messagesContainerRef} className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
           {displayMessages.map((msg) => {
             if (msg.kind === 'steal') {
               return (
@@ -1658,6 +1940,11 @@ export function FamilyView({
             }
 
             if (msg.kind === 'gift') {
+              const giftVisualId =
+                msg.meta?.giftTypeId ||
+                GIFTS.find(
+                  (g) => g.name.toLowerCase() === (msg.meta?.giftName || '').trim().toLowerCase(),
+                )?.id;
               return (
                 <div
                   key={msg.id}
@@ -1675,17 +1962,53 @@ export function FamilyView({
                   style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
                   className="flex items-start gap-2.5 select-none touch-pan-y cursor-pointer group"
                 >
-                  <img
-                    src={msg.senderPhoto || LION_LOGO}
-                    alt={msg.senderName}
-                    referrerPolicy="no-referrer"
-                    className="w-9 h-9 rounded-full object-cover shrink-0 ring-1 ring-[#E5E7EB]"
-                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (msg.senderUid) {
+                        openMemberMainProfile({
+                          uid: msg.senderUid,
+                          displayName: msg.senderName,
+                          photoURL: msg.senderPhoto,
+                        });
+                      }
+                    }}
+                    className="shrink-0 cursor-pointer"
+                    aria-label={`Open ${msg.senderName}'s profile`}
+                  >
+                    <img
+                      src={msg.senderPhoto || LION_LOGO}
+                      alt={msg.senderName}
+                      referrerPolicy="no-referrer"
+                      className="w-9 h-9 rounded-full object-cover ring-1 ring-[#E5E7EB] hover:ring-2 hover:ring-[#2DD4BF]"
+                    />
+                  </button>
                   <div className="min-w-0 flex-1 max-w-[82%]">
                     <div className="flex items-center justify-between gap-2 mb-1">
-                      <p className="text-[11px] font-semibold text-[#6B7280] truncate">
-                        {msg.senderName}
-                      </p>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (msg.senderUid) {
+                            openMemberMainProfile({
+                              uid: msg.senderUid,
+                              displayName: msg.senderName,
+                              photoURL: msg.senderPhoto,
+                            });
+                          }
+                        }}
+                        className="flex items-center gap-1.5 min-w-0 cursor-pointer hover:underline"
+                      >
+                        <span className="text-[11px] font-semibold text-[#6B7280] truncate">
+                          {msg.senderName}
+                        </span>
+                        {msg.senderUid && appOwnerUids?.has(msg.senderUid) && (
+                          <span className="px-1.5 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[8.5px] font-extrabold text-[#B45309] shrink-0">
+                            Owner
+                          </span>
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1706,7 +2029,13 @@ export function FamilyView({
                           </p>
                           <p className="text-[11px] text-[#6B7280]">{msg.text}</p>
                         </div>
-                        <span className="text-3xl shrink-0">{msg.meta?.giftEmoji || '🎁'}</span>
+                        <div className="w-11 h-11 shrink-0 flex items-center justify-center">
+                          {giftVisualId ? (
+                            <GiftIcon giftId={giftVisualId} size="sm" frameless />
+                          ) : (
+                            <span className="text-3xl shrink-0">{msg.meta?.giftEmoji || '🎁'}</span>
+                          )}
+                        </div>
                       </div>
                       <div className="pt-1.5 border-t border-[#F3F4F6] flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
                         <span className="text-[#E11D48]">
@@ -1748,15 +2077,51 @@ export function FamilyView({
                 style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
                 className={`flex items-start gap-2 select-none touch-pan-y cursor-pointer ${isMine ? 'flex-row-reverse' : ''}`}
               >
-                <img
-                  src={msg.senderPhoto || LION_LOGO}
-                  alt={msg.senderName}
-                  referrerPolicy="no-referrer"
-                  className="w-9 h-9 rounded-full object-cover shrink-0 ring-1 ring-[#E5E7EB]"
-                />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (msg.senderUid) {
+                      openMemberMainProfile({
+                        uid: msg.senderUid,
+                        displayName: msg.senderName,
+                        photoURL: msg.senderPhoto,
+                      });
+                    }
+                  }}
+                  className="shrink-0 cursor-pointer"
+                  aria-label={`Open ${msg.senderName}'s profile`}
+                >
+                  <img
+                    src={msg.senderPhoto || LION_LOGO}
+                    alt={msg.senderName}
+                    referrerPolicy="no-referrer"
+                    className="w-9 h-9 rounded-full object-cover ring-1 ring-[#E5E7EB] hover:ring-2 hover:ring-[#2DD4BF]"
+                  />
+                </button>
                 <div className={`max-w-[75%] ${isMine ? 'items-end flex flex-col' : ''}`}>
                   <div className={`flex items-center gap-1.5 mb-0.5 ${isMine ? 'flex-row-reverse' : ''}`}>
-                    <p className="text-[10px] text-[#6B7280]">{msg.senderName}</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (msg.senderUid) {
+                          openMemberMainProfile({
+                            uid: msg.senderUid,
+                            displayName: msg.senderName,
+                            photoURL: msg.senderPhoto,
+                          });
+                        }
+                      }}
+                      className="flex items-center gap-1 cursor-pointer hover:underline"
+                    >
+                      <span className="text-[10px] font-semibold text-[#6B7280]">{msg.senderName}</span>
+                      {msg.senderUid && appOwnerUids?.has(msg.senderUid) && (
+                        <span className="px-1.5 py-[0.5px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[8px] font-extrabold text-[#B45309]">
+                          Owner
+                        </span>
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1934,6 +2299,25 @@ export function FamilyView({
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
+                {longPressMsg.senderUid && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = {
+                        uid: longPressMsg.senderUid || '',
+                        displayName: longPressMsg.senderName,
+                        photoURL: longPressMsg.senderPhoto,
+                      };
+                      setLongPressMsg(null);
+                      openMemberMainProfile(target);
+                    }}
+                    className="col-span-2 flex items-center justify-center gap-2 px-3.5 py-3 rounded-2xl bg-[#EEF2FF] border border-[#C7D2FE] text-[#4338CA] text-xs font-extrabold cursor-pointer active:scale-95 transition-transform"
+                  >
+                    <User className="w-4 h-4 shrink-0" />
+                    <span>View Main Profile</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => handleDeleteChatForSender(longPressMsg)}
@@ -2043,24 +2427,30 @@ export function FamilyView({
               </div>
 
               {giftPickerTab === 'gifts' ? (
-                <div className="grid grid-cols-3 gap-2">
-                  {FAMILY_GIFTS.map((g) => (
+                <div className="grid grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-0.5">
+                  {allFamilyGifts.map((g) => (
                     <button
                       key={g.id}
                       type="button"
                       onClick={() => setSelectedGift(g)}
-                      className={`rounded-2xl p-2.5 border text-center cursor-pointer ${
+                      className={`rounded-2xl p-2 border text-center cursor-pointer flex flex-col items-center ${
                         selectedGift.id === g.id
                           ? 'border-[#F59E0B] bg-[#FFFBEB]'
                           : 'border-[#EEF0F4] bg-[#F9FAFB]'
                       }`}
                     >
-                      <div className="text-2xl">{g.emoji}</div>
-                      <p className="text-[11px] font-bold truncate mt-1 text-[#1E1E2E]">{g.name}</p>
-                      <p className="text-[10px] text-[#D97706] font-extrabold flex items-center justify-center gap-1">
-                        <LioCoinIcon size="xs" /> {g.cost}
+                      {g.catalogGiftId ? (
+                        <div className="h-9 flex items-center justify-center">
+                          <GiftIcon giftId={g.catalogGiftId} size="sm" frameless />
+                        </div>
+                      ) : (
+                        <div className="h-9 flex items-center justify-center text-2xl">{g.emoji}</div>
+                      )}
+                      <p className="text-[11px] font-bold truncate mt-1 w-full text-[#1E1E2E]">{g.name}</p>
+                      <p className="text-[10px] text-[#D97706] font-extrabold flex items-center justify-center gap-1 tabular-nums">
+                        <LioCoinIcon size="xs" /> {g.cost.toLocaleString()}
                       </p>
-                      <p className="text-[9px] text-[#059669] font-bold">+{g.charm} Charm</p>
+                      <p className="text-[9px] text-[#059669] font-bold">+{g.charm.toLocaleString()} Charm</p>
                     </button>
                   ))}
                 </div>
@@ -2199,6 +2589,7 @@ export function FamilyView({
         {shopOpen && (
           <FamilyShopModal family={family} onClose={() => setShopOpen(false)} onBuy={handleShopBuy} />
         )}
+        {memberProfileOverlays}
       </div>
     );
   }
@@ -2311,6 +2702,12 @@ export function FamilyView({
                     {family.level}
                   </span>
                   <FamilyTagBadge tag={family.tag} size="sm" glow />
+                  <span
+                    title={`Weekly Tier: ${weeklyTier.label}${weeklyTier.bonusCharm > 0 ? ` (+${weeklyTier.bonusCharm} Charm)` : ''}`}
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[10px] font-black uppercase tracking-wider shrink-0 shadow-xs`}
+                  >
+                    {weeklyTier.tag}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs text-[#9CA3AF] font-medium">
@@ -2378,7 +2775,10 @@ export function FamilyView({
                   <p className="text-lg font-extrabold text-[#1E1E2E] tabular-nums leading-tight">
                     {formatShortNum(weeklyAct)}
                   </p>
-                  <p className="text-[9px] text-[#9CA3AF]">Refresh on Sun</p>
+                  <p className="text-[9px] text-[#9CA3AF]">Resets every Mon</p>
+                  <p className="text-[8.5px] font-extrabold text-[#D97706] mt-0.5">
+                    +{weeklyTier.bonusCharm} Charm
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-2.5 flex-1 justify-around">
@@ -2714,7 +3114,18 @@ export function FamilyView({
                         ? 'bg-[#DCFCE7] text-[#15803D]'
                         : 'bg-[#F3F4F6] text-[#6B7280]';
                 return (
-                  <div key={m.uid} className="px-3.5 py-3 flex items-center justify-between gap-2.5">
+                  <button
+                    key={m.uid}
+                    type="button"
+                    onClick={() =>
+                      openMemberMainProfile({
+                        uid: m.uid,
+                        displayName: m.displayName,
+                        photoURL: m.photoURL,
+                      })
+                    }
+                    className="w-full px-3.5 py-3 flex items-center justify-between gap-2.5 text-left hover:bg-[#FAFBFD] cursor-pointer"
+                  >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span className="w-6 text-center text-xs font-extrabold tabular-nums shrink-0">
                         {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : idx + 1}
@@ -2740,7 +3151,7 @@ export function FamilyView({
                     <span className="text-xs font-extrabold text-[#D97706] tabular-nums shrink-0">
                       {m.score.toLocaleString()}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -3003,6 +3414,22 @@ export function FamilyView({
                     </button>
                   </div>
                 </div>
+
+                {/* Leave Family Action */}
+                {onLeaveFamily && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onLeaveFamily();
+                        onToast(`Left ${family.name}.`);
+                      }}
+                      className="w-full py-3 rounded-2xl bg-[#FEF2F2] hover:bg-[#FEE2E2] border border-[#FECACA] text-[#DC2626] text-xs font-extrabold cursor-pointer transition-colors"
+                    >
+                      Leave Family
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -3311,6 +3738,7 @@ export function FamilyView({
         <FamilyShopModal family={family} onClose={() => setShopOpen(false)} onBuy={handleShopBuy} />
       )}
       {benefitsOpen && <FamilyBenefitsModal onClose={() => setBenefitsOpen(false)} />}
+      {memberProfileOverlays}
     </div>
   );
 }
