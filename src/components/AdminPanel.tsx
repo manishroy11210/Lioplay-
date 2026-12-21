@@ -1,0 +1,1324 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  Ban,
+  CheckCircle2,
+  Gift,
+  Pin,
+  Radio,
+  RefreshCw,
+  Rocket,
+  Search,
+  Shield,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  adminAdjustPlayer,
+  adminDeleteFamily,
+  adminUpdateFamily,
+  adminUpdateRoom,
+  fetchAllAdmins,
+  fetchAllFamiliesAdmin,
+  fetchAllGiftsAdmin,
+  fetchAllPlayersAdmin,
+  fetchAllRoomsAdmin,
+  grantAdminAccess,
+  publishLiveAppUpdate,
+  revokeAdminAccess,
+  SUPER_ADMIN_EMAIL,
+} from '../lib/firestoreService';
+import type {
+  AdminMember,
+  GiftRecord,
+  PublicFamily,
+  UserAccount,
+  VoiceRoom,
+} from '../types';
+import { GiftIcon } from './GiftIcon';
+import { LioCoinIcon } from './LioCoinIcon';
+
+interface AdminPanelProps {
+  currentUser: UserAccount;
+  isSuperAdmin: boolean;
+  liveCounts: Record<string, { speakers: number; listeners: number }>;
+  onBack?: () => void;
+  onEnterRoom: (room: VoiceRoom) => void;
+  onDataChanged: () => void;
+}
+
+type AdminSection = 'players' | 'rooms' | 'families' | 'admins' | 'gifts' | 'system';
+
+export function AdminPanel({
+  currentUser,
+  isSuperAdmin,
+  liveCounts,
+  onBack,
+  onEnterRoom,
+  onDataChanged,
+}: AdminPanelProps) {
+  const [section, setSection] = useState<AdminSection>('players');
+  const [players, setPlayers] = useState<UserAccount[]>([]);
+  const [admins, setAdmins] = useState<AdminMember[]>([]);
+  const [rooms, setRooms] = useState<VoiceRoom[]>([]);
+  const [families, setFamilies] = useState<PublicFamily[]>([]);
+  const [gifts, setGifts] = useState<GiftRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Player Coin / Charm / Ranking / Gifts Adjust Modal
+  const [adjustTarget, setAdjustTarget] = useState<UserAccount | null>(null);
+  const [adjustMode, setAdjustMode] = useState<'delta' | 'exact'>('delta');
+  const [coinInput, setCoinInput] = useState('500');
+  const [charmInput, setCharmInput] = useState('0');
+  const [levelInput, setLevelInput] = useState('');
+  const [giftsSentInput, setGiftsSentInput] = useState('');
+  const [giftsReceivedInput, setGiftsReceivedInput] = useState('');
+  const [reasonInput, setReasonInput] = useState('Admin reward bonus');
+
+  // Room Ranking / Charm Edit Modal
+  const [roomTarget, setRoomTarget] = useState<VoiceRoom | null>(null);
+  const [roomCharmInput, setRoomCharmInput] = useState('0');
+
+  // Family Ranking / Points Edit Modal
+  const [familyTarget, setFamilyTarget] = useState<PublicFamily | null>(null);
+  const [famLevelInput, setFamLevelInput] = useState('1');
+  const [famActInput, setFamActInput] = useState('0');
+  const [famWeeklyInput, setFamWeeklyInput] = useState('0');
+  const [famGrowthInput, setFamGrowthInput] = useState('0');
+  const [famFundInput, setFamFundInput] = useState('0');
+  const [famSilverInput, setFamSilverInput] = useState('0');
+  const [famBarrierInput, setFamBarrierInput] = useState('10');
+
+  // Live Update Broadcast
+  const [announcementInput, setAnnouncementInput] = useState('');
+
+  // Manual promote by UID
+  const [newAdminUid, setNewAdminUid] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
+
+  const flash = (msg: string) => {
+    setError(null);
+    setNotice(msg);
+    setTimeout(() => setNotice((p) => (p === msg ? null : p)), 3400);
+  };
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [pList, aList, rList, gList, fList] = await Promise.all([
+        fetchAllPlayersAdmin(),
+        fetchAllAdmins(),
+        fetchAllRoomsAdmin(),
+        fetchAllGiftsAdmin(),
+        fetchAllFamiliesAdmin().catch(() => [] as PublicFamily[]),
+      ]);
+      setPlayers(pList);
+      setAdmins(aList);
+      setRooms(rList);
+      setGifts(gList);
+      setFamilies(fList);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? 'Could not load admin data. Please confirm you are signed in with admin permissions.'
+          : 'Failed to load admin dashboard.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  const adminUidSet = useMemo(() => new Set(admins.map((a) => a.uid)), [admins]);
+
+  const filteredPlayers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return players;
+    return players.filter(
+      (p) =>
+        p.displayName.toLowerCase().includes(q) ||
+        (p.email || '').toLowerCase().includes(q) ||
+        p.uid.toLowerCase().includes(q),
+    );
+  }, [players, search]);
+
+  const totalCoins = useMemo(
+    () => players.reduce((acc, p) => acc + (p.coins || 0), 0),
+    [players],
+  );
+  const activeRoomsCount = useMemo(
+    () => rooms.filter((r) => r.status === 'active').length,
+    [rooms],
+  );
+
+  const openAdjustModal = (p: UserAccount) => {
+    setAdjustTarget(p);
+    setAdjustMode('delta');
+    setCoinInput('500');
+    setCharmInput('0');
+    setLevelInput('');
+    setGiftsSentInput(String(p.giftsSentCount ?? 0));
+    setGiftsReceivedInput(String(p.giftsReceivedCount ?? 0));
+    setReasonInput('Owner control adjustment');
+  };
+
+  const handleToggleBan = async (player: UserAccount) => {
+    if (player.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
+      setError('Super Admin cannot be banned.');
+      return;
+    }
+    setBusyId(player.uid);
+    try {
+      const nextBanned = !player.banned;
+      await adminAdjustPlayer({
+        target: player,
+        coinDelta: 0,
+        charmDelta: 0,
+        banned: nextBanned,
+        reason: nextBanned ? 'Account suspended by admin' : 'Account restored by admin',
+      });
+      setPlayers((prev) =>
+        prev.map((p) => (p.uid === player.uid ? { ...p, banned: nextBanned } : p)),
+      );
+      flash(
+        nextBanned
+          ? `${player.displayName} ko ban kar diya gaya.`
+          : `${player.displayName} ko unban kar diya gaya.`,
+      );
+      onDataChanged();
+    } catch {
+      setError('Failed to update player status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSubmitAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustTarget) return;
+
+    const coinVal = Math.floor(Number(coinInput) || 0);
+    const charmVal = Math.floor(Number(charmInput) || 0);
+    const parsedLevel = levelInput.trim() ? Math.floor(Number(levelInput)) : undefined;
+    const parsedSent = giftsSentInput.trim() ? Math.floor(Number(giftsSentInput)) : undefined;
+    const parsedRecv = giftsReceivedInput.trim()
+      ? Math.floor(Number(giftsReceivedInput))
+      : undefined;
+
+    setBusyId(adjustTarget.uid);
+    try {
+      const res = await adminAdjustPlayer({
+        target: adjustTarget,
+        mode: adjustMode,
+        coinDelta: adjustMode === 'delta' ? coinVal : 0,
+        charmDelta: adjustMode === 'delta' ? charmVal : 0,
+        exactCoins: adjustMode === 'exact' ? coinVal : undefined,
+        exactCharm: adjustMode === 'exact' ? charmVal : undefined,
+        exactCharmLevel: parsedLevel,
+        exactGiftsSent: parsedSent,
+        exactGiftsReceived: parsedRecv,
+        reason: reasonInput.trim() || 'Admin adjustment',
+      });
+      setPlayers((prev) =>
+        prev.map((p) =>
+          p.uid === adjustTarget.uid
+            ? {
+                ...p,
+                coins: res.newCoins,
+                charmPoints: res.newCharm,
+                charmLevel: res.newLevel,
+                giftsSentCount: res.newGiftsSent,
+                giftsReceivedCount: res.newGiftsReceived,
+              }
+            : p,
+        ),
+      );
+      setAdjustTarget(null);
+      flash(`Updated ${adjustTarget.displayName}'s Coins, Charm & Rank stats!`);
+      onDataChanged();
+    } catch {
+      setError('Could not adjust player stats.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveRoomPoints = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roomTarget) return;
+    const nextCharm = Math.max(0, Math.floor(Number(roomCharmInput) || 0));
+    setBusyId(roomTarget.roomId);
+    try {
+      await adminUpdateRoom(roomTarget.roomId, { charmTotal: nextCharm });
+      setRooms((prev) =>
+        prev.map((r) => (r.roomId === roomTarget.roomId ? { ...r, charmTotal: nextCharm } : r)),
+      );
+      setRoomTarget(null);
+      flash(`Room "${roomTarget.title}" points set to ${nextCharm.toLocaleString()}!`);
+      onDataChanged();
+    } catch {
+      setError('Could not update room charm points.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleRoomPin = async (room: VoiceRoom) => {
+    if (!isSuperAdmin) return;
+    setBusyId(room.roomId);
+    const nextPin = !room.isOwnerPinned;
+    try {
+      await adminUpdateRoom(room.roomId, { isOwnerPinned: nextPin });
+      setRooms((prev) =>
+        prev.map((r) => (r.roomId === room.roomId ? { ...r, isOwnerPinned: nextPin } : r)),
+      );
+      flash(nextPin ? `Pinned "${room.title}" at top!` : `Unpinned "${room.title}".`);
+      onDataChanged();
+    } catch {
+      setError('Could not update room pin status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveFamilyStats = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!familyTarget) return;
+    setBusyId(familyTarget.familyId);
+    const patch = {
+      level: Math.max(1, Math.min(12, Math.floor(Number(famLevelInput) || 1))),
+      activeness: Math.max(0, Math.floor(Number(famActInput) || 0)),
+      weeklyActiveness: Math.max(0, Math.floor(Number(famWeeklyInput) || 0)),
+      growthPoints: Math.max(0, Math.floor(Number(famGrowthInput) || 0)),
+      treasuryCoins: Math.max(0, Math.floor(Number(famFundInput) || 0)),
+      familyCoins: Math.max(0, Math.floor(Number(famSilverInput) || 0)),
+      barrier: Math.max(0, Math.floor(Number(famBarrierInput) || 0)),
+    };
+    try {
+      await adminUpdateFamily(familyTarget.familyId, patch);
+      setFamilies((prev) =>
+        prev.map((f) => (f.familyId === familyTarget.familyId ? { ...f, ...patch } : f)),
+      );
+      setFamilyTarget(null);
+      flash(`Family "${familyTarget.name}" stats updated live!`);
+      onDataChanged();
+    } catch {
+      setError('Failed to update family stats.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteFamily = async (fam: PublicFamily) => {
+    setBusyId(fam.familyId);
+    try {
+      await adminDeleteFamily(fam.familyId);
+      setFamilies((prev) => prev.filter((f) => f.familyId !== fam.familyId));
+      flash(`Removed family "${fam.name}" from server.`);
+      onDataChanged();
+    } catch {
+      setError('Could not delete family.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePushLiveUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyId('push_update');
+    try {
+      await publishLiveAppUpdate(currentUser.uid, announcementInput);
+      flash('Live Update pushed! Sabhi connected phones par naya data & version sync ho jayega.');
+    } catch {
+      setError('Failed to push live update.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePromotePlayer = async (player: UserAccount) => {
+    if (!isSuperAdmin) return;
+    setBusyId(player.uid);
+    try {
+      const added = await grantAdminAccess({
+        actor: currentUser,
+        target: {
+          uid: player.uid,
+          displayName: player.displayName,
+          email: player.email,
+        },
+      });
+      setAdmins((prev) => (prev.some((a) => a.uid === added.uid) ? prev : [added, ...prev]));
+      flash(`${player.displayName} ab Lio Play Admin hain!`);
+    } catch {
+      setError('Could not assign admin role.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRevokeAdmin = async (uid: string, name: string) => {
+    if (!isSuperAdmin) return;
+    setBusyId(uid);
+    try {
+      await revokeAdminAccess(uid);
+      setAdmins((prev) => prev.filter((a) => a.uid !== uid));
+      flash(`${name} ka admin access hata diya gaya.`);
+    } catch {
+      setError('Could not remove admin role.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleManualAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    const uid = newAdminUid.trim();
+    const name = newAdminName.trim() || 'Lio Admin';
+    if (!uid) {
+      setError('Please enter a valid User UID.');
+      return;
+    }
+    setBusyId('manual_admin');
+    try {
+      const added = await grantAdminAccess({
+        actor: currentUser,
+        target: { uid, displayName: name },
+      });
+      setAdmins((prev) => (prev.some((a) => a.uid === added.uid) ? prev : [added, ...prev]));
+      setNewAdminUid('');
+      setNewAdminName('');
+      flash(`${name} added as Admin.`);
+    } catch {
+      setError('Failed to add admin by UID.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleRoomStatus = async (room: VoiceRoom) => {
+    setBusyId(room.roomId);
+    const nextStatus = room.status === 'active' ? 'closed' : 'active';
+    try {
+      await adminUpdateRoom(room.roomId, { status: nextStatus });
+      setRooms((prev) =>
+        prev.map((r) => (r.roomId === room.roomId ? { ...r, status: nextStatus } : r)),
+      );
+      flash(
+        nextStatus === 'closed'
+          ? `Room "${room.title}" band kar diya gaya.`
+          : `Room "${room.title}" reopen kar diya gaya.`,
+      );
+      onDataChanged();
+    } catch {
+      setError('Could not update room status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6 pb-24 md:pb-12">
+      {/* Header */}
+      <section className="rounded-3xl bg-[#24191F] border border-[#D4A14E]/30 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          {onBack && (
+            <button
+              onClick={onBack}
+              aria-label="Back"
+              className="min-h-[42px] min-w-[42px] rounded-xl bg-white/8 hover:bg-white/14 flex items-center justify-center text-[#F7F5F0] shrink-0 cursor-pointer mt-0.5"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+          )}
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-[#F5B731]">
+              {isSuperAdmin ? 'Owner · Full Super Admin Control' : 'Assigned Admin'}
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#F7F5F0]">
+              Lio Play Control Panel
+            </h1>
+            <p className="text-xs text-[#A9A4B2]">
+              Coins, Rankings, Charm Points, Rooms, Families aur Live App Updates sab yahan se control karein.
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={loadAll}
+          disabled={loading}
+          className="min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-[#F7F5F0] flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          Refresh Data
+        </button>
+      </section>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="rounded-2xl bg-[#24191F] p-5 space-y-1">
+          <p className="text-xs text-[#A9A4B2] flex items-center gap-1.5">
+            <Users className="w-3.5 h-3.5 text-[#F5B731]" />
+            Total Players
+          </p>
+          <p className="font-display text-3xl font-bold text-[#F7F5F0] tabular-nums">
+            {players.length}
+          </p>
+        </div>
+
+        <div className="rounded-2xl bg-[#24191F] p-5 space-y-1">
+          <p className="text-xs text-[#A9A4B2] flex items-center gap-1.5">
+            <Radio className="w-3.5 h-3.5 text-[#2EC4B6]" />
+            Active Rooms
+          </p>
+          <p className="font-display text-3xl font-bold text-[#F7F5F0] tabular-nums">
+            {activeRoomsCount}
+          </p>
+        </div>
+
+        <div className="rounded-2xl bg-[#24191F] p-5 space-y-1">
+          <p className="text-xs text-[#A9A4B2] flex items-center gap-1.5">
+            <LioCoinIcon size="xs" />
+            Total Lio Coin
+          </p>
+          <p className="font-display text-3xl font-bold text-[#F5B731] tabular-nums">
+            {totalCoins.toLocaleString()}
+          </p>
+        </div>
+
+        <div className="rounded-2xl bg-[#24191F] p-5 space-y-1">
+          <p className="text-xs text-[#A9A4B2] flex items-center gap-1.5">
+            <Shield className="w-3.5 h-3.5 text-[#38BDF8]" />
+            Shared Families
+          </p>
+          <p className="font-display text-3xl font-bold text-[#F7F5F0] tabular-nums">
+            {families.length}
+          </p>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="rounded-2xl bg-[#2EC4B6]/15 px-4 py-3 flex items-center gap-2 text-sm text-[#7AE5DB]">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-2xl bg-[#F45B69]/15 px-4 py-3 text-sm text-[#FFC4CB]">
+          {error}
+        </div>
+      )}
+
+      {/* Section Tabs */}
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar border-b border-white/8 pb-3">
+        {[
+          { id: 'players' as const, label: `Players (${players.length})`, icon: Users },
+          { id: 'rooms' as const, label: `Rooms (${rooms.length})`, icon: Radio },
+          { id: 'families' as const, label: `Families (${families.length})`, icon: Shield },
+          { id: 'system' as const, label: 'Live Sync & Update', icon: Rocket },
+          { id: 'admins' as const, label: `Admins (${admins.length + 1})`, icon: ShieldCheck },
+          { id: 'gifts' as const, label: `Gifts (${gifts.length})`, icon: Gift },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => setSection(item.id)}
+              className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                active
+                  ? 'bg-[#F5B731] text-[#140E07]'
+                  : 'bg-[#24191F] text-[#C9C3D1] hover:text-[#F7F5F0]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* PLAYERS SECTION */}
+      {section === 'players' && (
+        <section className="space-y-4">
+          <div className="relative max-w-md">
+            <Search className="w-4 h-4 text-[#A9A4B2] absolute left-4 top-1/2 -translate-y-1/2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search player by name, email or UID..."
+              className="w-full min-h-[44px] pl-11 pr-4 rounded-xl bg-[#24191F] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+            />
+          </div>
+
+          <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+            {loading ? (
+              <p className="p-10 text-center text-sm text-[#A9A4B2]">Loading players...</p>
+            ) : filteredPlayers.length === 0 ? (
+              <p className="p-10 text-center text-sm text-[#A9A4B2]">No matching players found.</p>
+            ) : (
+              filteredPlayers.map((p, rankIdx) => {
+                const isOwnerRow = p.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
+                const isAssignedAdmin = adminUidSet.has(p.uid);
+                return (
+                  <div
+                    key={p.uid}
+                    className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-7 text-center text-xs font-extrabold text-[#F5B731] tabular-nums shrink-0">
+                        #{rankIdx + 1}
+                      </span>
+                      <div className="w-11 h-11 rounded-full bg-[#3A2B31] flex items-center justify-center overflow-hidden shrink-0">
+                        {p.photoURL ? (
+                          <img
+                            src={p.photoURL}
+                            alt={p.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span className="font-display font-bold text-[#F7F5F0]">
+                            {p.displayName.charAt(0).toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[#F7F5F0] truncate">
+                          {p.displayName}
+                          {isOwnerRow ? ' · Owner' : isAssignedAdmin ? ' · Admin' : ''}
+                          {p.banned ? ' · Banned' : ''}
+                        </p>
+                        <p className="text-xs text-[#A9A4B2] truncate">
+                          {p.email || 'Phone / Social Login'} · UID: {p.uid.slice(0, 12)}...
+                        </p>
+                        <p className="text-xs text-[#F5B731] mt-0.5 tabular-nums flex items-center gap-1 flex-wrap">
+                          <LioCoinIcon size="xs" />
+                          <span>{p.coins.toLocaleString()} Lio Coin ·</span>
+                          <span className="text-[#F45B69]">
+                            {p.charmPoints.toLocaleString()} pts (Lv.{p.charmLevel})
+                          </span>
+                          <span>
+                            · Sent {p.giftsSentCount} / Recv {p.giftsReceivedCount}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        onClick={() => openAdjustModal(p)}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-xs font-semibold text-[#F5B731] cursor-pointer"
+                      >
+                        Coins / Points / Rank
+                      </button>
+
+                      {isSuperAdmin && !isOwnerRow && (
+                        isAssignedAdmin ? (
+                          <button
+                            onClick={() => handleRevokeAdmin(p.uid, p.displayName)}
+                            disabled={busyId === p.uid}
+                            className="min-h-[38px] px-3 rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-xs font-semibold text-[#7DD3FC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <ShieldOff className="w-3.5 h-3.5" />
+                            Remove Admin
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handlePromotePlayer(p)}
+                            disabled={busyId === p.uid}
+                            className="min-h-[38px] px-3 rounded-xl bg-[#22C55E]/15 hover:bg-[#22C55E]/25 text-xs font-semibold text-[#86EFAC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            Make Admin
+                          </button>
+                        )
+                      )}
+
+                      {!isOwnerRow && (
+                        <button
+                          onClick={() => handleToggleBan(p)}
+                          disabled={busyId === p.uid}
+                          className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                            p.banned
+                              ? 'bg-[#2EC4B6]/15 hover:bg-[#2EC4B6]/25 text-[#7AE5DB]'
+                              : 'bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-[#FFB3BB]'
+                          }`}
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          {p.banned ? 'Unban' : 'Ban'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ROOMS MODERATION & RANKING POINTS */}
+      {section === 'rooms' && (
+        <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+          {rooms.length === 0 ? (
+            <p className="p-10 text-center text-sm text-[#A9A4B2]">No rooms created yet.</p>
+          ) : (
+            [...rooms]
+              .sort((a, b) => (b.charmTotal || 0) - (a.charmTotal || 0))
+              .map((r, idx) => {
+                const live = liveCounts[r.roomId];
+                return (
+                  <div
+                    key={r.roomId}
+                    className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-[#F7F5F0] truncate">
+                        #{idx + 1} · {r.title} · {r.status === 'active' ? 'Open' : 'Closed'}
+                        {r.isOwnerPinned ? ' · Pinned' : ''}
+                      </p>
+                      <p className="text-xs text-[#A9A4B2] mt-0.5 tabular-nums">
+                        Host {r.hostName} · {r.category} ·{' '}
+                        <strong className="text-[#F5B731]">{r.charmTotal.toLocaleString()}</strong> Charm ·{' '}
+                        {live?.speakers || 0} speaking / {live?.listeners || 0} listening
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        onClick={() => {
+                          setRoomTarget(r);
+                          setRoomCharmInput(String(r.charmTotal || 0));
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-xs font-semibold text-[#F5B731] cursor-pointer"
+                      >
+                        Edit Points / Rank
+                      </button>
+                      {isSuperAdmin && (
+                        <button
+                          onClick={() => handleToggleRoomPin(r)}
+                          disabled={busyId === r.roomId}
+                          className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                            r.isOwnerPinned
+                              ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
+                              : 'bg-white/8 text-[#C9C3D1]'
+                          }`}
+                        >
+                          <Pin className="w-3.5 h-3.5" />
+                          {r.isOwnerPinned ? 'Unpin' : 'Pin Top'}
+                        </button>
+                      )}
+                      {r.status === 'active' && (
+                        <button
+                          onClick={() => onEnterRoom(r)}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-medium text-[#F7F5F0] cursor-pointer"
+                        >
+                          Enter
+                        </button>
+                      )}
+                      <button
+                        onClick={() => handleToggleRoomStatus(r)}
+                        disabled={busyId === r.roomId}
+                        className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                          r.status === 'active'
+                            ? 'bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-[#FFB3BB]'
+                            : 'bg-[#2EC4B6]/15 hover:bg-[#2EC4B6]/25 text-[#7AE5DB]'
+                        }`}
+                      >
+                        {r.status === 'active' ? 'Close Room' : 'Reopen'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+          )}
+        </div>
+      )}
+
+      {/* FAMILIES CONTROL SECTION */}
+      {section === 'families' && (
+        <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+          {families.length === 0 ? (
+            <p className="p-10 text-center text-sm text-[#A9A4B2]">
+              Abhi koi family cloud me synced nahi hai. Jab koi user Family banayega tab wo yahan control ke liye dikhegi.
+            </p>
+          ) : (
+            families.map((f, idx) => (
+              <div
+                key={f.familyId}
+                className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="text-sm font-bold text-[#F7F5F0] truncate">
+                    #{idx + 1} · {f.name} [{f.tag}] · ID {f.familyId} · Lv.{f.level}
+                  </p>
+                  <p className="text-xs text-[#A9A4B2] tabular-nums">
+                    Leader: {f.leaderName} · Weekly Activeness:{' '}
+                    <strong className="text-[#F5B731]">{f.weeklyActiveness.toLocaleString()}</strong> · Activeness:{' '}
+                    {f.activeness.toLocaleString()} · Fund: {f.treasuryCoins.toLocaleString()} · Silver:{' '}
+                    {f.familyCoins.toLocaleString()} · Barrier: {f.barrier}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => {
+                      setFamilyTarget(f);
+                      setFamLevelInput(String(f.level));
+                      setFamActInput(String(f.activeness));
+                      setFamWeeklyInput(String(f.weeklyActiveness));
+                      setFamGrowthInput(String(f.growthPoints));
+                      setFamFundInput(String(f.treasuryCoins));
+                      setFamSilverInput(String(f.familyCoins));
+                      setFamBarrierInput(String(f.barrier));
+                    }}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-xs font-semibold text-[#F5B731] cursor-pointer"
+                  >
+                    Edit Family Points
+                  </button>
+                  <button
+                    onClick={() => handleDeleteFamily(f)}
+                    disabled={busyId === f.familyId}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-xs font-semibold text-[#FFB3BB] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* LIVE SYNC & AUTO UPDATE SECTION */}
+      {section === 'system' && (
+        <section className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
+              <Rocket className="w-4 h-4 text-[#F5B731]" />
+              Push Live Update to Other Phones
+            </h2>
+            <p className="text-xs text-[#A9A4B2] leading-relaxed">
+              Coins, Rankings aur Points real-time me sabhi phones par bina reload ke update hote hain. Agar koi purana phone ya version hold kar raha ho, toh neeche button dabakar turant sabhi connected phones ko auto-refresh/update signal bhej sakte hain.
+            </p>
+          </div>
+
+          <form onSubmit={handlePushLiveUpdate} className="space-y-3 max-w-lg">
+            <div className="space-y-1">
+              <label className="text-xs text-[#C9C3D1]" htmlFor="live-announce">
+                Optional Live Notice (Sabhi users ko dikhega)
+              </label>
+              <input
+                id="live-announce"
+                value={announcementInput}
+                onChange={(e) => setAnnouncementInput(e.target.value)}
+                maxLength={240}
+                placeholder="e.g., New Lio Play update live hai!"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#140E12] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyId === 'push_update'}
+              className="min-h-[44px] px-5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Rocket className="w-4 h-4" />
+              {busyId === 'push_update'
+                ? 'Syncing...'
+                : 'Push Live Update to All Phones'}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {/* ADMINS SECTION */}
+      {section === 'admins' && (
+        <section className="space-y-5">
+          {isSuperAdmin && (
+            <form
+              onSubmit={handleManualAddAdmin}
+              className="rounded-3xl bg-[#24191F] p-5 space-y-3"
+            >
+              <h2 className="text-sm font-semibold text-[#F7F5F0] flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-[#F5B731]" />
+                Add Admin by User UID
+              </h2>
+              <p className="text-xs text-[#A9A4B2]">
+                Tip: Players tab se kisi bhi player ko direct &ldquo;Make Admin&rdquo; button se admin bana sakte hain, ya yahan UID paste karein.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  value={newAdminUid}
+                  onChange={(e) => setNewAdminUid(e.target.value)}
+                  placeholder="Player UID"
+                  className="min-h-[42px] px-3.5 rounded-xl bg-[#160F15] text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+                <input
+                  value={newAdminName}
+                  onChange={(e) => setNewAdminName(e.target.value)}
+                  placeholder="Display Name"
+                  className="min-h-[42px] px-3.5 rounded-xl bg-[#160F15] text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+                <button
+                  type="submit"
+                  disabled={busyId === 'manual_admin'}
+                  className="min-h-[42px] rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Grant Admin Access
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+            <div className="p-5 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-[#F5B731]">
+                  Super Admin (Owner)
+                </p>
+                <p className="text-xs text-[#A9A4B2]">{SUPER_ADMIN_EMAIL}</p>
+              </div>
+              <span className="text-xs text-[#F5B731] font-medium">Full Control</span>
+            </div>
+
+            {admins.length === 0 ? (
+              <p className="p-6 text-xs text-[#A9A4B2] text-center">
+                No extra admins assigned yet.
+              </p>
+            ) : (
+              admins.map((a) => (
+                <div key={a.uid} className="p-5 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-[#F7F5F0] truncate">
+                      {a.displayName}
+                    </p>
+                    <p className="text-xs text-[#A9A4B2] truncate">
+                      {a.email || a.uid}
+                    </p>
+                  </div>
+                  {isSuperAdmin && (
+                    <button
+                      onClick={() => handleRevokeAdmin(a.uid, a.displayName)}
+                      disabled={busyId === a.uid}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-xs font-semibold text-[#FFB3BB] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* GIFTS FEED */}
+      {section === 'gifts' && (
+        <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+          {gifts.length === 0 ? (
+            <p className="p-10 text-center text-sm text-[#A9A4B2]">No gifts sent yet.</p>
+          ) : (
+            gifts.map((g) => (
+              <div key={g.giftId} className="p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <GiftIcon giftId={g.giftTypeId} size="sm" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#F7F5F0] truncate">
+                      {g.senderName} → {g.recipientName}: {g.giftName} ×{g.quantity}
+                    </p>
+                    <p className="text-[11px] text-[#A9A4B2] tabular-nums">
+                      {new Date(g.createdAt).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}{' '}
+                      · -{g.coinCost.toLocaleString()} Lio Coin
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-semibold text-[#F45B69] flex items-center gap-1 tabular-nums shrink-0">
+                  <Sparkles className="w-3 h-3" />+{g.charmAwarded.toLocaleString()}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* Player Coins / Ranking / Points / Gifts Modal */}
+      {adjustTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setAdjustTarget(null)}
+        >
+          <form
+            onSubmit={handleSubmitAdjust}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-[#22171D] border border-[#D4A14E]/35 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#F7F5F0]">
+                  Control {adjustTarget.displayName}
+                </h3>
+                <p className="text-xs text-[#A9A4B2] tabular-nums">
+                  {adjustTarget.coins.toLocaleString()} Lio Coin ·{' '}
+                  {adjustTarget.charmPoints.toLocaleString()} pts (Lv.{adjustTarget.charmLevel})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                aria-label="Close"
+                className="min-h-[38px] min-w-[38px] rounded-xl bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Mode Switch */}
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#140E12]">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdjustMode('delta');
+                  setCoinInput('500');
+                  setCharmInput('0');
+                }}
+                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                  adjustMode === 'delta'
+                    ? 'bg-[#F5B731] text-[#140E07]'
+                    : 'text-[#A9A4B2]'
+                }`}
+              >
+                Add / Subtract (+ / -)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdjustMode('exact');
+                  setCoinInput(String(adjustTarget.coins));
+                  setCharmInput(String(adjustTarget.charmPoints));
+                }}
+                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                  adjustMode === 'exact'
+                    ? 'bg-[#F5B731] text-[#140E07]'
+                    : 'text-[#A9A4B2]'
+                }`}
+              >
+                Set Exact Total
+              </button>
+            </div>
+
+            {/* Quick Coin Presets */}
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-semibold text-[#A9A4B2]">Quick Lio Coin Presets</span>
+              <div className="grid grid-cols-6 gap-1.5">
+                {[500, 5000, 50000, 1000000, 50000000, -50000].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => {
+                      if (adjustMode === 'delta') {
+                        setCoinInput(String(amt));
+                      } else {
+                        setCoinInput(String(Math.max(0, adjustTarget.coins + amt)));
+                      }
+                    }}
+                    className={`py-1.5 rounded-lg text-[10px] font-extrabold cursor-pointer ${
+                      amt > 0
+                        ? 'bg-[#22C55E]/15 text-[#86EFAC]'
+                        : 'bg-[#F45B69]/15 text-[#FFB3BB]'
+                    }`}
+                  >
+                    {amt > 0
+                      ? `+${amt >= 1000000 ? `${amt / 1000000}M` : amt >= 1000 ? `${amt / 1000}K` : amt}`
+                      : `${amt <= -1000000 ? `${amt / 1000000}M` : amt <= -1000 ? `${amt / 1000}K` : amt}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]" htmlFor="adj-coins">
+                  {adjustMode === 'exact' ? 'Exact Lio Coin' : 'Lio Coin (+ / -)'}
+                </label>
+                <input
+                  id="adj-coins"
+                  type="number"
+                  value={coinInput}
+                  onChange={(e) => setCoinInput(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]" htmlFor="adj-charm">
+                  {adjustMode === 'exact' ? 'Exact Rank Points' : 'Rank / Charm (+ / -)'}
+                </label>
+                <input
+                  id="adj-charm"
+                  type="number"
+                  value={charmInput}
+                  onChange={(e) => setCharmInput(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-lvl">
+                  Level (1-100)
+                </label>
+                <input
+                  id="adj-lvl"
+                  type="number"
+                  min={1}
+                  max={100}
+                  placeholder={`Auto (${adjustTarget.charmLevel})`}
+                  value={levelInput}
+                  onChange={(e) => setLevelInput(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-sent">
+                  Gifts Sent
+                </label>
+                <input
+                  id="adj-sent"
+                  type="number"
+                  min={0}
+                  value={giftsSentInput}
+                  onChange={(e) => setGiftsSentInput(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-recv">
+                  Gifts Recv
+                </label>
+                <input
+                  id="adj-recv"
+                  type="number"
+                  min={0}
+                  value={giftsReceivedInput}
+                  onChange={(e) => setGiftsReceivedInput(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-[#C9C3D1]" htmlFor="adj-reason">
+                Note (visible in player ledger)
+              </label>
+              <input
+                id="adj-reason"
+                value={reasonInput}
+                onChange={(e) => setReasonInput(e.target.value)}
+                maxLength={80}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyId === adjustTarget.uid}
+              className="w-full min-h-[46px] rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer disabled:opacity-50"
+            >
+              {busyId === adjustTarget.uid ? 'Updating...' : 'Apply Changes'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Room Ranking Points Edit Modal */}
+      {roomTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setRoomTarget(null)}
+        >
+          <form
+            onSubmit={handleSaveRoomPoints}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-[#22171D] border border-[#D4A14E]/35 p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-[#F7F5F0] truncate">
+                Room Rank: {roomTarget.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRoomTarget(null)}
+                className="w-8 h-8 rounded-xl bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[500, 5000, -500, -5000].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() =>
+                    setRoomCharmInput(String(Math.max(0, (Number(roomCharmInput) || 0) + d)))
+                  }
+                  className={`py-1.5 rounded-lg text-[10px] font-extrabold cursor-pointer ${
+                    d > 0 ? 'bg-[#22C55E]/15 text-[#86EFAC]' : 'bg-[#F45B69]/15 text-[#FFB3BB]'
+                  }`}
+                >
+                  {d > 0 ? `+${d >= 1000 ? `${d / 1000}K` : d}` : d}
+                </button>
+              ))}
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-[#C9C3D1]" htmlFor="room-charm-input">
+                Total Room Charm / Heat Score
+              </label>
+              <input
+                id="room-charm-input"
+                type="number"
+                min={0}
+                value={roomCharmInput}
+                onChange={(e) => setRoomCharmInput(e.target.value)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busyId === roomTarget.roomId}
+              className="w-full min-h-[44px] rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer disabled:opacity-50"
+            >
+              Save Room Points
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Family Points / Ranking Edit Modal */}
+      {familyTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setFamilyTarget(null)}
+        >
+          <form
+            onSubmit={handleSaveFamilyStats}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-[#22171D] border border-[#D4A14E]/35 p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-[#F7F5F0] truncate">
+                Family Control: {familyTarget.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setFamilyTarget(null)}
+                className="w-8 h-8 rounded-xl bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Level (1–12)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={famLevelInput}
+                  onChange={(e) => setFamLevelInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Weekly Rank Points</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famWeeklyInput}
+                  onChange={(e) => setFamWeeklyInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Activeness</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famActInput}
+                  onChange={(e) => setFamActInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Growth Points</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famGrowthInput}
+                  onChange={(e) => setFamGrowthInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Family Fund (Gold)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famFundInput}
+                  onChange={(e) => setFamFundInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]">Family Coin (Silver)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famSilverInput}
+                  onChange={(e) => setFamSilverInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+              <div className="space-y-1 col-span-2">
+                <label className="text-xs text-[#C9C3D1]">Barrier Shield</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={famBarrierInput}
+                  onChange={(e) => setFamBarrierInput(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0]"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={busyId === familyTarget.familyId}
+              className="w-full min-h-[44px] rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer disabled:opacity-50"
+            >
+              Save Family Changes
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,2228 @@
+import type { User } from '@firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  Timestamp,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from '@firebase/firestore';
+import { getCharmLevel } from './catalog';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import { rollReceiverLuckyGift, type LuckyGiftOutcome } from './giftLuck';
+import type { FamilyState } from './socialStore';
+import type {
+  AdminMember,
+  AppMeta,
+  GiftDefinition,
+  GiftRecord,
+  PublicFamily,
+  PublicProfile,
+  RoomAdmin,
+  RoomCategory,
+  RoomCoverKey,
+  RoomMessage,
+  SupportTicket,
+  TopUpPack,
+  UserAccount,
+  VoiceRoom,
+  WalletTransaction,
+} from '../types';
+
+function makeSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 9);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72);
+}
+
+function tsToMs(val: unknown): number | undefined {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number') return val;
+  return undefined;
+}
+
+function clampStr(val: string, maxLen: number): string {
+  return val.trim().slice(0, maxLen);
+}
+
+function mapUserDoc(data: Record<string, unknown>): UserAccount {
+  return {
+    uid: String(data.uid || ''),
+    email: typeof data.email === 'string' ? data.email : undefined,
+    displayName: String(data.displayName || 'Guest'),
+    photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+    coins: Number(data.coins || 0),
+    charmPoints: Number(data.charmPoints || 0),
+    charmLevel: Number(data.charmLevel || 1),
+    totalTopUpCoins: Number(data.totalTopUpCoins || 0),
+    giftsSentCount: Number(data.giftsSentCount || 0),
+    giftsReceivedCount: Number(data.giftsReceivedCount || 0),
+    banned: Boolean(data.banned),
+    lastDailyClaimAt: tsToMs(data.lastDailyClaimAt),
+    lastFreeSpinAt: tsToMs(data.lastFreeSpinAt),
+    lastLuckyGiftId: typeof data.lastLuckyGiftId === 'string' ? data.lastLuckyGiftId : undefined,
+    createdAt: tsToMs(data.createdAt),
+    updatedAt: tsToMs(data.updatedAt),
+  };
+}
+
+function mapGiftRecord(dId: string, data: Record<string, unknown>): GiftRecord {
+  return {
+    giftId: String(data.giftId || dId),
+    senderUid: String(data.senderUid || ''),
+    senderName: String(data.senderName || ''),
+    recipientUid: String(data.recipientUid || ''),
+    recipientName: String(data.recipientName || ''),
+    roomId: String(data.roomId || ''),
+    giftTypeId: String(data.giftTypeId || ''),
+    giftName: String(data.giftName || ''),
+    quantity: Number(data.quantity || 1),
+    coinCost: Number(data.coinCost || 0),
+    charmAwarded: Number(data.charmAwarded || 0),
+    receiverLuckPct: typeof data.receiverLuckPct === 'number' ? data.receiverLuckPct : undefined,
+    receiverRewardCoins:
+      typeof data.receiverRewardCoins === 'number' ? data.receiverRewardCoins : undefined,
+    rewardClaimed: typeof data.rewardClaimed === 'boolean' ? data.rewardClaimed : undefined,
+    claimedAt: tsToMs(data.claimedAt),
+    createdAt: tsToMs(data.createdAt) || Date.now(),
+  };
+}
+
+function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
+  return {
+    uid: String(data.uid || ''),
+    displayName: String(data.displayName || 'Member'),
+    photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+    bio: String(data.bio || ''),
+    charmPoints: Number(data.charmPoints || 0),
+    charmLevel: Number(data.charmLevel || 1),
+    giftsSentCount: Number(data.giftsSentCount || 0),
+    giftsReceivedCount: Number(data.giftsReceivedCount || 0),
+    banned: Boolean(data.banned),
+    updatedAt: tsToMs(data.updatedAt),
+  };
+}
+
+function mapRoom(data: Record<string, unknown>): VoiceRoom {
+  return {
+    roomId: String(data.roomId || ''),
+    title: String(data.title || 'Untitled Room'),
+    category: (data.category as RoomCategory) || 'Chai & Chat',
+    description: String(data.description || ''),
+    coverKey: (data.coverKey as RoomCoverKey) || 'lounge',
+    hostUid: String(data.hostUid || ''),
+    hostName: String(data.hostName || 'Host'),
+    hostPhoto: typeof data.hostPhoto === 'string' ? data.hostPhoto : undefined,
+    charmTotal: Number(data.charmTotal || 0),
+    seatCount: Number(data.seatCount || 10),
+    status: data.status === 'closed' ? 'closed' : 'active',
+    isOwnerPinned: Boolean(data.isOwnerPinned),
+    createdAt: tsToMs(data.createdAt),
+    updatedAt: tsToMs(data.updatedAt),
+  };
+}
+
+export async function ensureUserAccount(user: User): Promise<UserAccount> {
+  const userRef = doc(db, 'users', user.uid);
+  const publicRef = doc(db, 'publicProfiles', user.uid);
+
+  const attempt = async (): Promise<UserAccount> => {
+    const [snap, pubSnap] = await Promise.all([getDoc(userRef), getDoc(publicRef)]);
+
+    if (snap.exists() && pubSnap.exists()) {
+      return mapUserDoc(snap.data() as Record<string, unknown>);
+    }
+
+    const phoneSuffix = user.phoneNumber ? user.phoneNumber.replace(/\D/g, '').slice(-4) : '';
+    const displayName = clampStr(
+      user.displayName ||
+        user.email?.split('@')[0] ||
+        (phoneSuffix ? `Player ${phoneSuffix}` : 'Lio Play Guest'),
+      50,
+    );
+    const safePhoto = user.photoURL ? clampStr(user.photoURL, 400) : undefined;
+    const safeEmail = user.email ? clampStr(user.email, 160) : undefined;
+
+    const batch = writeBatch(db);
+    if (!snap.exists()) {
+      const accountPayload: Record<string, unknown> = {
+        uid: user.uid,
+        displayName,
+        coins: 500,
+        charmPoints: 0,
+        charmLevel: 1,
+        totalTopUpCoins: 0,
+        giftsSentCount: 0,
+        giftsReceivedCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (safeEmail) accountPayload.email = safeEmail;
+      if (safePhoto) accountPayload.photoURL = safePhoto;
+      batch.set(userRef, accountPayload);
+    }
+
+    if (!pubSnap.exists()) {
+      const publicPayload: Record<string, unknown> = {
+        uid: user.uid,
+        displayName,
+        bio: 'Hanging out on Lio Play',
+        charmPoints: 0,
+        charmLevel: 1,
+        giftsSentCount: 0,
+        giftsReceivedCount: 0,
+        updatedAt: serverTimestamp(),
+      };
+      if (safePhoto) publicPayload.photoURL = safePhoto;
+      batch.set(publicRef, publicPayload);
+    }
+
+    await batch.commit();
+
+    if (snap.exists()) {
+      return mapUserDoc(snap.data() as Record<string, unknown>);
+    }
+    return {
+      uid: user.uid,
+      email: safeEmail,
+      displayName,
+      photoURL: safePhoto,
+      coins: 500,
+      charmPoints: 0,
+      charmLevel: 1,
+      totalTopUpCoins: 0,
+      giftsSentCount: 0,
+      giftsReceivedCount: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  };
+
+  try {
+    return await attempt();
+  } catch {
+    try {
+      await user.getIdToken(true);
+      return await attempt();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
+    }
+  }
+}
+
+export async function fetchUserAccount(uid: string): Promise<UserAccount | null> {
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    return mapUserDoc(snap.data() as Record<string, unknown>);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+  }
+}
+
+export async function updateUserProfileInfo(
+  uid: string,
+  displayName: string,
+  bio: string,
+  photoURL?: string,
+): Promise<void> {
+  const safeName = clampStr(displayName, 50);
+  const safeBio = clampStr(bio, 140);
+  if (!safeName) return;
+  try {
+    const batch = writeBatch(db);
+    const userUpdates: Record<string, unknown> = {
+      displayName: safeName,
+      updatedAt: serverTimestamp(),
+    };
+    const pubUpdates: Record<string, unknown> = {
+      displayName: safeName,
+      bio: safeBio,
+      updatedAt: serverTimestamp(),
+    };
+    if (photoURL) {
+      const safePhoto = clampStr(photoURL, 400);
+      userUpdates.photoURL = safePhoto;
+      pubUpdates.photoURL = safePhoto;
+    }
+    batch.update(doc(db, 'users', uid), userUpdates);
+    batch.update(doc(db, 'publicProfiles', uid), pubUpdates);
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `publicProfiles/${uid}`);
+  }
+}
+
+export async function fetchActiveRooms(): Promise<VoiceRoom[]> {
+  try {
+    const q = query(collection(db, 'rooms'), where('status', '==', 'active'), limit(30));
+    const snap = await getDocs(q);
+    const list = snap.docs.map((d) => mapRoom(d.data() as Record<string, unknown>));
+    return list.sort((a, b) => (b.charmTotal || 0) - (a.charmTotal || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'rooms');
+  }
+}
+
+export const ROOM_CREATION_COST = 2000;
+
+export async function fetchVoiceRoomById(roomId: string): Promise<VoiceRoom | null> {
+  const safeId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'rooms', safeId));
+    if (!snap.exists()) return null;
+    const room = mapRoom(snap.data() as Record<string, unknown>);
+    return room.status === 'active' ? room : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function pinOwnerRooms(ownerUid: string, rooms: VoiceRoom[]): Promise<string[]> {
+  const unpinned = rooms.filter((r) => r.hostUid === ownerUid && r.status === 'active' && !r.isOwnerPinned);
+  if (unpinned.length === 0) return [];
+  try {
+    const batch = writeBatch(db);
+    for (const r of unpinned) {
+      batch.update(doc(db, 'rooms', r.roomId), {
+        isOwnerPinned: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return unpinned.map((r) => r.roomId);
+  } catch {
+    return [];
+  }
+}
+
+export async function createVoiceRoom(
+  host: UserAccount,
+  input: {
+    title: string;
+    category: RoomCategory;
+    description: string;
+    coverKey: RoomCoverKey;
+  },
+  options?: {
+    chargeCoins?: boolean;
+    isSuperAdmin?: boolean;
+  },
+): Promise<{
+  room: VoiceRoom;
+  newCoins: number;
+  tx: WalletTransaction | null;
+}> {
+  const shouldCharge = options?.chargeCoins !== false;
+  if (shouldCharge && host.coins < ROOM_CREATION_COST) {
+    throw new Error(
+      `Room banane ke liye ${ROOM_CREATION_COST.toLocaleString()} Lio Coin chahiye (aapke paas ${host.coins.toLocaleString()} hai).`,
+    );
+  }
+
+  const roomId = makeSafeId('room');
+  const title = clampStr(input.title, 60);
+  const description = clampStr(input.description || 'Pull up a mic seat, chat live, and send gifts.', 180);
+  const isOwnerPinned = Boolean(options?.isSuperAdmin);
+  const payload: Record<string, unknown> = {
+    roomId,
+    title,
+    category: input.category,
+    description,
+    coverKey: input.coverKey,
+    hostUid: host.uid,
+    hostName: clampStr(host.displayName, 50),
+    charmTotal: 0,
+    seatCount: 10,
+    status: 'active',
+    ...(isOwnerPinned ? { isOwnerPinned: true } : {}),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (host.photoURL) {
+    payload.hostPhoto = clampStr(host.photoURL, 400);
+  }
+
+  const newCoins = shouldCharge ? host.coins - ROOM_CREATION_COST : host.coins;
+  const txId = shouldCharge ? makeSafeId('tx') : '';
+  const txTitle = clampStr(`Created Room: ${title}`, 80);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'rooms', roomId), payload);
+    if (shouldCharge) {
+      batch.update(doc(db, 'users', host.uid), {
+        coins: newCoins,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', host.uid, 'transactions', txId), {
+        txId,
+        uid: host.uid,
+        type: 'game_bet',
+        title: txTitle,
+        coinDelta: -ROOM_CREATION_COST,
+        charmDelta: 0,
+        createdAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return {
+      room: {
+        roomId,
+        title,
+        category: input.category,
+        description,
+        coverKey: input.coverKey,
+        hostUid: host.uid,
+        hostName: host.displayName,
+        hostPhoto: host.photoURL,
+        charmTotal: 0,
+        seatCount: 10,
+        status: 'active',
+        isOwnerPinned,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      newCoins,
+      tx: shouldCharge
+        ? {
+            txId,
+            uid: host.uid,
+            type: 'game_bet',
+            title: txTitle,
+            coinDelta: -ROOM_CREATION_COST,
+            charmDelta: 0,
+            createdAt: Date.now(),
+          }
+        : null,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `rooms/${roomId}`);
+  }
+}
+
+export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceRoom[]> {
+  const starters: Array<{
+    title: string;
+    category: RoomCategory;
+    description: string;
+    coverKey: RoomCoverKey;
+  }> = [
+    {
+      title: 'Midnight Acoustic Session',
+      category: 'Music',
+      description: 'Soft unplugged melodies, open mic singing, and evening gift spotlights.',
+      coverKey: 'music',
+    },
+    {
+      title: 'Dastoor Shayari Courtyard',
+      category: 'Shayari',
+      description: 'Two-line nazms, ghazal requests, and warm courtyard conversations.',
+      coverKey: 'courtyard',
+    },
+    {
+      title: 'Late Night Chai Lounge',
+      category: 'Chai & Chat',
+      description: 'Chill voice hangout, friendly conversations, and Lio Coin gifting.',
+      coverKey: 'lounge',
+    },
+  ];
+
+  try {
+    const batch = writeBatch(db);
+    const created: VoiceRoom[] = [];
+    for (const item of starters) {
+      const roomId = makeSafeId('room');
+      const payload: Record<string, unknown> = {
+        roomId,
+        title: item.title,
+        category: item.category,
+        description: item.description,
+        coverKey: item.coverKey,
+        hostUid: host.uid,
+        hostName: clampStr(host.displayName, 50),
+        charmTotal: 0,
+        seatCount: 10,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (host.photoURL) payload.hostPhoto = clampStr(host.photoURL, 400);
+      batch.set(doc(db, 'rooms', roomId), payload);
+      created.push({
+        roomId,
+        title: item.title,
+        category: item.category,
+        description: item.description,
+        coverKey: item.coverKey,
+        hostUid: host.uid,
+        hostName: host.displayName,
+        hostPhoto: host.photoURL,
+        charmTotal: 0,
+        seatCount: 10,
+        status: 'active',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+    await batch.commit();
+    return created;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'rooms');
+  }
+}
+
+export async function fetchRoomMessages(roomId: string): Promise<RoomMessage[]> {
+  try {
+    const q = query(
+      collection(db, 'rooms', roomId, 'messages'),
+      where('roomId', '==', roomId),
+      limit(60),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.messageId || d.id),
+          senderUid: String(data.senderUid || ''),
+          senderName: String(data.senderName || 'Guest'),
+          text: String(data.text || ''),
+          kind: (data.kind as RoomMessage['kind']) || 'chat',
+          createdAt: tsToMs(data.createdAt) || Date.now(),
+        };
+      })
+      .sort((a, b) => a.createdAt - b.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, `rooms/${roomId}/messages`);
+  }
+}
+
+export async function postRoomMessage(
+  roomId: string,
+  user: UserAccount,
+  text: string,
+  kind: RoomMessage['kind'] = 'chat',
+): Promise<RoomMessage> {
+  const messageId = makeSafeId('msg');
+  const safeText = clampStr(text, 240);
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'rooms', roomId, 'messages', messageId), {
+      messageId,
+      roomId,
+      senderUid: user.uid,
+      senderName: clampStr(user.displayName, 50),
+      text: safeText,
+      kind,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return {
+      id: messageId,
+      senderUid: user.uid,
+      senderName: user.displayName,
+      text: safeText,
+      kind,
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `rooms/${roomId}/messages/${messageId}`);
+  }
+}
+
+export async function fetchRoomAdmins(roomId: string): Promise<RoomAdmin[]> {
+  try {
+    const q = query(
+      collection(db, 'rooms', roomId, 'roomAdmins'),
+      where('roomId', '==', roomId),
+      limit(25),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        uid: String(data.uid || d.id),
+        roomId: String(data.roomId || roomId),
+        displayName: String(data.displayName || 'Admin'),
+        photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+        grantedByUid: String(data.grantedByUid || ''),
+        createdAt: tsToMs(data.createdAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, `rooms/${roomId}/roomAdmins`);
+  }
+}
+
+export async function grantRoomAdmin(params: {
+  roomId: string;
+  actorUid: string;
+  target: { uid: string; displayName: string; photoURL?: string };
+}): Promise<RoomAdmin> {
+  const safeUid = params.target.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const safeName = clampStr(params.target.displayName || 'Member', 50);
+  const payload: Record<string, unknown> = {
+    uid: safeUid,
+    roomId: params.roomId,
+    displayName: safeName,
+    grantedByUid: params.actorUid,
+    createdAt: serverTimestamp(),
+  };
+  if (params.target.photoURL && !params.target.photoURL.startsWith('data:')) {
+    payload.photoURL = clampStr(params.target.photoURL, 400);
+  }
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'rooms', params.roomId, 'roomAdmins', safeUid), payload);
+    await batch.commit();
+    return {
+      uid: safeUid,
+      roomId: params.roomId,
+      displayName: safeName,
+      photoURL: typeof payload.photoURL === 'string' ? payload.photoURL : undefined,
+      grantedByUid: params.actorUid,
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `rooms/${params.roomId}/roomAdmins/${safeUid}`);
+  }
+}
+
+export async function revokeRoomAdmin(roomId: string, targetUid: string): Promise<void> {
+  const safeUid = targetUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  try {
+    await deleteDoc(doc(db, 'rooms', roomId, 'roomAdmins', safeUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `rooms/${roomId}/roomAdmins/${safeUid}`);
+  }
+}
+
+export async function updateRoomDetails(
+  roomId: string,
+  updates: { title?: string; coverKey?: RoomCoverKey },
+): Promise<void> {
+  try {
+    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.title && updates.title.trim().length >= 2) {
+      payload.title = clampStr(updates.title, 60);
+    }
+    if (updates.coverKey) {
+      payload.coverKey = updates.coverKey;
+    }
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'rooms', roomId), payload);
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomId}`);
+  }
+}
+
+export async function sendGiftInRoom(params: {
+  sender: UserAccount;
+  room: VoiceRoom;
+  gift: GiftDefinition;
+  quantity: number;
+  recipientUid: string;
+  recipientName: string;
+}): Promise<{
+  newCoins: number;
+  newCharm: number;
+  newLevel: number;
+  newGiftsSent: number;
+  luck: LuckyGiftOutcome;
+  giftRecord: GiftRecord;
+  tx: WalletTransaction;
+  message: RoomMessage;
+}> {
+  const qty = Math.max(1, Math.min(10, Math.floor(params.quantity)));
+  const coinCost = params.gift.coinCost * qty;
+  // Strictly enforce 5:1 ratio (500 coins = 100 charm, 4000 coins = 800 charm)
+  const charmAwarded = Math.max(1, Math.floor(coinCost / 5));
+
+  const senderRef = doc(db, 'users', params.sender.uid);
+  const senderSnap = await getDoc(senderRef);
+  const serverCoins = senderSnap.exists()
+    ? Number((senderSnap.data() as Record<string, unknown>).coins ?? params.sender.coins)
+    : params.sender.coins;
+
+  if (serverCoins < coinCost) {
+    throw new Error('Insufficient coins');
+  }
+
+  let newCoins = serverCoins - coinCost;
+  const newCharm = params.sender.charmPoints + charmAwarded;
+  const newLevel = getCharmLevel(newCharm);
+  const newGiftsSent = params.sender.giftsSentCount + qty;
+
+  const giftId = makeSafeId('gift');
+  const txId = makeSafeId('tx');
+  const msgId = makeSafeId('gmsg');
+  const safeRecipientUid =
+    params.recipientUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || params.sender.uid;
+  const safeRecipientName = clampStr(params.recipientName || 'Stage Spotlight', 50);
+
+  const luck = rollReceiverLuckyGift(coinCost);
+  const msgText = luck.triggered
+    ? `Sent ${params.gift.name}${qty > 1 ? ` x${qty}` : ''} to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm · Lucky ${luck.shortLabel}: +${luck.rewardCoins.toLocaleString()} Coins!)`
+    : `Sent ${params.gift.name}${qty > 1 ? ` x${qty}` : ''} to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm)`;
+
+  const giftDocPayload: Record<string, unknown> = {
+    giftId,
+    senderUid: params.sender.uid,
+    senderName: clampStr(params.sender.displayName, 50),
+    recipientUid: safeRecipientUid,
+    recipientName: safeRecipientName,
+    roomId: params.room.roomId,
+    giftTypeId: clampStr(params.gift.id, 40),
+    giftName: clampStr(params.gift.name, 50),
+    quantity: qty,
+    coinCost,
+    charmAwarded,
+    receiverLuckPct: luck.pct,
+    receiverRewardCoins: luck.rewardCoins,
+    createdAt: serverTimestamp(),
+  };
+  if (luck.rewardCoins > 0) {
+    giftDocPayload.rewardClaimed = false;
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(senderRef, {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'rooms', params.room.roomId), {
+      charmTotal: increment(charmAwarded),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'gifts', giftId), giftDocPayload);
+    batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
+      txId,
+      uid: params.sender.uid,
+      type: 'gift_sent',
+      title: clampStr(`${params.gift.name} x${qty} · ${params.room.title}`, 80),
+      coinDelta: -coinCost,
+      charmDelta: charmAwarded,
+      createdAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'rooms', params.room.roomId, 'messages', msgId), {
+      messageId: msgId,
+      roomId: params.room.roomId,
+      senderUid: params.sender.uid,
+      senderName: clampStr(params.sender.displayName, 50),
+      text: clampStr(msgText, 240),
+      kind: 'gift',
+      createdAt: serverTimestamp(),
+    });
+
+    if (safeRecipientUid !== params.sender.uid) {
+      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
+      const recSnap = await getDoc(recipientPubRef);
+      if (recSnap.exists()) {
+        batch.update(recipientPubRef, {
+          giftsReceivedCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+
+    const giftRecord: GiftRecord = {
+      giftId,
+      senderUid: params.sender.uid,
+      senderName: params.sender.displayName,
+      recipientUid: safeRecipientUid,
+      recipientName: safeRecipientName,
+      roomId: params.room.roomId,
+      giftTypeId: params.gift.id,
+      giftName: params.gift.name,
+      quantity: qty,
+      coinCost,
+      charmAwarded,
+      receiverLuckPct: luck.pct,
+      receiverRewardCoins: luck.rewardCoins,
+      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      createdAt: Date.now(),
+    };
+
+    if (luck.triggered && safeRecipientUid === params.sender.uid) {
+      const claimed = await claimLuckyGiftReward(params.sender.uid, giftRecord);
+      if (claimed.claimed && typeof claimed.newCoins === 'number') {
+        newCoins = claimed.newCoins;
+        giftRecord.rewardClaimed = true;
+        giftRecord.claimedAt = Date.now();
+      }
+    }
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      newGiftsSent,
+      luck,
+      giftRecord,
+      tx: {
+        txId,
+        uid: params.sender.uid,
+        type: 'gift_sent',
+        title: `${params.gift.name} x${qty} · ${params.room.title}`.slice(0, 80),
+        coinDelta: -coinCost,
+        charmDelta: charmAwarded,
+        createdAt: Date.now(),
+      },
+      message: {
+        id: msgId,
+        senderUid: params.sender.uid,
+        senderName: params.sender.displayName,
+        text: msgText,
+        kind: 'gift',
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `gifts/${giftId}`);
+  }
+}
+
+export async function sendFamilyCoinGift(params: {
+  sender: UserAccount;
+  giftId: string;
+  giftName: string;
+  quantity: number;
+  coinCost: number;
+  charmAwarded: number;
+  recipientUid: string;
+  recipientName: string;
+}): Promise<{
+  newCoins: number;
+  newCharm: number;
+  newLevel: number;
+  newGiftsSent: number;
+  luck: LuckyGiftOutcome;
+  giftRecord: GiftRecord;
+  tx: WalletTransaction;
+}> {
+  const qty = Math.max(1, Math.min(10, Math.floor(params.quantity)));
+  const coinCost = Math.max(1, Math.min(100000, Math.floor(params.coinCost)));
+  // Strictly enforce 5:1 ratio (500 coins = 100 charm, 4000 coins = 800 charm)
+  const charmAwarded = Math.max(1, Math.floor(coinCost / 5));
+
+  const senderRef = doc(db, 'users', params.sender.uid);
+  const senderSnap = await getDoc(senderRef);
+  const serverCoins = senderSnap.exists()
+    ? Number((senderSnap.data() as Record<string, unknown>).coins ?? params.sender.coins)
+    : params.sender.coins;
+
+  if (serverCoins < coinCost) {
+    throw new Error(`Need ${coinCost.toLocaleString()} Lio Coin to send gift.`);
+  }
+
+  let newCoins = serverCoins - coinCost;
+  const newCharm = params.sender.charmPoints + charmAwarded;
+  const newLevel = getCharmLevel(newCharm);
+  const newGiftsSent = params.sender.giftsSentCount + qty;
+
+  const giftId = makeSafeId('fgift');
+  const txId = makeSafeId('ftx');
+  const safeRecipientUid =
+    params.recipientUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || params.sender.uid;
+  const safeRecipientName = clampStr(params.recipientName || 'Family Member', 50) || 'Family Member';
+  const luck = rollReceiverLuckyGift(coinCost);
+
+  const giftDocPayload: Record<string, unknown> = {
+    giftId,
+    senderUid: params.sender.uid,
+    senderName: clampStr(params.sender.displayName, 50),
+    recipientUid: safeRecipientUid,
+    recipientName: safeRecipientName,
+    roomId: 'family_chat',
+    giftTypeId: clampStr(params.giftId, 40) || 'family_gift',
+    giftName: clampStr(params.giftName, 50) || 'Family Gift',
+    quantity: qty,
+    coinCost,
+    charmAwarded,
+    receiverLuckPct: luck.pct,
+    receiverRewardCoins: luck.rewardCoins,
+    createdAt: serverTimestamp(),
+  };
+  if (luck.rewardCoins > 0) {
+    giftDocPayload.rewardClaimed = false;
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(senderRef, {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'gifts', giftId), giftDocPayload);
+    batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
+      txId,
+      uid: params.sender.uid,
+      type: 'gift_sent',
+      title: clampStr(`Family Gift: ${params.giftName} x${qty}`, 80),
+      coinDelta: -coinCost,
+      charmDelta: charmAwarded,
+      createdAt: serverTimestamp(),
+    });
+
+    if (safeRecipientUid !== params.sender.uid) {
+      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
+      const recSnap = await getDoc(recipientPubRef);
+      if (recSnap.exists()) {
+        batch.update(recipientPubRef, {
+          giftsReceivedCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+
+    const giftRecord: GiftRecord = {
+      giftId,
+      senderUid: params.sender.uid,
+      senderName: params.sender.displayName,
+      recipientUid: safeRecipientUid,
+      recipientName: safeRecipientName,
+      roomId: 'family_chat',
+      giftTypeId: params.giftId,
+      giftName: params.giftName,
+      quantity: qty,
+      coinCost,
+      charmAwarded,
+      receiverLuckPct: luck.pct,
+      receiverRewardCoins: luck.rewardCoins,
+      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      createdAt: Date.now(),
+    };
+
+    if (luck.triggered && safeRecipientUid === params.sender.uid) {
+      const claimed = await claimLuckyGiftReward(params.sender.uid, giftRecord);
+      if (claimed.claimed && typeof claimed.newCoins === 'number') {
+        newCoins = claimed.newCoins;
+        giftRecord.rewardClaimed = true;
+        giftRecord.claimedAt = Date.now();
+      }
+    }
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      newGiftsSent,
+      luck,
+      giftRecord,
+      tx: {
+        txId,
+        uid: params.sender.uid,
+        type: 'gift_sent',
+        title: `Family Gift: ${params.giftName} x${qty}`.slice(0, 80),
+        coinDelta: -coinCost,
+        charmDelta: charmAwarded,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `gifts/${giftId}`);
+  }
+}
+
+let luckyClaimChain: Promise<unknown> = Promise.resolve();
+
+export function claimLuckyGiftReward(
+  uid: string,
+  gift: GiftRecord,
+): Promise<{
+  claimed: boolean;
+  newCoins?: number;
+  rewardCoins?: number;
+  luckPct?: number;
+  tx?: WalletTransaction;
+}> {
+  const task = luckyClaimChain.then(async () => {
+    const safeGiftId = gift.giftId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72);
+    if (!safeGiftId) return { claimed: false };
+
+    const giftRef = doc(db, 'gifts', safeGiftId);
+    const userRef = doc(db, 'users', uid);
+
+    try {
+      const [giftSnap, userSnap] = await Promise.all([getDoc(giftRef), getDoc(userRef)]);
+      if (!giftSnap.exists() || !userSnap.exists()) return { claimed: false };
+
+      const gData = giftSnap.data() as Record<string, unknown>;
+      const uData = userSnap.data() as Record<string, unknown>;
+      const rewardCoins = Number(gData.receiverRewardCoins || 0);
+      const luckPct = Number(gData.receiverLuckPct || 0);
+
+      if (
+        String(gData.recipientUid || '') !== uid ||
+        gData.rewardClaimed !== false ||
+        rewardCoins <= 0
+      ) {
+        return { claimed: false };
+      }
+
+      const currentCoins = Number(uData.coins || 0);
+      const newCoins = Math.min(50000000, currentCoins + rewardCoins);
+      const txId = `luck_${safeGiftId}`.slice(0, 80);
+      const luckLabel = luckPct >= 200 ? 'Double 200%' : `${luckPct}% Luck`;
+      const txTitle = clampStr(
+        `Lucky Gift (${luckLabel}): ${String(gData.giftName || gift.giftName)} from ${String(gData.senderName || gift.senderName)}`,
+        80,
+      );
+
+      const batch = writeBatch(db);
+      batch.update(giftRef, {
+        rewardClaimed: true,
+        claimedAt: serverTimestamp(),
+      });
+      batch.update(userRef, {
+        coins: newCoins,
+        lastLuckyGiftId: safeGiftId,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', uid, 'transactions', txId), {
+        txId,
+        uid,
+        type: 'gift_lucky',
+        title: txTitle,
+        coinDelta: rewardCoins,
+        charmDelta: 0,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+
+      return {
+        claimed: true,
+        newCoins,
+        rewardCoins,
+        luckPct,
+        tx: {
+          txId,
+          uid,
+          type: 'gift_lucky' as const,
+          title: txTitle,
+          coinDelta: rewardCoins,
+          charmDelta: 0,
+          createdAt: Date.now(),
+        },
+      };
+    } catch {
+      return { claimed: false };
+    }
+  });
+
+  luckyClaimChain = task.catch(() => undefined);
+  return task;
+}
+
+export function subscribeToIncomingGifts(
+  uid: string,
+  onData: (gifts: GiftRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'gifts'), where('recipientUid', '==', uid), limit(40));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (error) => {
+      console.warn('Incoming gifts sync paused:', error.message);
+    },
+  );
+}
+
+export async function sendPackageGiftInRoom(params: {
+  sender: UserAccount;
+  room: VoiceRoom;
+  itemName: string;
+  charmValue: number;
+  quantity: number;
+  recipientUid: string;
+  recipientName: string;
+}): Promise<{
+  newCharm: number;
+  newLevel: number;
+  newGiftsSent: number;
+  charmAwarded: number;
+  giftId: string;
+  tx: WalletTransaction;
+  message: RoomMessage;
+}> {
+  const qty = Math.max(1, Math.min(99, Math.floor(params.quantity)));
+  const charmAwarded = Math.min(250000, Math.max(1, params.charmValue * qty));
+  const newCharm = params.sender.charmPoints + charmAwarded;
+  const newLevel = getCharmLevel(newCharm);
+  const newGiftsSent = params.sender.giftsSentCount + qty;
+
+  const giftId = makeSafeId('pkggift');
+  const txId = makeSafeId('pkgtx');
+  const msgId = makeSafeId('msg');
+  const safeRecipientName = clampStr(params.recipientName || 'Speaker', 50);
+  const safeRecipientUid =
+    params.recipientUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || params.sender.uid;
+  const msgText = `Sent ${params.itemName} ×${qty} (Package) to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm)`;
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', params.sender.uid), {
+      coins: params.sender.coins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'rooms', params.room.roomId), {
+      charmTotal: increment(charmAwarded),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
+      txId,
+      uid: params.sender.uid,
+      type: 'game_win',
+      title: clampStr(`Package Gift: ${params.itemName} x${qty} · ${params.room.title}`, 80),
+      coinDelta: 0,
+      charmDelta: charmAwarded,
+      createdAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'rooms', params.room.roomId, 'messages', msgId), {
+      messageId: msgId,
+      roomId: params.room.roomId,
+      senderUid: params.sender.uid,
+      senderName: clampStr(params.sender.displayName, 50),
+      text: clampStr(msgText, 240),
+      kind: 'gift',
+      createdAt: serverTimestamp(),
+    });
+
+    if (safeRecipientUid !== params.sender.uid) {
+      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
+      const recSnap = await getDoc(recipientPubRef);
+      if (recSnap.exists()) {
+        batch.update(recipientPubRef, {
+          giftsReceivedCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+
+    return {
+      newCharm,
+      newLevel,
+      newGiftsSent,
+      charmAwarded,
+      giftId,
+      tx: {
+        txId,
+        uid: params.sender.uid,
+        type: 'game_win',
+        title: `Package Gift: ${params.itemName} x${qty} · ${params.room.title}`.slice(0, 80),
+        coinDelta: 0,
+        charmDelta: charmAwarded,
+        createdAt: Date.now(),
+      },
+      message: {
+        id: msgId,
+        senderUid: params.sender.uid,
+        senderName: params.sender.displayName,
+        text: msgText,
+        kind: 'gift',
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `rooms/${params.room.roomId}`);
+  }
+}
+
+export async function processDemoTopUp(
+  user: UserAccount,
+  pack: TopUpPack,
+  paymentMethod: string,
+): Promise<{ newCoins: number; newTotalTopUp: number; tx: WalletTransaction }> {
+  const totalAdded = pack.coins + pack.bonusCoins;
+  const newCoins = user.coins + totalAdded;
+  const newTotalTopUp = user.totalTopUpCoins + totalAdded;
+  const txId = makeSafeId('topup');
+  const safeMethod = clampStr(paymentMethod, 30);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', user.uid), {
+      coins: newCoins,
+      totalTopUpCoins: newTotalTopUp,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', user.uid, 'transactions', txId), {
+      txId,
+      uid: user.uid,
+      type: 'topup',
+      title: clampStr(`Top-Up: ${pack.label} (+${totalAdded.toLocaleString()} coins)`, 80),
+      coinDelta: totalAdded,
+      charmDelta: 0,
+      amountInr: pack.priceInr,
+      paymentMethod: safeMethod,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      newCoins,
+      newTotalTopUp,
+      tx: {
+        txId,
+        uid: user.uid,
+        type: 'topup',
+        title: `Top-Up: ${pack.label} (+${totalAdded.toLocaleString()} coins)`,
+        coinDelta: totalAdded,
+        charmDelta: 0,
+        amountInr: pack.priceInr,
+        paymentMethod: safeMethod,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}/transactions/${txId}`);
+  }
+}
+
+export async function recordGameOutcome(params: {
+  user: UserAccount;
+  title: string;
+  coinDelta: number;
+  charmDelta: number;
+  type: 'game_win' | 'game_bet' | 'free_spin';
+  markFreeSpin?: boolean;
+}): Promise<{ newCoins: number; newCharm: number; newLevel: number; tx: WalletTransaction }> {
+  const newCoins = Math.max(0, params.user.coins + params.coinDelta);
+  const newCharm = Math.max(0, params.user.charmPoints + params.charmDelta);
+  const newLevel = getCharmLevel(newCharm);
+  const txId = makeSafeId('game');
+
+  const userUpdate: Record<string, unknown> = {
+    coins: newCoins,
+    charmPoints: newCharm,
+    charmLevel: newLevel,
+    updatedAt: serverTimestamp(),
+  };
+  if (params.markFreeSpin) {
+    userUpdate.lastFreeSpinAt = serverTimestamp();
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', params.user.uid), userUpdate);
+    if (params.charmDelta > 0) {
+      batch.update(doc(db, 'publicProfiles', params.user.uid), {
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'users', params.user.uid, 'transactions', txId), {
+      txId,
+      uid: params.user.uid,
+      type: params.type,
+      title: clampStr(params.title, 80),
+      coinDelta: params.coinDelta,
+      charmDelta: params.charmDelta,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      tx: {
+        txId,
+        uid: params.user.uid,
+        type: params.type,
+        title: clampStr(params.title, 80),
+        coinDelta: params.coinDelta,
+        charmDelta: params.charmDelta,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${params.user.uid}/transactions/${txId}`);
+  }
+}
+
+export async function purchaseShopItemWithLioCoin(
+  user: UserAccount,
+  itemTitle: string,
+  price: number,
+  bonusCharm = 0,
+): Promise<{ newCoins: number; newCharm: number; newLevel: number; tx: WalletTransaction }> {
+  if (user.coins < price) {
+    throw new Error(`Need ${price.toLocaleString()} Lio Coin to buy this item.`);
+  }
+  const newCoins = Math.max(0, user.coins - price);
+  const newCharm = user.charmPoints + bonusCharm;
+  const newLevel = getCharmLevel(newCharm);
+  const txId = makeSafeId('shop');
+  const title = clampStr(`Shop: ${itemTitle}`, 80);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', user.uid), {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      updatedAt: serverTimestamp(),
+    });
+    if (bonusCharm > 0) {
+      batch.update(doc(db, 'publicProfiles', user.uid), {
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'users', user.uid, 'transactions', txId), {
+      txId,
+      uid: user.uid,
+      type: 'gift_sent',
+      title,
+      coinDelta: -price,
+      charmDelta: bonusCharm,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      tx: {
+        txId,
+        uid: user.uid,
+        type: 'gift_sent',
+        title,
+        coinDelta: -price,
+        charmDelta: bonusCharm,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}/transactions/${txId}`);
+  }
+}
+
+export async function claimDailyCheckIn(
+  user: UserAccount,
+): Promise<{ newCoins: number; newCharm: number; newLevel: number; tx: WalletTransaction }> {
+  const rewardCoins = 120;
+  const rewardCharm = 30;
+  const newCoins = user.coins + rewardCoins;
+  const newCharm = user.charmPoints + rewardCharm;
+  const newLevel = getCharmLevel(newCharm);
+  const txId = makeSafeId('daily');
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', user.uid), {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      lastDailyClaimAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', user.uid), {
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', user.uid, 'transactions', txId), {
+      txId,
+      uid: user.uid,
+      type: 'daily_bonus',
+      title: 'Daily Check-In Bonus',
+      coinDelta: rewardCoins,
+      charmDelta: rewardCharm,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      tx: {
+        txId,
+        uid: user.uid,
+        type: 'daily_bonus',
+        title: 'Daily Check-In Bonus',
+        coinDelta: rewardCoins,
+        charmDelta: rewardCharm,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
+  }
+}
+
+export async function fetchCharmLeaderboard(): Promise<PublicProfile[]> {
+  try {
+    const q = query(
+      collection(db, 'publicProfiles'),
+      where('charmPoints', '>=', 0),
+      orderBy('charmPoints', 'desc'),
+      limit(25),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapPublicProfile(d.data() as Record<string, unknown>));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'publicProfiles');
+  }
+}
+
+export async function fetchUserTransactions(uid: string): Promise<WalletTransaction[]> {
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'transactions'),
+      where('uid', '==', uid),
+      limit(50),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          txId: String(data.txId || d.id),
+          uid: String(data.uid || uid),
+          type: (data.type as WalletTransaction['type']) || 'topup',
+          title: String(data.title || 'Transaction'),
+          coinDelta: Number(data.coinDelta || 0),
+          charmDelta: Number(data.charmDelta || 0),
+          amountInr: typeof data.amountInr === 'number' ? data.amountInr : undefined,
+          paymentMethod: typeof data.paymentMethod === 'string' ? data.paymentMethod : undefined,
+          createdAt: tsToMs(data.createdAt) || Date.now(),
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, `users/${uid}/transactions`);
+  }
+}
+
+export async function fetchUserGiftsSent(uid: string): Promise<GiftRecord[]> {
+  try {
+    const q = query(collection(db, 'gifts'), where('senderUid', '==', uid), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'gifts');
+  }
+}
+
+export async function fetchUserGiftsReceived(uid: string): Promise<GiftRecord[]> {
+  try {
+    const q = query(collection(db, 'gifts'), where('recipientUid', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    console.warn('Could not load received gifts:', error);
+    return [];
+  }
+}
+
+export const SUPER_ADMIN_EMAIL = 'manishroy11210@gmail.com';
+
+export function isSuperAdminUser(user: User | null): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase(),
+  );
+}
+
+export async function checkIsAdminUser(user: User | null): Promise<{
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+}> {
+  if (!user) return { isAdmin: false, isSuperAdmin: false };
+  if (isSuperAdminUser(user)) {
+    return { isAdmin: true, isSuperAdmin: true };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return { isAdmin: snap.exists(), isSuperAdmin: false };
+  } catch {
+    return { isAdmin: false, isSuperAdmin: false };
+  }
+}
+
+export async function fetchAllPlayersAdmin(): Promise<UserAccount[]> {
+  try {
+    const q = query(collection(db, 'users'), where('uid', '!=', ''), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapUserDoc(d.data() as Record<string, unknown>))
+      .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+}
+
+export async function fetchAllAdmins(): Promise<AdminMember[]> {
+  try {
+    const q = query(collection(db, 'admins'), where('uid', '!=', ''), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        uid: String(data.uid || d.id),
+        displayName: String(data.displayName || 'Admin'),
+        email: typeof data.email === 'string' ? data.email : undefined,
+        addedByUid: String(data.addedByUid || ''),
+        addedByEmail: typeof data.addedByEmail === 'string' ? data.addedByEmail : undefined,
+        createdAt: tsToMs(data.createdAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'admins');
+  }
+}
+
+export async function grantAdminAccess(params: {
+  actor: UserAccount;
+  target: { uid: string; displayName: string; email?: string };
+}): Promise<AdminMember> {
+  const safeUid = params.target.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const safeName = clampStr(params.target.displayName || 'Admin', 50);
+  const payload: Record<string, unknown> = {
+    uid: safeUid,
+    displayName: safeName,
+    addedByUid: params.actor.uid,
+    createdAt: serverTimestamp(),
+  };
+  if (params.target.email) payload.email = clampStr(params.target.email, 160);
+  if (params.actor.email) payload.addedByEmail = clampStr(params.actor.email, 160);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admins', safeUid), payload);
+    await batch.commit();
+    return {
+      uid: safeUid,
+      displayName: safeName,
+      email: params.target.email,
+      addedByUid: params.actor.uid,
+      addedByEmail: params.actor.email,
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `admins/${safeUid}`);
+  }
+}
+
+export async function revokeAdminAccess(targetUid: string): Promise<void> {
+  const safeUid = targetUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  try {
+    await deleteDoc(doc(db, 'admins', safeUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `admins/${safeUid}`);
+  }
+}
+
+export async function adminAdjustPlayer(params: {
+  target: UserAccount;
+  mode?: 'delta' | 'exact';
+  coinDelta: number;
+  charmDelta: number;
+  exactCoins?: number;
+  exactCharm?: number;
+  exactCharmLevel?: number;
+  exactGiftsSent?: number;
+  exactGiftsReceived?: number;
+  banned?: boolean;
+  reason: string;
+}): Promise<{
+  newCoins: number;
+  newCharm: number;
+  newLevel: number;
+  newGiftsSent: number;
+  newGiftsReceived: number;
+  banned: boolean;
+}> {
+  const isExact = params.mode === 'exact';
+  const newCoins = Math.max(
+    0,
+    Math.min(
+      500000000,
+      isExact && typeof params.exactCoins === 'number'
+        ? Math.floor(params.exactCoins)
+        : params.target.coins + Math.floor(params.coinDelta),
+    ),
+  );
+  const newCharm = Math.max(
+    0,
+    Math.min(
+      100000000,
+      isExact && typeof params.exactCharm === 'number'
+        ? Math.floor(params.exactCharm)
+        : params.target.charmPoints + Math.floor(params.charmDelta),
+    ),
+  );
+  const computedLevel = getCharmLevel(newCharm);
+  const newLevel =
+    typeof params.exactCharmLevel === 'number' && params.exactCharmLevel >= 1
+      ? Math.max(1, Math.min(100, Math.floor(params.exactCharmLevel)))
+      : computedLevel;
+  const newGiftsSent =
+    typeof params.exactGiftsSent === 'number'
+      ? Math.max(0, Math.min(10000000, Math.floor(params.exactGiftsSent)))
+      : params.target.giftsSentCount;
+  const newGiftsReceived =
+    typeof params.exactGiftsReceived === 'number'
+      ? Math.max(0, Math.min(10000000, Math.floor(params.exactGiftsReceived)))
+      : params.target.giftsReceivedCount;
+  const nextBanned = params.banned !== undefined ? params.banned : Boolean(params.target.banned);
+
+  const coinDiff = Math.max(-1000000, Math.min(1000000, newCoins - params.target.coins));
+  const charmDiff = Math.max(-1000000, Math.min(1000000, newCharm - params.target.charmPoints));
+  const txId = makeSafeId('adm');
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', params.target.uid), {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      giftsReceivedCount: newGiftsReceived,
+      banned: nextBanned,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', params.target.uid), {
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      giftsReceivedCount: newGiftsReceived,
+      banned: nextBanned,
+      updatedAt: serverTimestamp(),
+    });
+    if (coinDiff !== 0 || charmDiff !== 0) {
+      batch.set(doc(db, 'users', params.target.uid, 'transactions', txId), {
+        txId,
+        uid: params.target.uid,
+        type: 'admin_adjust',
+        title: clampStr(params.reason || 'Admin balance adjustment', 80),
+        coinDelta: coinDiff,
+        charmDelta: charmDiff,
+        createdAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      newGiftsSent,
+      newGiftsReceived,
+      banned: nextBanned,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${params.target.uid}`);
+  }
+}
+
+export async function fetchAllRoomsAdmin(): Promise<VoiceRoom[]> {
+  try {
+    const q = query(
+      collection(db, 'rooms'),
+      where('status', 'in', ['active', 'closed']),
+      limit(60),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapRoom(d.data() as Record<string, unknown>))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'rooms');
+  }
+}
+
+export async function adminUpdateRoom(
+  roomId: string,
+  updates: { status?: 'active' | 'closed'; charmTotal?: number; isOwnerPinned?: boolean },
+): Promise<void> {
+  try {
+    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.status) payload.status = updates.status;
+    if (typeof updates.charmTotal === 'number') {
+      payload.charmTotal = Math.max(0, Math.min(1000000000, Math.floor(updates.charmTotal)));
+    }
+    if (typeof updates.isOwnerPinned === 'boolean') {
+      payload.isOwnerPinned = updates.isOwnerPinned;
+    }
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'rooms', roomId), payload);
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomId}`);
+  }
+}
+
+export async function fetchAllGiftsAdmin(): Promise<GiftRecord[]> {
+  try {
+    const q = query(collection(db, 'gifts'), where('coinCost', '>=', 0), limit(60));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'gifts');
+  }
+}
+
+export async function submitSupportTicket(
+  user: UserAccount,
+  message: string,
+): Promise<SupportTicket> {
+  const ticketId = makeSafeId('ticket');
+  const safeMessage = clampStr(message, 300);
+  const payload: Record<string, unknown> = {
+    ticketId,
+    uid: user.uid,
+    displayName: clampStr(user.displayName, 50),
+    message: safeMessage,
+    status: 'pending',
+    createdAt: serverTimestamp(),
+  };
+  if (user.email) payload.email = clampStr(user.email, 160);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'supportTickets', ticketId), payload);
+    await batch.commit();
+    return {
+      ticketId,
+      uid: user.uid,
+      displayName: user.displayName,
+      email: user.email,
+      message: safeMessage,
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `supportTickets/${ticketId}`);
+  }
+}
+
+export async function fetchAllSupportTickets(): Promise<SupportTicket[]> {
+  try {
+    const q = query(collection(db, 'supportTickets'), limit(80));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          ticketId: String(data.ticketId || d.id),
+          uid: String(data.uid || ''),
+          displayName: String(data.displayName || 'Member'),
+          email: typeof data.email === 'string' ? data.email : undefined,
+          message: String(data.message || ''),
+          status: (data.status as 'pending' | 'resolved') || 'pending',
+          createdAt: tsToMs(data.createdAt) || Date.now(),
+          adminReply: typeof data.adminReply === 'string' ? data.adminReply : undefined,
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'supportTickets');
+  }
+}
+
+export async function resolveSupportTicket(
+  ticketId: string,
+  adminReply?: string,
+): Promise<void> {
+  try {
+    const payload: Record<string, unknown> = {
+      status: 'resolved',
+      updatedAt: serverTimestamp(),
+    };
+    if (adminReply) payload.adminReply = clampStr(adminReply, 200);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'supportTickets', ticketId), payload);
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `supportTickets/${ticketId}`);
+  }
+}
+
+// One-time idempotent +50,000 Lio Coin grant for Super Admin Owner (manishroy11210@gmail.com)
+export async function ensureOwnerBonus50k(
+  fbUser: User,
+  account: UserAccount,
+): Promise<{ credited: boolean; newCoins: number }> {
+  if (!isSuperAdminUser(fbUser)) {
+    return { credited: false, newCoins: account.coins };
+  }
+  const txId = 'owner_bonus_50k';
+  const txRef = doc(db, 'users', fbUser.uid, 'transactions', txId);
+  try {
+    const snap = await getDoc(txRef);
+    if (snap.exists()) {
+      return { credited: false, newCoins: account.coins };
+    }
+    const newCoins = Math.min(500000000, account.coins + 50000);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', fbUser.uid), {
+      coins: newCoins,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(txRef, {
+      txId,
+      uid: fbUser.uid,
+      type: 'admin_adjust',
+      title: 'Owner Bonus (+50,000 Lio Coin)',
+      coinDelta: 50000,
+      charmDelta: 0,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { credited: true, newCoins };
+  } catch {
+    return { credited: false, newCoins: account.coins };
+  }
+}
+
+// One-time idempotent +50,000,000 Lio Coin (50M) grant for Super Admin Owner (manishroy11210@gmail.com)
+export async function ensureOwnerBonus50m(
+  fbUser: User,
+  account: UserAccount,
+): Promise<{ credited: boolean; newCoins: number }> {
+  if (!isSuperAdminUser(fbUser)) {
+    return { credited: false, newCoins: account.coins };
+  }
+  const txId = 'owner_bonus_50m';
+  const txRef = doc(db, 'users', fbUser.uid, 'transactions', txId);
+  try {
+    const snap = await getDoc(txRef);
+    if (snap.exists()) {
+      return { credited: false, newCoins: account.coins };
+    }
+    const newCoins = Math.min(500000000, account.coins + 50000000);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', fbUser.uid), {
+      coins: newCoins,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(txRef, {
+      txId,
+      uid: fbUser.uid,
+      type: 'admin_adjust',
+      title: 'Super Admin Owner Special Grant (+50,000,000 Lio Coin)',
+      coinDelta: 50000000,
+      charmDelta: 0,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { credited: true, newCoins };
+  } catch (err) {
+    console.warn('Could not grant 50M owner bonus:', err);
+    return { credited: false, newCoins: account.coins };
+  }
+}
+
+// Welcome 50,000 Lio Coin Red Packet from Lio Bhai (Official)
+export async function claimWelcomeRedPacket50k(
+  uid: string,
+  currentCoins: number,
+): Promise<{ success: boolean; newCoins: number; tx?: WalletTransaction }> {
+  const txId = 'welcome_redpacket_50k';
+  const txRef = doc(db, 'users', uid, 'transactions', txId);
+  try {
+    const snap = await getDoc(txRef);
+    if (snap.exists()) {
+      return { success: false, newCoins: currentCoins };
+    }
+    const rewardCoins = 50000;
+    const newCoins = Math.min(500000000, currentCoins + rewardCoins);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', uid), {
+      coins: newCoins,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(txRef, {
+      txId,
+      uid,
+      type: 'daily_bonus',
+      title: '🧧 Lio Bhai Official Welcome Red Packet (+50,000 Coins)',
+      coinDelta: rewardCoins,
+      charmDelta: 0,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return {
+      success: true,
+      newCoins,
+      tx: {
+        txId,
+        uid,
+        type: 'daily_bonus',
+        title: '🧧 Lio Bhai Official Welcome Red Packet (+50,000 Coins)',
+        coinDelta: rewardCoins,
+        charmDelta: 0,
+        createdAt: Date.now(),
+      },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function isWelcomeRedPacketClaimed(uid: string): Promise<boolean> {
+  try {
+    const txRef = doc(db, 'users', uid, 'transactions', 'welcome_redpacket_50k');
+    const snap = await getDoc(txRef);
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+function mapPublicFamily(data: Record<string, unknown>): PublicFamily {
+  return {
+    familyId: String(data.familyId || '01'),
+    name: String(data.name || 'Family'),
+    tag: String(data.tag || 'LIO'),
+    leaderUid: String(data.leaderUid || ''),
+    leaderName: String(data.leaderName || 'Leader'),
+    level: Number(data.level || 1),
+    activeness: Number(data.activeness || 0),
+    weeklyActiveness: Number(data.weeklyActiveness ?? data.activeness ?? 0),
+    growthPoints: Number(data.growthPoints || 0),
+    treasuryCoins: Number(data.treasuryCoins || 0),
+    familyCoins: Number(data.familyCoins || 0),
+    barrier: Number(data.barrier || 0),
+    crestColorFrom: String(data.crestColorFrom || '#38BDF8'),
+    crestColorTo: String(data.crestColorTo || '#1D4ED8'),
+    iconUrl: typeof data.iconUrl === 'string' ? data.iconUrl : undefined,
+    weeklyRankOverride: typeof data.weeklyRankOverride === 'number' ? data.weeklyRankOverride : undefined,
+    updatedAt: tsToMs(data.updatedAt),
+  };
+}
+
+export async function syncFamilyToFirestore(
+  user: UserAccount,
+  fam: FamilyState,
+): Promise<void> {
+  if (!fam.joined) return;
+  const familyId = (fam.familyId && !/^O\d+$/.test(fam.familyId) ? fam.familyId : '01')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40) || '01';
+  const ref = doc(db, 'families', familyId);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (existingData.leaderUid && existingData.leaderUid !== user.uid) {
+        return;
+      }
+    }
+    const payload: Record<string, unknown> = {
+      familyId,
+      name: clampStr(fam.name || 'Family', 40) || 'Family',
+      tag: clampStr(fam.tag || 'LIO', 8) || 'LIO',
+      leaderUid: user.uid,
+      leaderName: clampStr(user.displayName || 'Leader', 50) || 'Leader',
+      level: Math.max(1, Math.min(12, Math.floor(fam.level || 1))),
+      activeness: Math.max(0, Math.min(100000000, Math.floor(fam.activeness || 0))),
+      weeklyActiveness: Math.max(
+        0,
+        Math.min(100000000, Math.floor(fam.weeklyActiveness ?? fam.activeness ?? 0)),
+      ),
+      growthPoints: Math.max(0, Math.min(100000000, Math.floor(fam.growthPoints || 0))),
+      treasuryCoins: Math.max(0, Math.min(100000000, Math.floor(fam.treasuryCoins || 0))),
+      familyCoins: Math.max(0, Math.min(100000000, Math.floor(fam.familyCoins || 0))),
+      barrier: Math.max(0, Math.min(100000, Math.floor(fam.barrier ?? 10))),
+      crestColorFrom: clampStr(fam.crestColorFrom || '#38BDF8', 20) || '#38BDF8',
+      crestColorTo: clampStr(fam.crestColorTo || '#1D4ED8', 20) || '#1D4ED8',
+      updatedAt: serverTimestamp(),
+    };
+    if (fam.iconUrl && fam.iconUrl.length <= 400 && !fam.iconUrl.startsWith('data:')) {
+      payload.iconUrl = fam.iconUrl;
+    }
+    const batch = writeBatch(db);
+    batch.set(ref, payload, { merge: true });
+    await batch.commit();
+  } catch {
+    // Non-blocking sync
+  }
+}
+
+export async function stealFromFamilyInFirestore(
+  targetFamilyId: string,
+  hasBarrier: boolean,
+  stolenAmt: number,
+): Promise<void> {
+  const safeId = targetFamilyId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  if (!safeId) return;
+  try {
+    const ref = doc(db, 'families', safeId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
+    const curBarrier = Number(data.barrier || 0);
+    const curFund = Number(data.treasuryCoins || 0);
+    const nextBarrier = hasBarrier ? Math.max(0, curBarrier - 1) : 0;
+    const clampedStolen = Math.max(0, Math.min(500, Math.floor(stolenAmt)));
+    const nextFund = hasBarrier ? curFund : Math.max(0, curFund - clampedStolen);
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      barrier: nextBarrier,
+      treasuryCoins: nextFund,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch {
+    // Non-blocking steal sync
+  }
+}
+
+export async function fetchAllFamiliesAdmin(): Promise<PublicFamily[]> {
+  try {
+    const q = query(collection(db, 'families'), where('level', '>=', 1), limit(60));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapPublicFamily(d.data() as Record<string, unknown>))
+      .sort((a, b) => b.weeklyActiveness - a.weeklyActiveness);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'families');
+  }
+}
+
+export async function adminUpdateFamily(
+  familyId: string,
+  updates: Partial<{
+    level: number;
+    activeness: number;
+    weeklyActiveness: number;
+    growthPoints: number;
+    treasuryCoins: number;
+    familyCoins: number;
+    barrier: number;
+    weeklyRankOverride: number;
+  }>,
+): Promise<void> {
+  try {
+    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (typeof updates.level === 'number') {
+      payload.level = Math.max(1, Math.min(12, Math.floor(updates.level)));
+    }
+    if (typeof updates.activeness === 'number') {
+      payload.activeness = Math.max(0, Math.min(100000000, Math.floor(updates.activeness)));
+    }
+    if (typeof updates.weeklyActiveness === 'number') {
+      payload.weeklyActiveness = Math.max(0, Math.min(100000000, Math.floor(updates.weeklyActiveness)));
+    }
+    if (typeof updates.growthPoints === 'number') {
+      payload.growthPoints = Math.max(0, Math.min(100000000, Math.floor(updates.growthPoints)));
+    }
+    if (typeof updates.treasuryCoins === 'number') {
+      payload.treasuryCoins = Math.max(0, Math.min(100000000, Math.floor(updates.treasuryCoins)));
+    }
+    if (typeof updates.familyCoins === 'number') {
+      payload.familyCoins = Math.max(0, Math.min(100000000, Math.floor(updates.familyCoins)));
+    }
+    if (typeof updates.barrier === 'number') {
+      payload.barrier = Math.max(0, Math.min(100000, Math.floor(updates.barrier)));
+    }
+    if (typeof updates.weeklyRankOverride === 'number') {
+      payload.weeklyRankOverride = Math.max(0, Math.min(10000, Math.floor(updates.weeklyRankOverride)));
+    }
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'families', familyId), payload);
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `families/${familyId}`);
+  }
+}
+
+export async function adminDeleteFamily(familyId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'families', familyId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `families/${familyId}`);
+  }
+}
+
+export async function publishLiveAppUpdate(
+  actorUid: string,
+  announcement?: string,
+): Promise<AppMeta> {
+  const nonce = Date.now();
+  const payload: Record<string, unknown> = {
+    configId: 'appMeta',
+    forceReloadNonce: nonce,
+    updatedByUid: actorUid,
+    updatedAt: serverTimestamp(),
+  };
+  if (announcement && announcement.trim()) {
+    payload.announcement = clampStr(announcement, 240);
+  }
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'systemConfig', 'appMeta'), payload, { merge: true });
+    await batch.commit();
+    return {
+      configId: 'appMeta',
+      forceReloadNonce: nonce,
+      announcement: announcement?.trim() ? clampStr(announcement, 240) : undefined,
+      updatedByUid: actorUid,
+      updatedAt: nonce,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'systemConfig/appMeta');
+  }
+}
+
+export function subscribeToUserAccount(
+  uid: string,
+  onData: (account: UserAccount) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (snap.exists()) {
+        onData(mapUserDoc(snap.data() as Record<string, unknown>));
+      }
+    },
+    (error) => {
+      console.warn('User live sync paused:', error.message);
+    },
+  );
+}
+
+export function subscribeToLeaderboard(
+  onData: (profiles: PublicProfile[]) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'publicProfiles'),
+    where('charmPoints', '>=', 0),
+    orderBy('charmPoints', 'desc'),
+    limit(25),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => mapPublicProfile(d.data() as Record<string, unknown>)));
+    },
+    (error) => {
+      console.warn('Leaderboard live sync paused:', error.message);
+    },
+  );
+}
+
+export function subscribeToActiveRooms(
+  onData: (rooms: VoiceRoom[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'rooms'), where('status', '==', 'active'), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapRoom(d.data() as Record<string, unknown>))
+        .sort((a, b) => (b.charmTotal || 0) - (a.charmTotal || 0));
+      onData(list);
+    },
+    (error) => {
+      console.warn('Rooms live sync paused:', error.message);
+    },
+  );
+}
+
+export function subscribeToFamilies(
+  onData: (families: PublicFamily[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'families'), where('level', '>=', 1), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapPublicFamily(d.data() as Record<string, unknown>))
+        .sort((a, b) => b.weeklyActiveness - a.weeklyActiveness);
+      onData(list);
+    },
+    (error) => {
+      console.warn('Families live sync paused:', error.message);
+    },
+  );
+}
+
+export function subscribeToAppMeta(
+  onData: (meta: AppMeta | null) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'systemConfig', 'appMeta'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      onData({
+        configId: String(data.configId || 'appMeta'),
+        forceReloadNonce: Number(data.forceReloadNonce || 0),
+        announcement: typeof data.announcement === 'string' ? data.announcement : undefined,
+        updatedByUid: typeof data.updatedByUid === 'string' ? data.updatedByUid : undefined,
+        updatedAt: tsToMs(data.updatedAt),
+      });
+    },
+    (error) => {
+      console.warn('AppMeta live sync paused:', error.message);
+    },
+  );
+}

@@ -1,0 +1,253 @@
+{
+  "entities": {
+    "AdminMember": {
+      "title": "Admin Member",
+      "description": "Trusted sub-admin record managed exclusively by the Super Admin owner.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "addedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "addedByEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "addedByUid", "createdAt"]
+    },
+    "UserAccount": {
+      "title": "User Account (Private)",
+      "description": "Private authenticated user wallet, email, check-in timestamps, moderation status, and balances.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "coins": { "type": "number" },
+        "charmPoints": { "type": "number" },
+        "charmLevel": { "type": "number" },
+        "totalTopUpCoins": { "type": "number" },
+        "giftsSentCount": { "type": "number" },
+        "giftsReceivedCount": { "type": "number" },
+        "banned": { "type": "boolean" },
+        "lastDailyClaimAt": { "type": "string", "format": "date-time" },
+        "lastFreeSpinAt": { "type": "string", "format": "date-time" },
+        "lastLuckyGiftId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "coins", "charmPoints", "charmLevel", "totalTopUpCoins", "giftsSentCount", "giftsReceivedCount", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "Public Profile",
+      "description": "Public charm leaderboard and voice room profile containing no PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "bio": { "type": "string", "maxLength": 140 },
+        "charmPoints": { "type": "number" },
+        "charmLevel": { "type": "number" },
+        "giftsSentCount": { "type": "number" },
+        "giftsReceivedCount": { "type": "number" },
+        "banned": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "bio", "charmPoints", "charmLevel", "giftsSentCount", "giftsReceivedCount", "updatedAt"]
+    },
+    "VoiceRoom": {
+      "title": "Voice Room",
+      "description": "Persistent social audio room metadata and cumulative room charm.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "category": { "type": "string", "enum": ["Music", "Shayari", "Games", "Chai & Chat", "Night Lounge"] },
+        "description": { "type": "string", "maxLength": 180 },
+        "coverKey": { "type": "string", "enum": ["lounge", "music", "courtyard", "games"] },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "hostPhoto": { "type": "string", "maxLength": 400 },
+        "charmTotal": { "type": "number" },
+        "seatCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "closed"] },
+        "isOwnerPinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "title", "category", "description", "coverKey", "hostUid", "hostName", "charmTotal", "seatCount", "status", "createdAt", "updatedAt"]
+    },
+    "RoomMessage": {
+      "title": "Room Message",
+      "description": "Chat message or gift event stored inside a voice room.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "kind": { "type": "string", "enum": ["chat", "gift", "game", "system"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "roomId", "senderUid", "senderName", "text", "kind", "createdAt"]
+    },
+    "GiftRecord": {
+      "title": "Gift Record",
+      "description": "Immutable ledger entry for gifts sent inside rooms or lounge.",
+      "type": "object",
+      "properties": {
+        "giftId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "giftTypeId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "giftName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "quantity": { "type": "number" },
+        "coinCost": { "type": "number" },
+        "charmAwarded": { "type": "number" },
+        "receiverLuckPct": { "type": "number" },
+        "receiverRewardCoins": { "type": "number" },
+        "rewardClaimed": { "type": "boolean" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["giftId", "senderUid", "senderName", "recipientUid", "recipientName", "roomId", "giftTypeId", "giftName", "quantity", "coinCost", "charmAwarded", "createdAt"]
+    },
+    "WalletTransaction": {
+      "title": "Wallet Transaction",
+      "description": "Private owner-only coin and charm ledger entry.",
+      "type": "object",
+      "properties": {
+        "txId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["topup", "gift_sent", "gift_lucky", "game_bet", "game_win", "daily_bonus", "free_spin", "admin_adjust"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "coinDelta": { "type": "number" },
+        "charmDelta": { "type": "number" },
+        "amountInr": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 30 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["txId", "uid", "type", "title", "coinDelta", "charmDelta", "createdAt"]
+    },
+    "RoomAdmin": {
+      "title": "Room Admin",
+      "description": "Room-level moderator assigned by the room owner up to the room level admin limit.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "grantedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "roomId", "displayName", "grantedByUid", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "Support Ticket",
+      "description": "Member help request submitted through the support assistant.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "adminReply": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "uid", "displayName", "message", "status", "createdAt"]
+    },
+    "PublicFamily": {
+      "title": "Public Family",
+      "description": "Shared family record for cross-device weekly rankings, steal targets, and admin control.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "tag": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "leaderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "leaderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "level": { "type": "number" },
+        "activeness": { "type": "number" },
+        "weeklyActiveness": { "type": "number" },
+        "growthPoints": { "type": "number" },
+        "treasuryCoins": { "type": "number" },
+        "familyCoins": { "type": "number" },
+        "barrier": { "type": "number" },
+        "crestColorFrom": { "type": "string", "maxLength": 20 },
+        "crestColorTo": { "type": "string", "maxLength": 20 },
+        "iconUrl": { "type": "string", "maxLength": 400 },
+        "weeklyRankOverride": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "name", "tag", "leaderUid", "leaderName", "level", "activeness", "weeklyActiveness", "growthPoints", "treasuryCoins", "familyCoins", "barrier", "crestColorFrom", "crestColorTo", "updatedAt"]
+    },
+    "AppMeta": {
+      "title": "App Meta Config",
+      "description": "Owner-controlled live app sync nonce and global announcement for automatic device updates.",
+      "type": "object",
+      "properties": {
+        "configId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "forceReloadNonce": { "type": "number" },
+        "announcement": { "type": "string", "maxLength": 240 },
+        "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["configId", "forceReloadNonce", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Assigned admin accounts controlled exclusively by the Super Admin owner."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Owner-only/admin-visible private user account, email, coin wallet, moderation flag, and check-in timestamps."
+    },
+    "/users/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable coin/charm ledger entries."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public charm leaderboard profiles with zero PII."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/VoiceRoom" },
+      "description": "Persistent voice rooms and room charm totals."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/RoomMessage" },
+      "description": "Persistent room chat and gift log messages."
+    },
+    "/rooms/{roomId}/roomAdmins/{adminUid}": {
+      "schema": { "$ref": "#/entities/RoomAdmin" },
+      "description": "Room admins assigned by the room owner, capped by the room's gift level."
+    },
+    "/gifts/{giftId}": {
+      "schema": { "$ref": "#/entities/GiftRecord" },
+      "description": "Immutable gift records."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Help and support requests submitted by members."
+    },
+    "/families/{familyId}": {
+      "schema": { "$ref": "#/entities/PublicFamily" },
+      "description": "Shared families for real weekly rankings, steal targets, and admin control."
+    },
+    "/systemConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppMeta" },
+      "description": "Live update nonce and global broadcast config managed by admins."
+    }
+  }
+}

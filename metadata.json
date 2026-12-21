@@ -1,0 +1,6 @@
+{
+  "name": "Mehfil",
+  "description": "Real-time voice rooms, interactive party mini-games, luxury gifting to grow your charm level, coin wallet, and instant demo top-up packs.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

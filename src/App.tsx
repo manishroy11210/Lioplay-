@@ -1,0 +1,1881 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut } from '@firebase/auth';
+import {
+  Compass,
+  Hexagon,
+  Home,
+  LogOut,
+  MessageSquare,
+  Plus,
+  Radio,
+  ShieldCheck,
+  User,
+  X,
+} from 'lucide-react';
+import { AdminPanel } from './components/AdminPanel';
+import { AuthModal } from './components/AuthModal';
+import { CharmHub } from './components/CharmHub';
+import { ChatsView } from './components/ChatsView';
+import { CreateRoomModal } from './components/CreateRoomModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FamilyView } from './components/FamilyView';
+import { HomeLobby } from './components/HomeLobby';
+import { InventoryView } from './components/InventoryView';
+import { LioCoinIcon } from './components/LioCoinIcon';
+import { LoginWelcomeScreen } from './components/LoginWelcomeScreen';
+import { MeProfileView } from './components/MeProfileView';
+import { OtherView } from './components/OtherView';
+import { ProfileCardModal } from './components/ProfileCardModal';
+import { RankingView } from './components/RankingView';
+import { RoomsLobby } from './components/RoomsLobby';
+import { SettingsView } from './components/SettingsView';
+import { ShopView } from './components/ShopView';
+import { SocialExtrasView } from './components/SocialExtrasView';
+import { TasksView } from './components/TasksView';
+import { VipMembershipView } from './components/VipMembershipView';
+import { VisitorsView } from './components/VisitorsView';
+import { VoiceRoomView } from './components/VoiceRoomView';
+import { WalletTopUpView } from './components/WalletTopUpView';
+import { auth, testConnection } from './lib/firebase';
+import {
+  checkIsAdminUser,
+  claimDailyCheckIn,
+  claimLuckyGiftReward,
+  claimWelcomeRedPacket50k,
+  createVoiceRoom,
+  ensureOwnerBonus50k,
+  ensureOwnerBonus50m,
+  ensureUserAccount,
+  fetchActiveRooms,
+  fetchCharmLeaderboard,
+  fetchUserGiftsReceived,
+  fetchUserGiftsSent,
+  fetchUserTransactions,
+  fetchVoiceRoomById,
+  pinOwnerRooms,
+  processDemoTopUp,
+  purchaseShopItemWithLioCoin,
+  recordGameOutcome,
+  seedStarterRoomsForUser,
+  sendFamilyCoinGift,
+  sendGiftInRoom,
+  sendPackageGiftInRoom,
+  stealFromFamilyInFirestore,
+  subscribeToActiveRooms,
+  subscribeToAppMeta,
+  subscribeToFamilies,
+  subscribeToIncomingGifts,
+  subscribeToLeaderboard,
+  subscribeToUserAccount,
+  syncFamilyToFirestore,
+  updateUserProfileInfo,
+} from './lib/firestoreService';
+import {
+  getFrameRingClass,
+  loadUserExtras,
+  saveUserExtras,
+  type ShopCategory,
+  type ShopItem,
+  type UserExtras,
+  type UserGiftPackageItem,
+  type UserInventoryItem,
+  type VipPlan,
+} from './lib/shopCatalog';
+import {
+  createDefaultSocialStore,
+  loadSocialStore,
+  saveSocialStore,
+  type SocialStoreData,
+} from './lib/socialStore';
+import { playGiftChime } from './lib/sound';
+import type {
+  AppTab,
+  GiftDefinition,
+  GiftEventOverlay,
+  GiftRecord,
+  PublicFamily,
+  PublicProfile,
+  RoomCategory,
+  RoomCoverKey,
+  TopUpPack,
+  UserAccount,
+  VoiceRoom,
+  WalletTransaction,
+} from './types';
+
+const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
+
+function formatCompact(num: number): string {
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
+  return num.toLocaleString();
+}
+
+function LioPlayApp() {
+  const [authReady, setAuthReady] = useState(false);
+  const [enteringApp, setEnteringApp] = useState(false);
+  const [user, setUser] = useState<UserAccount | null>(null);
+  const [tab, setTab] = useState<AppTab>('home');
+  const [rooms, setRooms] = useState<VoiceRoom[]>([]);
+  const [recentRoomIds, setRecentRoomIds] = useState<string[]>([]);
+  const [roomsLoading, setRoomsLoading] = useState(true);
+  const [liveCounts, setLiveCounts] = useState<Record<string, { speakers: number; listeners: number }>>({});
+  const [activeRoom, setActiveRoom] = useState<VoiceRoom | null>(null);
+  const [roomMinimized, setRoomMinimized] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [leaderboard, setLeaderboard] = useState<PublicProfile[]>([]);
+  const [remoteFamilies, setRemoteFamilies] = useState<PublicFamily[]>([]);
+  const [liveBanner, setLiveBanner] = useState<string | null>(null);
+  const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
+  const [giftsSent, setGiftsSent] = useState<GiftRecord[]>([]);
+  const [giftsReceived, setGiftsReceived] = useState<GiftRecord[]>([]);
+  const [homeProfileOpen, setHomeProfileOpen] = useState(false);
+  const [extras, setExtras] = useState<UserExtras>(() => loadUserExtras('guest'));
+  const [social, setSocial] = useState<SocialStoreData>(() => createDefaultSocialStore());
+  const [shopInitialCategory, setShopInitialCategory] = useState<ShopCategory>('relationship');
+  const [familyInitialView, setFamilyInitialView] = useState<'hub' | 'chat'>('hub');
+  const [familyBackTab, setFamilyBackTab] = useState<'chats' | 'me' | 'home' | 'tasks'>('chats');
+  const [rankingInitialCategory, setRankingInitialCategory] = useState<
+    'popularity' | 'vip' | 'couple' | 'room' | 'bff' | 'family'
+  >('popularity');
+  const [rankingBackTab, setRankingBackTab] = useState<'home' | 'family' | 'other'>('home');
+  const [toast, setToast] = useState<string | null>(null);
+
+  const initialVersionRef = useRef<string | null>(null);
+  const reloadingRef = useRef(false);
+  const skipNextCloudFamilySyncRef = useRef(false);
+  const lastLocalFamilyMutationRef = useRef(0);
+  const lastBannerSeenRef = useRef<string>('');
+  const claimingGiftIdsRef = useRef<Set<string>>(new Set());
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const tabHistoryRef = useRef<AppTab[]>([]);
+  const prevTabRef = useRef<AppTab>('home');
+  const isPopNavRef = useRef(false);
+  const lastHomeBackToastRef = useRef(0);
+  const navStateRef = useRef({
+    tab,
+    activeRoom,
+    roomMinimized,
+    createOpen,
+    authOpen,
+    homeProfileOpen,
+  });
+  navStateRef.current = {
+    tab,
+    activeRoom,
+    roomMinimized,
+    createOpen,
+    authOpen,
+    homeProfileOpen,
+  };
+
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    if (prev !== tab) {
+      if (isPopNavRef.current) {
+        isPopNavRef.current = false;
+      } else if (tab === 'home') {
+        tabHistoryRef.current = [];
+      } else {
+        tabHistoryRef.current = [...tabHistoryRef.current, prev].slice(-20);
+      }
+      prevTabRef.current = tab;
+    }
+  }, [tab]);
+
+  // Keep browser/Android back button inside the app instead of closing or leaving the site
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history) return;
+
+    const currentUrl = window.location.href;
+    if (window.history.state?.lioGuard !== 'app') {
+      window.history.replaceState({ ...(window.history.state || {}), lioGuard: 'root' }, '', currentUrl);
+      window.history.pushState({ lioGuard: 'app' }, '', currentUrl);
+    }
+
+    const handlePopState = () => {
+      const state = navStateRef.current;
+      const keepInside = () => {
+        window.history.pushState({ lioGuard: 'app' }, '', window.location.href);
+      };
+
+      if (state.createOpen) {
+        setCreateOpen(false);
+        keepInside();
+        return;
+      }
+
+      if (state.authOpen) {
+        setAuthOpen(false);
+        keepInside();
+        return;
+      }
+
+      if (state.homeProfileOpen) {
+        setHomeProfileOpen(false);
+        keepInside();
+        return;
+      }
+
+      if (state.activeRoom && !state.roomMinimized) {
+        setActiveRoom(null);
+        setRoomMinimized(false);
+        loadRooms();
+        refreshLiveCounts();
+        keepInside();
+        return;
+      }
+
+      if (state.tab !== 'home') {
+        let nextTab: AppTab = 'home';
+        if (tabHistoryRef.current.length > 0) {
+          nextTab = tabHistoryRef.current.pop() || 'home';
+        } else if (state.tab === 'family') {
+          nextTab = familyInitialView === 'chat' ? 'chats' : familyBackTab;
+        } else if (['wedding', 'team', 'partner'].includes(state.tab)) {
+          nextTab = 'other';
+        } else if (
+          ['shop', 'vip', 'inventory', 'visitors', 'settings', 'admin', 'charm', 'wallet'].includes(state.tab)
+        ) {
+          nextTab = 'me';
+        }
+        isPopNavRef.current = true;
+        setTab(nextTab);
+        keepInside();
+        return;
+      }
+
+      keepInside();
+      const now = Date.now();
+      if (now - lastHomeBackToastRef.current > 2500) {
+        lastHomeBackToastRef.current = now;
+        showToast('You are on the Home screen.');
+      }
+    };
+
+    const ensureGestureGuard = () => {
+      if (!window.history.state?.gesture) {
+        window.history.pushState({ lioGuard: 'app', gesture: true }, '', window.location.href);
+      }
+      window.removeEventListener('pointerdown', ensureGestureGuard);
+    };
+
+    window.addEventListener('pointerdown', ensureGestureGuard, { passive: true });
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('pointerdown', ensureGestureGuard);
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [showToast]);
+
+  const refreshLiveCounts = useCallback(async () => {
+    try {
+      const res = await fetch('/api/rooms/live');
+      if (res.ok) {
+        const data = (await res.json()) as {
+          rooms: Record<string, { speakers: number; listeners: number }>;
+        };
+        setLiveCounts(data.rooms || {});
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const loadRooms = useCallback(async () => {
+    setRoomsLoading(true);
+    try {
+      const list = await fetchActiveRooms();
+      setRooms(list);
+    } catch {
+      // Handled by structured Firestore logger
+    } finally {
+      setRoomsLoading(false);
+    }
+  }, []);
+
+  const loadLeaderboard = useCallback(async () => {
+    try {
+      const list = await fetchCharmLeaderboard();
+      setLeaderboard(list);
+    } catch {
+      // Ignore gracefully
+    }
+  }, []);
+
+  const loadUserLists = useCallback(async (uid: string) => {
+    try {
+      const [txs, gifts, received] = await Promise.all([
+        fetchUserTransactions(uid),
+        fetchUserGiftsSent(uid),
+        fetchUserGiftsReceived(uid),
+      ]);
+      setTransactions(txs);
+      setGiftsSent(gifts);
+      setGiftsReceived(received);
+    } catch {
+      // Handled by structured Firestore logger
+    }
+  }, []);
+
+  useEffect(() => {
+    testConnection();
+    loadRooms();
+    loadLeaderboard();
+    refreshLiveCounts();
+
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser) {
+        setEnteringApp(true);
+        const fallbackAccount: UserAccount = {
+          uid: fbUser.uid,
+          email: fbUser.email || undefined,
+          displayName:
+            fbUser.displayName ||
+            fbUser.email?.split('@')[0] ||
+            (fbUser.phoneNumber ? `Player ${fbUser.phoneNumber.slice(-4)}` : 'Lio Play Member'),
+          photoURL: fbUser.photoURL || undefined,
+          coins: 500,
+          charmPoints: 0,
+          charmLevel: 1,
+          totalTopUpCoins: 0,
+          giftsSentCount: 0,
+          giftsReceivedCount: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+
+        try {
+          const [account, role] = await Promise.all([
+            ensureUserAccount(fbUser),
+            checkIsAdminUser(fbUser),
+          ]);
+          let finalAccount = account;
+          const bonus = await ensureOwnerBonus50k(fbUser, account);
+          if (bonus.credited) {
+            finalAccount = { ...account, coins: bonus.newCoins };
+            showToast('Owner Bonus: +50,000 Lio Coin added!');
+          }
+          const bonus50m = await ensureOwnerBonus50m(fbUser, finalAccount);
+          if (bonus50m.credited) {
+            finalAccount = { ...finalAccount, coins: bonus50m.newCoins };
+            showToast('👑 Super Admin Grant: +50,000,000 (50M) Lio Coin credited to your account!');
+          }
+          setUser(finalAccount);
+          setExtras(loadUserExtras(fbUser.uid));
+          setSocial(loadSocialStore(fbUser.uid, finalAccount.displayName));
+          try {
+            const raw = localStorage.getItem(`lio_play_recent_rooms_${fbUser.uid}`);
+            const parsed = raw ? JSON.parse(raw) : [];
+            setRecentRoomIds(
+              Array.isArray(parsed)
+                ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                : [],
+            );
+          } catch {
+            setRecentRoomIds([]);
+          }
+          setIsAdmin(role.isAdmin);
+          setIsSuperAdmin(role.isSuperAdmin);
+          loadUserLists(fbUser.uid);
+          loadLeaderboard();
+        } catch {
+          // Ensure an authenticated Firebase user is never trapped on the login screen
+          const isOwnerEmail =
+            Boolean(fbUser.emailVerified) &&
+            fbUser.email?.toLowerCase() === 'manishroy11210@gmail.com';
+          setUser(fallbackAccount);
+          setExtras(loadUserExtras(fbUser.uid));
+          setSocial(loadSocialStore(fbUser.uid, fallbackAccount.displayName));
+          try {
+            const raw = localStorage.getItem(`lio_play_recent_rooms_${fbUser.uid}`);
+            const parsed = raw ? JSON.parse(raw) : [];
+            setRecentRoomIds(
+              Array.isArray(parsed)
+                ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                : [],
+            );
+          } catch {
+            setRecentRoomIds([]);
+          }
+          setIsAdmin(isOwnerEmail);
+          setIsSuperAdmin(isOwnerEmail);
+          showToast('Signed in! Syncing profile in background...');
+        } finally {
+          setEnteringApp(false);
+        }
+      } else {
+        setUser(null);
+        setEnteringApp(false);
+        setRecentRoomIds([]);
+        setExtras(loadUserExtras('guest'));
+        setSocial(createDefaultSocialStore());
+        setIsAdmin(false);
+        setIsSuperAdmin(false);
+        setTransactions([]);
+        setGiftsSent([]);
+        setGiftsReceived([]);
+        setHomeProfileOpen(false);
+        setActiveRoom(null);
+        setRoomMinimized(false);
+      }
+      setAuthReady(true);
+    });
+
+    return unsubscribe;
+  }, [loadRooms, loadLeaderboard, loadUserLists, refreshLiveCounts, showToast]);
+
+  // Real-time Firestore live sync for coins, rankings, rooms, families, and admin live updates
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) {
+      setRemoteFamilies([]);
+      return;
+    }
+
+    const unsubUser = subscribeToUserAccount(uid, (nextAccount) => {
+      setUser(nextAccount);
+    });
+    const unsubLeaderboard = subscribeToLeaderboard((list) => {
+      setLeaderboard(list);
+    });
+    const unsubRooms = subscribeToActiveRooms((list) => {
+      setRooms(list);
+      setRoomsLoading(false);
+    });
+    const unsubFamilies = subscribeToFamilies((list) => {
+      setRemoteFamilies(list);
+      setSocial((prev) => {
+        if (!prev.family.joined) return prev;
+        if (Date.now() - lastLocalFamilyMutationRef.current <= 4000) return prev;
+        const myCode =
+          prev.family.familyId && !/^O\d+$/.test(prev.family.familyId) ? prev.family.familyId : '01';
+        const match = list.find((f) => f.familyId === myCode && f.leaderUid === uid);
+        if (!match) return prev;
+        const changed =
+          match.level !== prev.family.level ||
+          match.activeness !== prev.family.activeness ||
+          match.weeklyActiveness !== (prev.family.weeklyActiveness ?? prev.family.activeness) ||
+          match.growthPoints !== prev.family.growthPoints ||
+          match.treasuryCoins !== prev.family.treasuryCoins ||
+          match.familyCoins !== prev.family.familyCoins ||
+          match.barrier !== prev.family.barrier;
+        if (!changed) return prev;
+        skipNextCloudFamilySyncRef.current = true;
+        const nextSocial: SocialStoreData = {
+          ...prev,
+          family: {
+            ...prev.family,
+            level: match.level,
+            activeness: match.activeness,
+            weeklyActiveness: match.weeklyActiveness,
+            growthPoints: match.growthPoints,
+            treasuryCoins: match.treasuryCoins,
+            familyCoins: match.familyCoins,
+            barrier: match.barrier,
+          },
+        };
+        saveSocialStore(uid, nextSocial);
+        return nextSocial;
+      });
+    });
+    const unsubMeta = subscribeToAppMeta((meta) => {
+      if (!meta) return;
+      const msg = meta.announcement?.trim() || '';
+      if (msg && msg !== lastBannerSeenRef.current) {
+        lastBannerSeenRef.current = msg;
+        setLiveBanner(msg);
+      } else if (!msg && lastBannerSeenRef.current) {
+        lastBannerSeenRef.current = '';
+        setLiveBanner(null);
+      }
+
+      const nonceKey = 'lio_play_seen_reload_nonce';
+      try {
+        const storedRaw = localStorage.getItem(nonceKey);
+        if (storedRaw === null) {
+          localStorage.setItem(nonceKey, String(meta.forceReloadNonce || 0));
+        } else {
+          const stored = Number(storedRaw) || 0;
+          if (meta.forceReloadNonce > stored && !reloadingRef.current) {
+            reloadingRef.current = true;
+            localStorage.setItem(nonceKey, String(meta.forceReloadNonce));
+            showToast('Naya live update aa gaya hai! Auto-updating...');
+            setTimeout(() => window.location.reload(), 900);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    });
+
+    const unsubIncomingGifts = subscribeToIncomingGifts(uid, (list) => {
+      setGiftsReceived(list);
+      for (const gift of list) {
+        if (
+          gift.rewardClaimed === false &&
+          typeof gift.receiverRewardCoins === 'number' &&
+          gift.receiverRewardCoins > 0 &&
+          !claimingGiftIdsRef.current.has(gift.giftId)
+        ) {
+          claimingGiftIdsRef.current.add(gift.giftId);
+          void claimLuckyGiftReward(uid, gift).then((claimed) => {
+            if (claimed.claimed) {
+              if (typeof claimed.newCoins === 'number') {
+                setUser((prev) => (prev ? { ...prev, coins: claimed.newCoins! } : null));
+              }
+              if (claimed.tx) {
+                setTransactions((prev) =>
+                  prev.some((t) => t.txId === claimed.tx!.txId) ? prev : [claimed.tx!, ...prev],
+                );
+              }
+              const pctText =
+                claimed.luckPct && claimed.luckPct >= 200
+                  ? 'DOUBLE (200%)'
+                  : `${claimed.luckPct || 0}% Luck`;
+              if (gift.senderUid !== uid) {
+                showToast(
+                  `Luck Bonus! ${gift.senderName} ke ${gift.giftName} gift se aapko +${(claimed.rewardCoins || 0).toLocaleString()} Lio Coin & +${(gift.charmAwarded || 0).toLocaleString()} Charm (${pctText}) mile!`,
+                );
+              }
+            }
+          });
+        }
+      }
+    });
+
+    return () => {
+      unsubUser();
+      unsubLeaderboard();
+      unsubRooms();
+      unsubFamilies();
+      unsubMeta();
+      unsubIncomingGifts();
+    };
+  }, [user?.uid, showToast]);
+
+  // Automatic build/server version detection so other phones auto-refresh when updates are pushed
+  useEffect(() => {
+    let active = true;
+    const checkVersion = async () => {
+      if (!active || reloadingRef.current) return;
+      try {
+        const res = await fetch(`/api/version?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { version?: string };
+        const nextVersion = typeof data.version === 'string' ? data.version.trim() : '';
+        if (!nextVersion) return;
+        if (!initialVersionRef.current) {
+          initialVersionRef.current = nextVersion;
+          return;
+        }
+        if (nextVersion !== initialVersionRef.current && !reloadingRef.current) {
+          reloadingRef.current = true;
+          showToast('New app version detected! Auto-updating...');
+          setTimeout(() => window.location.reload(), 900);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    void checkVersion();
+    const interval = window.setInterval(checkVersion, 20000);
+    const onFocus = () => void checkVersion();
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') void checkVersion();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [showToast]);
+
+  // Sync joined family progress to Firestore for shared family rankings & steal targets
+  useEffect(() => {
+    if (!user || !social.family.joined) return;
+    if (skipNextCloudFamilySyncRef.current) {
+      skipNextCloudFamilySyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncFamilyToFirestore(user, social.family);
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [user, social.family]);
+
+  const handleSignIn = () => {
+    setAuthOpen(true);
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    setActiveRoom(null);
+    setRoomMinimized(false);
+    setTab('home');
+    showToast('Signed out.');
+  };
+
+  const recordRecentRoom = useCallback(
+    (roomId: string) => {
+      if (!user) return;
+      setRecentRoomIds((prev) => {
+        const next = [roomId, ...prev.filter((id) => id !== roomId)].slice(0, 25);
+        try {
+          localStorage.setItem(`lio_play_recent_rooms_${user.uid}`, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    [user],
+  );
+
+  const clearRecentRooms = useCallback(() => {
+    setRecentRoomIds([]);
+    if (user) {
+      try {
+        localStorage.removeItem(`lio_play_recent_rooms_${user.uid}`);
+      } catch {
+        // Ignore storage error
+      }
+    }
+    showToast('Recent rooms cleared.');
+  }, [user, showToast]);
+
+  // Automatically pin the game owner's active rooms at the top of Popular
+  useEffect(() => {
+    if (!isSuperAdmin || !user || rooms.length === 0) return;
+    const needsPin = rooms.some((r) => r.hostUid === user.uid && r.status === 'active' && !r.isOwnerPinned);
+    if (!needsPin) return;
+    pinOwnerRooms(user.uid, rooms).then((pinnedIds) => {
+      if (pinnedIds.length === 0) return;
+      const pinnedSet = new Set(pinnedIds);
+      setRooms((prev) =>
+        prev.map((r) => (pinnedSet.has(r.roomId) ? { ...r, isOwnerPinned: true } : r)),
+      );
+    });
+  }, [isSuperAdmin, user, rooms]);
+
+  const handleCreateRoom = async (input: {
+    title: string;
+    category: RoomCategory;
+    description: string;
+    coverKey: RoomCoverKey;
+  }) => {
+    if (!user) return;
+    const { room, newCoins, tx } = await createVoiceRoom(user, input, {
+      chargeCoins: true,
+      isSuperAdmin,
+    });
+    setUser((prev) => (prev ? { ...prev, coins: newCoins } : null));
+    if (tx) {
+      setTransactions((prev) => [tx, ...prev]);
+    }
+    setRooms((prev) => [room, ...prev]);
+    recordRecentRoom(room.roomId);
+    setActiveRoom(room);
+    setRoomMinimized(false);
+    showToast(`Room "${room.title}" is now open.`);
+  };
+
+  const handleSeedStarters = async () => {
+    if (!user) return;
+    const created = await seedStarterRoomsForUser(user);
+    setRooms((prev) => [...created, ...prev]);
+    showToast('Added 3 starter voice rooms.');
+  };
+
+  const handleSelectRoom = (room: VoiceRoom) => {
+    if (!user) {
+      handleSignIn();
+      return;
+    }
+    recordRecentRoom(room.roomId);
+    setActiveRoom(room);
+    setRoomMinimized(false);
+    refreshLiveCounts();
+  };
+
+  const handleJoinById = async (rawInput: string): Promise<boolean> => {
+    if (!user) {
+      handleSignIn();
+      return false;
+    }
+    let targetId = rawInput.trim();
+    try {
+      if (targetId.includes('room=')) {
+        const parsed = new URL(targetId.startsWith('http') ? targetId : `https://lio.app/${targetId.replace(/^\//, '')}`);
+        targetId = parsed.searchParams.get('room') || targetId;
+      }
+    } catch {
+      const match = targetId.match(/room=([a-zA-Z0-9_-]+)/);
+      if (match) targetId = match[1];
+    }
+    const cleanId = targetId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanId) return false;
+
+    const existing = rooms.find((r) => r.roomId === cleanId);
+    if (existing) {
+      handleSelectRoom(existing);
+      return true;
+    }
+    const fetched = await fetchVoiceRoomById(cleanId);
+    if (fetched) {
+      setRooms((prev) => (prev.some((r) => r.roomId === fetched.roomId) ? prev : [fetched, ...prev]));
+      handleSelectRoom(fetched);
+      return true;
+    }
+    return false;
+  };
+
+  // URL query parameter auto-direct for room invites and reference code
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const refCode = params.get('ref');
+      if (refCode && /^[a-zA-Z0-9]{6}$/.test(refCode)) {
+        localStorage.setItem('lio_play_pending_ref', refCode.toUpperCase());
+      }
+      const roomParam = params.get('room');
+      if (roomParam && rooms.length > 0 && !activeRoom && user) {
+        const found = rooms.find((r) => r.roomId === roomParam);
+        if (found) {
+          recordRecentRoom(found.roomId);
+          setActiveRoom(found);
+          setRoomMinimized(false);
+        }
+      }
+    } catch {
+      // ignore URL parsing
+    }
+  }, [rooms, activeRoom, user, recordRecentRoom]);
+
+  const handleSendGift = async (params: {
+    room: VoiceRoom;
+    gift: GiftDefinition;
+    quantity: number;
+    recipientUid: string;
+    recipientName: string;
+  }): Promise<GiftEventOverlay | null> => {
+    if (!user) return null;
+    const res = await sendGiftInRoom({
+      sender: user,
+      room: params.room,
+      gift: params.gift,
+      quantity: params.quantity,
+      recipientUid: params.recipientUid,
+      recipientName: params.recipientName,
+    });
+
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            coins: res.newCoins,
+            charmPoints: res.newCharm,
+            charmLevel: res.newLevel,
+            giftsSentCount: res.newGiftsSent,
+          }
+        : null,
+    );
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.roomId === params.room.roomId
+          ? { ...r, charmTotal: r.charmTotal + res.giftRecord.charmAwarded }
+          : r,
+      ),
+    );
+    setGiftsSent((prev) => [res.giftRecord, ...prev]);
+    setTransactions((prev) => [res.tx, ...prev]);
+    loadLeaderboard();
+
+    if (res.luck.triggered) {
+      const pctText = res.luck.pct >= 200 ? 'DOUBLE (200%)' : `${res.luck.pct}% Luck`;
+      showToast(
+        `${res.giftRecord.recipientName} ko ${pctText} se +${res.luck.rewardCoins.toLocaleString()} Lio Coin mile!`,
+      );
+    }
+
+    return {
+      id: res.giftRecord.giftId,
+      senderUid: user.uid,
+      senderName: user.displayName,
+      recipientName: res.giftRecord.recipientName,
+      giftTypeId: params.gift.id,
+      giftName: params.gift.name,
+      quantity: res.giftRecord.quantity,
+      charmAwarded: res.giftRecord.charmAwarded,
+      coinCost: res.giftRecord.coinCost,
+      receiverLuckPct: res.luck.pct,
+      receiverRewardCoins: res.luck.rewardCoins,
+      createdAt: Date.now(),
+    };
+  };
+
+  const mapPackageGiftVisualId = (pkgId: string): string => {
+    switch (pkgId) {
+      case 'gift_loveya':
+      case 'gift_heart':
+        return 'heart';
+      case 'gift_boba':
+      case 'gift_burger':
+        return 'chai';
+      case 'gift_bottle':
+        return 'sparkler';
+      case 'gift_fountain':
+        return 'diamond';
+      case 'gift_star':
+        return 'crown';
+      case 'gift_fireworks':
+        return 'palace';
+      default:
+        return 'rose';
+    }
+  };
+
+  const handleSendPackageGift = async (params: {
+    room: VoiceRoom;
+    item: UserGiftPackageItem;
+    quantity: number;
+    recipientUid: string;
+    recipientName: string;
+  }): Promise<GiftEventOverlay | null> => {
+    if (!user) return null;
+    const res = await sendPackageGiftInRoom({
+      sender: user,
+      room: params.room,
+      itemName: params.item.name,
+      charmValue: params.item.charmValue,
+      quantity: params.quantity,
+      recipientUid: params.recipientUid,
+      recipientName: params.recipientName,
+    });
+
+    handleUpdateExtras((prev) => ({
+      ...prev,
+      giftPackage: prev.giftPackage
+        .map((g) =>
+          g.id === params.item.id
+            ? { ...g, count: Math.max(0, g.count - params.quantity) }
+            : g,
+        )
+        .filter((g) => g.count > 0),
+    }));
+
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            charmPoints: res.newCharm,
+            charmLevel: res.newLevel,
+            giftsSentCount: res.newGiftsSent,
+          }
+        : null,
+    );
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.roomId === params.room.roomId
+          ? { ...r, charmTotal: r.charmTotal + res.charmAwarded }
+          : r,
+      ),
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+    loadLeaderboard();
+
+    return {
+      id: res.giftId,
+      senderUid: user.uid,
+      senderName: user.displayName,
+      recipientName: params.recipientName,
+      giftTypeId: mapPackageGiftVisualId(params.item.id),
+      giftName: `${params.item.name} (Package)`,
+      quantity: params.quantity,
+      charmAwarded: res.charmAwarded,
+      createdAt: Date.now(),
+    };
+  };
+
+  const handleQuickBoostGift = async (gift: GiftDefinition) => {
+    if (!user) return;
+    let targetRoom = activeRoom || rooms[0];
+    if (!targetRoom) {
+      const created = await createVoiceRoom(
+        user,
+        {
+          title: `${user.displayName}'s Stage`,
+          category: 'Night Lounge',
+          description: 'Personal charm showcase stage.',
+          coverKey: 'lounge',
+        },
+        { chargeCoins: false, isSuperAdmin },
+      );
+      targetRoom = created.room;
+      setRooms((prev) => [targetRoom!, ...prev]);
+    }
+    const overlay = await handleSendGift({
+      room: targetRoom,
+      gift,
+      quantity: 1,
+      recipientUid: user.uid,
+      recipientName: user.displayName,
+    });
+    if (overlay) {
+      playGiftChime(gift.tier);
+      showToast(`Sent ${gift.name} · +${gift.charmValue.toLocaleString()} Charm!`);
+    }
+  };
+
+  const handleTopUp = async (pack: TopUpPack, method: string) => {
+    if (!user) return;
+    const res = await processDemoTopUp(user, pack, method);
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            coins: res.newCoins,
+            totalTopUpCoins: res.newTotalTopUp,
+          }
+        : null,
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+  };
+
+  const handleClaimDaily = async () => {
+    if (!user) return;
+    const res = await claimDailyCheckIn(user);
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            coins: res.newCoins,
+            charmPoints: res.newCharm,
+            charmLevel: res.newLevel,
+            lastDailyClaimAt: Date.now(),
+          }
+        : null,
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+    loadLeaderboard();
+    showToast('Daily Bonus claimed! +120 Lio Coin & +30 Charm.');
+  };
+
+  const handleUpdateProfile = async (displayName: string, bio: string) => {
+    if (!user) return;
+    await updateUserProfileInfo(user.uid, displayName, bio);
+    setUser((prev) => (prev ? { ...prev, displayName } : null));
+    await loadLeaderboard();
+    showToast('Profile updated.');
+  };
+
+  const handleUpdateProfilePhoto = async (url: string) => {
+    if (!user) return;
+    handleUpdateExtras((prev) => ({ ...prev, customAvatarUrl: url }));
+    if (!url.startsWith('data:') && url.length <= 400) {
+      const currentBio = leaderboard.find((p) => p.uid === user.uid)?.bio || '';
+      await updateUserProfileInfo(user.uid, user.displayName, currentBio, url);
+      setUser((prev) => (prev ? { ...prev, photoURL: url } : null));
+      await loadLeaderboard();
+    }
+    showToast('Profile photo updated!');
+  };
+
+  const handleUpdateProfileBackground = (url: string | null) => {
+    handleUpdateExtras((prev) => ({ ...prev, profileBgUrl: url }));
+    showToast(url ? 'Profile background photo updated!' : 'Profile background reset.');
+  };
+
+  const handleUpdateSocial = useCallback(
+    (updater: (prev: SocialStoreData) => SocialStoreData) => {
+      lastLocalFamilyMutationRef.current = Date.now();
+      setSocial((prev) => {
+        const next = updater(prev);
+        if (user) saveSocialStore(user.uid, next);
+        return next;
+      });
+    },
+    [user],
+  );
+
+  const handleUpdateExtras = useCallback(
+    (updater: (prev: UserExtras) => UserExtras) => {
+      setExtras((prev) => {
+        const next = updater(prev);
+        if (user) saveUserExtras(user.uid, next);
+        return next;
+      });
+    },
+    [user],
+  );
+
+  const handleBuyShopItem = async (item: ShopItem) => {
+    if (!user) return;
+    const bonusCharm = item.id === 'item_charm_20' ? 100 : item.id === 'item_charm_15' ? 50 : 0;
+    const res = await purchaseShopItemWithLioCoin(user, item.name, item.price, bonusCharm);
+    setUser((prev) =>
+      prev
+        ? { ...prev, coins: res.newCoins, charmPoints: res.newCharm, charmLevel: res.newLevel }
+        : null,
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+    handleUpdateExtras((prev) => ({
+      ...prev,
+      ownedItemIds: prev.ownedItemIds.includes(item.id)
+        ? prev.ownedItemIds
+        : [...prev.ownedItemIds, item.id],
+      vipGrowth: item.id === 'item_growth' ? prev.vipGrowth + 200 : prev.vipGrowth,
+      equippedFrameId: item.category === 'decorations' ? item.id : prev.equippedFrameId,
+      equippedRingId: item.category === 'relationship' ? item.id : prev.equippedRingId,
+      equippedEffectId: item.category === 'voiceroom' ? item.id : prev.equippedEffectId,
+    }));
+    showToast(`${item.name} unlocked!`);
+  };
+
+  const handleSpendCoins = async (title: string, price: number, bonusCharm = 0) => {
+    if (!user) return;
+    const res = await purchaseShopItemWithLioCoin(user, title, price, bonusCharm);
+    setUser((prev) =>
+      prev
+        ? { ...prev, coins: res.newCoins, charmPoints: res.newCharm, charmLevel: res.newLevel }
+        : null,
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+    loadLeaderboard();
+  };
+
+  const handleAwardUserCoins = async (title: string, coinDelta: number, charmDelta = 0) => {
+    if (!user) return;
+    const res = await recordGameOutcome({
+      user,
+      title,
+      coinDelta,
+      charmDelta,
+      type: 'game_win',
+    });
+    setUser((prev) =>
+      prev
+        ? { ...prev, coins: res.newCoins, charmPoints: res.newCharm, charmLevel: res.newLevel }
+        : null,
+    );
+    setTransactions((prev) => [res.tx, ...prev]);
+    loadLeaderboard();
+  };
+
+  const handleEquipShopItem = (item: ShopItem) => {
+    handleUpdateExtras((prev) => {
+      if (item.category === 'decorations') {
+        return { ...prev, equippedFrameId: prev.equippedFrameId === item.id ? null : item.id };
+      }
+      if (item.category === 'relationship') {
+        return { ...prev, equippedRingId: prev.equippedRingId === item.id ? null : item.id };
+      }
+      if (item.category === 'voiceroom') {
+        return { ...prev, equippedEffectId: prev.equippedEffectId === item.id ? null : item.id };
+      }
+      return prev;
+    });
+    showToast(`${item.name} updated.`);
+  };
+
+  const handleEquipGachaItem = (item: UserInventoryItem) => {
+    handleUpdateExtras((prev) => {
+      switch (item.category) {
+        case 'frame':
+          return { ...prev, equippedFrameId: prev.equippedFrameId === item.id ? null : item.id };
+        case 'ring':
+          return { ...prev, equippedRingId: prev.equippedRingId === item.id ? null : item.id };
+        case 'entry':
+          return { ...prev, equippedEffectId: prev.equippedEffectId === item.id ? null : item.id };
+        case 'chat_bubble':
+          return {
+            ...prev,
+            equippedChatBubbleId: prev.equippedChatBubbleId === item.id ? null : item.id,
+          };
+        case 'room_bubble':
+          return {
+            ...prev,
+            equippedRoomBubbleId: prev.equippedRoomBubbleId === item.id ? null : item.id,
+          };
+        case 'moments_card':
+          return {
+            ...prev,
+            equippedMomentsCardId: prev.equippedMomentsCardId === item.id ? null : item.id,
+          };
+        case 'title':
+          return { ...prev, equippedTitleId: prev.equippedTitleId === item.id ? null : item.id };
+        default:
+          return prev;
+      }
+    });
+    showToast(`${item.name} updated.`);
+  };
+
+  const handleActivateVip = (plan: VipPlan) => {
+    handleUpdateExtras((prev) => {
+      const baseTime = prev.vipActive && prev.vipExpiresAt ? Math.max(Date.now(), prev.vipExpiresAt) : Date.now();
+      return {
+        ...prev,
+        vipActive: true,
+        vipExpiresAt: baseTime + plan.durationDays * 24 * 60 * 60 * 1000,
+        vipGrowth: prev.vipGrowth + plan.growthBonus,
+      };
+    });
+  };
+
+  const bottomNavItems: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
+    { id: 'home', label: 'Home', icon: Home },
+    { id: 'rooms', label: 'Voice Room', icon: Radio },
+    { id: 'chats', label: 'Chats', icon: MessageSquare },
+    { id: 'other', label: 'Other', icon: Compass },
+    { id: 'me', label: 'Me', icon: User },
+  ];
+
+  const isNavActive = (id: AppTab) => {
+    if (activeRoom && !roomMinimized) return id === 'rooms';
+    if (['charm', 'wallet', 'shop', 'vip', 'inventory', 'visitors', 'settings'].includes(tab)) {
+      return id === 'me';
+    }
+    if (tab === 'family') {
+      const originNav: AppTab =
+        familyInitialView === 'chat'
+          ? 'chats'
+          : familyBackTab === 'tasks'
+            ? 'home'
+            : familyBackTab;
+      return id === originNav;
+    }
+    if (['other', 'wedding', 'team', 'partner'].includes(tab)) {
+      return id === 'other';
+    }
+    if (['rankings', 'tasks'].includes(tab)) {
+      return id === 'home';
+    }
+    return tab === id;
+  };
+
+  if (!authReady || enteringApp) {
+    return (
+      <div className="min-h-[100dvh] bg-gradient-to-b from-[#2A1B1E] via-[#1B1218] to-[#110C12] flex flex-col items-center justify-center gap-4 text-[#F7F5F0]">
+        <img
+          src={LION_LOGO}
+          alt="Lio Play"
+          referrerPolicy="no-referrer"
+          className="w-20 h-20 rounded-full object-cover ring-2 ring-[#F5B731]/70 animate-pulse"
+        />
+        <p className="font-display text-2xl font-bold text-[#FFE6A3]">Lio Play</p>
+        {enteringApp && (
+          <p className="text-xs text-[#C9C3D1]">Opening your lounge...</p>
+        )}
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <>
+        <LoginWelcomeScreen onSuccess={(msg) => showToast(msg)} />
+        {toast && (
+          <div
+            role="status"
+            className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#2B1F23]/95 border border-[#F5B731]/45 text-xs font-medium text-[#F7F5F0] shadow-xl max-w-[90vw] text-center"
+          >
+            {toast}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-[#2A1B1E] via-[#1B1218] to-[#110C12] text-[#F7F5F0] flex flex-col">
+      {/* Top Resource Header Bar (Single Currency: Lio Coin) - Shown ONLY on Home page */}
+      {tab === 'home' && (!activeRoom || roomMinimized) && (
+        <header className="sticky top-0 z-40 h-16 bg-[#2F1F1A]/95 backdrop-blur-md border-b border-[#D4A14E]/35 shadow-lg">
+          <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          {/* Left: Avatar + Level Shield */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <button
+              onClick={() => {
+                if (user) {
+                  loadLeaderboard();
+                  setHomeProfileOpen(true);
+                } else {
+                  handleSignIn();
+                }
+              }}
+              aria-label={user ? 'Open profile' : 'Sign in'}
+              className="flex items-center gap-2 cursor-pointer"
+            >
+              <div
+                className={`w-10 h-10 rounded-full overflow-hidden ${getFrameRingClass(extras.equippedFrameId)} bg-[#1B1218] flex items-center justify-center shrink-0`}
+              >
+                {extras.customAvatarUrl || user?.photoURL ? (
+                  <img
+                    src={extras.customAvatarUrl || user?.photoURL}
+                    alt={user.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <img
+                    src={LION_LOGO}
+                    alt="Lio Play"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                )}
+              </div>
+              <span className="hidden lg:inline font-display text-lg font-bold text-[#F7F5F0] whitespace-nowrap">
+                Lio Play
+              </span>
+            </button>
+          </div>
+
+          {/* Desktop Quick Nav (Hidden on mobile so resource bar stays uncluttered) */}
+          <nav className="hidden lg:flex items-center gap-6 text-sm font-medium">
+            {bottomNavItems.map((item) => {
+              const active = isNavActive(item.id);
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    setTab(item.id);
+                    if (item.id === 'rooms') {
+                      loadRooms();
+                      refreshLiveCounts();
+                    }
+                    if (item.id === 'me') loadLeaderboard();
+                  }}
+                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                    active
+                      ? 'text-[#F5B731] border-[#F5B731]'
+                      : 'text-[#C9C3D1] border-transparent hover:text-[#F7F5F0]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+            {isAdmin && (
+              <button
+                onClick={() => {
+                  setTab('admin');
+                }}
+                className={`whitespace-nowrap shrink-0 py-1 border-b-2 flex items-center gap-1 transition-colors cursor-pointer ${
+                  false
+                    ? 'text-[#F5B731] border-[#F5B731]'
+                    : 'text-[#FFE6A3] border-transparent hover:text-[#F5B731]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Admin
+              </button>
+            )}
+          </nav>
+
+          {/* Center/Right: Single Lio Coin Balance + Events */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <button
+              onClick={() => {
+                if (user) {
+                  setTab('wallet');
+                } else {
+                  handleSignIn();
+                }
+              }}
+              aria-label="Lio Coin wallet"
+              className="h-9 pl-1.5 pr-1 rounded-full bg-[#1B120F]/90 hover:bg-[#261812] border border-[#F5B731]/45 flex items-center gap-2 tabular-nums transition-colors cursor-pointer"
+            >
+              <LioCoinIcon size="md" />
+              <span className="text-xs font-bold text-[#FFE6A3] whitespace-nowrap">
+                {user ? formatCompact(user.coins) : '500'}
+              </span>
+              <span className="hidden sm:inline text-[11px] font-medium text-[#E5B869] whitespace-nowrap">
+                Lio Coin
+              </span>
+              <span className="w-6 h-6 rounded-full bg-[#22C55E] flex items-center justify-center text-[#052E16] shrink-0">
+                <Plus className="w-3.5 h-3.5" strokeWidth={3} />
+              </span>
+            </button>
+          </div>
+        </div>
+      </header>
+      )}
+
+      {/* Persistent Live Voice Room (Full-Screen OR Minimized Floating Bar) */}
+      {activeRoom && user && !(user?.banned && !isAdmin) && (
+        <VoiceRoomView
+          room={activeRoom}
+          user={user}
+          customAvatarUrl={extras.customAvatarUrl}
+          giftPackage={extras.giftPackage}
+          leaderboard={leaderboard}
+          minimized={roomMinimized}
+          onMinimize={() => setRoomMinimized(true)}
+          onExpand={() => setRoomMinimized(false)}
+          onBack={() => {
+            setActiveRoom(null);
+            setRoomMinimized(false);
+            loadRooms();
+            refreshLiveCounts();
+          }}
+          onSendGift={handleSendGift}
+          onSendPackageGift={handleSendPackageGift}
+          onOpenTopUp={() => {
+            setRoomMinimized(true);
+            setTab('wallet');
+          }}
+          onOpenVip={() => {
+            setRoomMinimized(true);
+            setTab('vip');
+          }}
+          onToast={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* Live Owner Announcement Banner */}
+      {liveBanner && (!activeRoom || roomMinimized) && (
+        <div className="bg-gradient-to-r from-[#2D2114] via-[#3A2814] to-[#2D2114] border-b border-[#F5B731]/35 px-3 sm:px-6 py-2 flex items-center justify-between gap-3 text-xs text-[#FFE6A3]">
+          <span className="font-semibold truncate">{liveBanner}</span>
+          <button
+            type="button"
+            onClick={() => setLiveBanner(null)}
+            aria-label="Dismiss announcement"
+            className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-[#E5B869] shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Main Content Area (Visible when no room or when room is minimized) */}
+      {(!activeRoom || roomMinimized) && (
+      <main
+        className={
+          tab === 'rankings'
+            ? 'flex-1 w-full p-0 m-0'
+            : 'flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 pt-4 sm:pt-6'
+        }
+      >
+        {user?.banned && !isAdmin ? (
+          <div className="max-w-md mx-auto my-20 rounded-3xl bg-[#24191F] border border-[#F45B69]/40 p-8 text-center space-y-4">
+            <h1 className="font-display text-2xl font-bold text-[#F7F5F0]">
+              Account Suspended
+            </h1>
+            <p className="text-sm text-[#C9C3D1] leading-relaxed">
+              Your Lio Play account has been suspended by an administrator. Contact support if you believe this is a mistake.
+            </p>
+            <button
+              onClick={handleSignOut}
+              className="min-h-[44px] px-6 rounded-xl bg-[#F45B69] text-[#0C0B0F] text-sm font-bold cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        ) : tab === 'home' ? (
+          <HomeLobby
+            user={user}
+            rooms={rooms}
+            leaderboard={leaderboard}
+            onSignIn={handleSignIn}
+            onOpenRooms={() => {
+              setTab('rooms');
+              loadRooms();
+              refreshLiveCounts();
+            }}
+            onSelectRoom={handleSelectRoom}
+            onOpenCreateRoom={() => (user ? setCreateOpen(true) : handleSignIn())}
+            onOpenCharm={() => {
+              setTab('charm');
+              loadLeaderboard();
+            }}
+            onOpenWallet={() => (user ? setTab('wallet') : handleSignIn())}
+            onOpenRankings={() => {
+              setRankingInitialCategory('popularity');
+              setRankingBackTab('home');
+              setTab('rankings');
+              loadLeaderboard();
+            }}
+            onOpenTasks={() => setTab('tasks')}
+            onOpenVip={() => setTab('vip')}
+            onClaimDaily={handleClaimDaily}
+          />
+        ) : tab === 'rooms' ? (
+          <RoomsLobby
+            rooms={rooms}
+            recentRoomIds={recentRoomIds}
+            liveCounts={liveCounts}
+            loading={roomsLoading}
+            user={user}
+            isSuperAdmin={isSuperAdmin}
+            onSelectRoom={handleSelectRoom}
+            onJoinById={handleJoinById}
+            onClearRecent={clearRecentRooms}
+            onOpenCreate={() => setCreateOpen(true)}
+            onSeedStarters={handleSeedStarters}
+            onSignIn={handleSignIn}
+            onRefreshLiveCounts={refreshLiveCounts}
+            onReloadRooms={async () => {
+              await Promise.all([loadRooms(), refreshLiveCounts()]);
+            }}
+          />
+        ) : tab === 'chats' ? (
+          <ChatsView
+            user={user}
+            rooms={rooms}
+            giftsSent={giftsSent}
+            leaderboard={leaderboard}
+            social={social}
+            onSignIn={handleSignIn}
+            onSelectRoom={handleSelectRoom}
+            onOpenRooms={() => setTab('rooms')}
+            onOpenCreateRoom={() => (user ? setCreateOpen(true) : handleSignIn())}
+            onOpenFamily={() => {
+              setFamilyBackTab('chats');
+              setFamilyInitialView('hub');
+              setTab('family');
+            }}
+            onOpenFamilyChat={() => {
+              setFamilyBackTab('chats');
+              setFamilyInitialView('chat');
+              setTab('family');
+            }}
+            onOpenTeam={() => setTab('team')}
+            onOpenPartner={() => setTab('partner')}
+            onToast={(msg) => showToast(msg)}
+            onClaimWelcomeRedPacket={async () => {
+              if (!user) return { success: false, newCoins: 0 };
+              const res = await claimWelcomeRedPacket50k(user.uid, user.coins);
+              if (res.success) {
+                setUser((prev) => (prev ? { ...prev, coins: res.newCoins } : null));
+                if (res.tx) {
+                  setTransactions((prev) => [res.tx!, ...prev]);
+                }
+              }
+              return res;
+            }}
+          />
+        ) : tab === 'other' ? (
+          <OtherView
+            user={user}
+            leaderboard={leaderboard}
+            rooms={rooms}
+            social={social}
+            extras={extras}
+            onSignIn={handleSignIn}
+            onUpdateSocial={handleUpdateSocial}
+            onUpdateExtras={handleUpdateExtras}
+            onSpendCoins={handleSpendCoins}
+            onAwardCoins={handleAwardUserCoins}
+            onOpenWallet={() => setTab('wallet')}
+            onOpenRooms={() => {
+              setTab('rooms');
+              loadRooms();
+            }}
+            onSelectRoom={handleSelectRoom}
+            onOpenFamilyRanking={() => {
+              setRankingInitialCategory('family');
+              setRankingBackTab('other');
+              setTab('rankings');
+              loadLeaderboard();
+            }}
+            onToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'me' ? (
+          <MeProfileView
+            user={user}
+            bio={leaderboard.find((p) => p.uid === user?.uid)?.bio || ''}
+            extras={extras}
+            social={social}
+            giftsSent={giftsSent}
+            giftsReceived={giftsReceived}
+            leaderboard={leaderboard}
+            rooms={rooms}
+            isAdmin={isAdmin}
+            isSuperAdmin={isSuperAdmin}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onOpenWallet={() => setTab('wallet')}
+            onOpenCharm={() => {
+              setTab('charm');
+              loadLeaderboard();
+            }}
+            onOpenChats={() => setTab('chats')}
+            onOpenFamily={() => {
+              setFamilyBackTab('me');
+              setFamilyInitialView('hub');
+              setTab('family');
+            }}
+            onSelectRoom={handleSelectRoom}
+            onOpenAdmin={() => setTab('admin')}
+            onOpenVip={() => setTab('vip')}
+            onOpenShop={() => {
+              setShopInitialCategory('relationship');
+              setTab('shop');
+            }}
+            onOpenInventory={() => setTab('inventory')}
+            onOpenVisitors={() => {
+              loadLeaderboard();
+              setTab('visitors');
+            }}
+            onOpenSettings={() => setTab('settings')}
+            onToggleLanguage={() => {
+              handleUpdateExtras((prev) => ({
+                ...prev,
+                language: prev.language === 'English' ? 'Hinglish' : 'English',
+              }));
+              showToast(`Language switched to ${extras.language === 'English' ? 'Hinglish' : 'English'}.`);
+            }}
+            onUpdateProfile={handleUpdateProfile}
+            onUpdatePhoto={handleUpdateProfilePhoto}
+            onUpdateBackground={handleUpdateProfileBackground}
+            onUpdateSocial={handleUpdateSocial}
+            onCopyToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'shop' ? (
+          <ShopView
+            user={user}
+            extras={extras}
+            initialCategory={shopInitialCategory}
+            onBack={() => setTab('me')}
+            onSignIn={handleSignIn}
+            onOpenWallet={() => setTab('wallet')}
+            onBuyItem={handleBuyShopItem}
+            onEquipItem={handleEquipShopItem}
+          />
+        ) : tab === 'vip' ? (
+          <VipMembershipView
+            user={user}
+            extras={extras}
+            onBack={() => setTab('me')}
+            onSignIn={handleSignIn}
+            onActivateVip={handleActivateVip}
+            onShareToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'inventory' ? (
+          <InventoryView
+            extras={extras}
+            onBack={() => setTab('me')}
+            onOpenShop={() => {
+              setShopInitialCategory('decorations');
+              setTab('shop');
+            }}
+            onEquipItem={handleEquipShopItem}
+            onEquipGachaItem={handleEquipGachaItem}
+            onOpenRooms={() => setTab('rooms')}
+          />
+        ) : tab === 'visitors' ? (
+          <VisitorsView
+            user={user}
+            extras={extras}
+            leaderboard={leaderboard}
+            onBack={() => setTab('me')}
+            onOpenShopItems={() => {
+              setShopInitialCategory('items');
+              setTab('shop');
+            }}
+          />
+        ) : tab === 'family' ? (
+          <FamilyView
+            user={user}
+            leaderboard={leaderboard}
+            remoteFamilies={remoteFamilies}
+            social={social}
+            extras={extras}
+            initialView={familyInitialView}
+            onBack={() => setTab(familyInitialView === 'chat' ? 'chats' : familyBackTab)}
+            onSignIn={handleSignIn}
+            onUpdateSocial={handleUpdateSocial}
+            onUpdateExtras={handleUpdateExtras}
+            onSpendCoins={handleSpendCoins}
+            onSendFamilyCoinGift={async (params) => {
+              if (!user) return { receiverRewardCoins: 0, receiverLuckPct: 0 };
+              const res = await sendFamilyCoinGift({
+                sender: user,
+                ...params,
+              });
+              setUser((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      coins: res.newCoins,
+                      charmPoints: res.newCharm,
+                      charmLevel: res.newLevel,
+                      giftsSentCount: res.newGiftsSent,
+                    }
+                  : null,
+              );
+              setGiftsSent((prev) => [res.giftRecord, ...prev]);
+              setTransactions((prev) => [res.tx, ...prev]);
+              loadLeaderboard();
+              return {
+                receiverRewardCoins: res.luck.rewardCoins,
+                receiverLuckPct: res.luck.pct,
+              };
+            }}
+            onAwardCoins={handleAwardUserCoins}
+            onStealRemoteFamily={(targetFamilyId, hasBarrier, stolenAmt) =>
+              stealFromFamilyInFirestore(targetFamilyId, hasBarrier, stolenAmt)
+            }
+            onOpenWallet={() => setTab('wallet')}
+            onOpenRooms={() => setTab('rooms')}
+            onOpenFamilyRanking={() => {
+              setFamilyInitialView('hub');
+              setRankingInitialCategory('family');
+              setRankingBackTab('family');
+              setTab('rankings');
+              loadLeaderboard();
+            }}
+            onToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'wedding' || tab === 'team' || tab === 'partner' ? (
+          <SocialExtrasView
+            mode={tab}
+            user={user}
+            leaderboard={leaderboard}
+            social={social}
+            onBack={() => setTab('other')}
+            onSignIn={handleSignIn}
+            onUpdateSocial={handleUpdateSocial}
+            onToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'rankings' ? (
+          <RankingView
+            user={user}
+            extras={extras}
+            social={social}
+            leaderboard={leaderboard}
+            rooms={rooms}
+            remoteFamilies={remoteFamilies}
+            liveCounts={liveCounts}
+            initialCategory={rankingInitialCategory}
+            onBack={() => setTab(rankingBackTab)}
+            onOpenRooms={() => setTab('rooms')}
+            onOpenVip={() => setTab('vip')}
+            onOpenFamily={() => {
+              setFamilyBackTab('home');
+              setFamilyInitialView('hub');
+              setTab('family');
+            }}
+            onOpenPartner={() => setTab('partner')}
+            onSelectRoom={handleSelectRoom}
+          />
+        ) : tab === 'tasks' ? (
+          <TasksView
+            user={user}
+            social={social}
+            onBack={() => setTab('home')}
+            onSignIn={handleSignIn}
+            onClaimDaily={handleClaimDaily}
+            onOpenRooms={() => setTab('rooms')}
+            onOpenFamily={() => {
+              setFamilyBackTab('tasks');
+              setFamilyInitialView('hub');
+              setTab('family');
+            }}
+            onOpenProfileMoments={() => setTab('me')}
+            onAwardCoins={handleAwardUserCoins}
+            onUpdateSocial={handleUpdateSocial}
+            onToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'settings' ? (
+          <SettingsView
+            user={user}
+            extras={extras}
+            social={social}
+            onBack={() => setTab('me')}
+            onSignOut={handleSignOut}
+            onToggleSound={() => {
+              handleUpdateExtras((prev) => ({ ...prev, soundEnabled: !prev.soundEnabled }));
+              showToast(`Sound effects ${extras.soundEnabled ? 'muted' : 'enabled'}.`);
+            }}
+            onUpdateSocial={handleUpdateSocial}
+            onToast={(msg) => showToast(msg)}
+          />
+        ) : tab === 'admin' && isAdmin && user ? (
+          <AdminPanel
+            currentUser={user}
+            isSuperAdmin={isSuperAdmin}
+            liveCounts={liveCounts}
+            onBack={() => setTab('me')}
+            onEnterRoom={handleSelectRoom}
+            onDataChanged={() => {
+              loadRooms();
+              loadLeaderboard();
+              refreshLiveCounts();
+            }}
+          />
+        ) : tab === 'charm' ? (
+          <CharmHub
+            user={user}
+            leaderboard={leaderboard}
+            giftsSent={giftsSent}
+            onSignIn={handleSignIn}
+            onQuickBoostGift={handleQuickBoostGift}
+          />
+        ) : (
+          <WalletTopUpView
+            user={user}
+            transactions={transactions}
+            onSignIn={handleSignIn}
+            onTopUp={handleTopUp}
+            onClaimDaily={handleClaimDaily}
+          />
+        )}
+      </main>
+      )}
+
+      {/* Quiet Footer (Desktop) */}
+      {(!activeRoom || roomMinimized) && tab !== 'family' && (
+        <footer className="hidden lg:block border-t border-white/8 mt-auto bg-[#160F15]/80">
+          <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between text-xs text-[#A9A4B2]">
+            <span className="flex items-center gap-2">
+              <img
+                src={LION_LOGO}
+                alt="Lio Play"
+                referrerPolicy="no-referrer"
+                className="w-5 h-5 rounded-full object-cover ring-1 ring-emerald-400/50"
+              />
+              Lio Play — Voice Rooms, Gifts &amp; Lio Coin
+            </span>
+            <div className="flex items-center gap-5">
+              {user && (
+                <>
+                  <span className="tabular-nums">
+                    {user.displayName} · Lv.{user.charmLevel} Charm
+                  </span>
+                  <button
+                    onClick={handleSignOut}
+                    className="hover:text-[#F7F5F0] flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </footer>
+      )}
+
+      {/* 5-Tab Mobile Bottom Bar (Home · Voice Room · Chats · Other · Me) */}
+      {(!activeRoom || roomMinimized) && tab !== 'family' && (
+        <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-[64px] bg-[#2C1E1B]/96 backdrop-blur-md border-t border-[#D4A14E]/25 grid grid-cols-5 items-center">
+          {bottomNavItems.map((item) => {
+            const Icon = item.icon;
+            const active = isNavActive(item.id);
+            return (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setTab(item.id);
+                  if (item.id === 'rooms') {
+                    loadRooms();
+                    refreshLiveCounts();
+                  }
+                  if (item.id === 'me') loadLeaderboard();
+                }}
+                className={`h-full flex flex-col items-center justify-center gap-1 cursor-pointer ${
+                  active ? 'text-[#F5B731]' : 'text-[#B5A8A4]'
+                }`}
+              >
+                {item.id === 'home' && active ? (
+                  <div className="w-7 h-7 rounded-lg bg-[#F5B731]/20 flex items-center justify-center">
+                    <Hexagon className="w-5 h-5 text-[#F5B731]" fill="#F5B731" fillOpacity={0.85} />
+                  </div>
+                ) : (
+                  <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.7} />
+                )}
+                <span className="text-[10px] font-semibold leading-none">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
+      {/* Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-20 lg:bottom-6 right-4 sm:right-6 z-[70] px-4 py-3 rounded-xl bg-[#2B1F23] border border-[#F5B731]/45 text-sm text-[#F7F5F0] shadow-xl max-w-sm"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Create Room Modal */}
+      {createOpen && user && (
+        <CreateRoomModal
+          userCoins={user.coins}
+          onClose={() => setCreateOpen(false)}
+          onOpenWallet={() => setTab('wallet')}
+          onCreate={handleCreateRoom}
+        />
+      )}
+
+      {/* Direct Home Profile Sheet */}
+      {homeProfileOpen && user && (
+        <ProfileCardModal
+          user={user}
+          bio={leaderboard.find((p) => p.uid === user.uid)?.bio || ''}
+          extras={extras}
+          social={social}
+          giftsSent={giftsSent}
+          giftsReceived={giftsReceived}
+          leaderboard={leaderboard}
+          rooms={rooms}
+          initialTab="about"
+          onClose={() => setHomeProfileOpen(false)}
+          onUpdateBio={handleUpdateProfile}
+          onUpdatePhoto={handleUpdateProfilePhoto}
+          onUpdateBackground={handleUpdateProfileBackground}
+          onUpdateSocial={handleUpdateSocial}
+          onSendGift={() => {
+            setTab('charm');
+            loadLeaderboard();
+          }}
+          onOpenChat={() => setTab('chats')}
+          onOpenFamily={() => {
+            setFamilyBackTab('home');
+            setFamilyInitialView('hub');
+            setTab('family');
+          }}
+          onOpenSettings={() => setTab('settings')}
+          onSelectRoom={handleSelectRoom}
+          onToast={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* Multi-Provider Auth Modal (Mobile OTP, Facebook, Twitter/X, Google) */}
+      {authOpen && (
+        <AuthModal
+          onClose={() => setAuthOpen(false)}
+          onSuccess={(msg) => showToast(msg)}
+        />
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <LioPlayApp />
+    </ErrorBoundary>
+  );
+}

@@ -1,0 +1,438 @@
+import { useState } from 'react';
+import {
+  Award,
+  Backpack,
+  Camera,
+  Check,
+  ChevronRight,
+  Copy,
+  Crown,
+  Eye,
+  Globe,
+  Heart,
+  HelpCircle,
+  Home,
+  IdCard,
+  LogOut,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Store,
+  Trophy,
+  UserPlus,
+  Wallet,
+} from 'lucide-react';
+import { format10DigitId, getCharmTierInfo } from '../lib/catalog';
+import { CharmLevelPill } from './CharmBadge';
+import {
+  getFrameRingClass,
+  getVipLevel,
+  loadUserBffBonds,
+  updateBffBondMotto,
+  type UserExtras,
+} from '../lib/shopCatalog';
+import type { SocialStoreData } from '../lib/socialStore';
+import type { BffTagBond, GiftRecord, PublicProfile, UserAccount, VoiceRoom } from '../types';
+import { BffSpaceModal } from './BffSpaceModal';
+import { ProfileCardModal } from './ProfileCardModal';
+
+interface MeProfileViewProps {
+  user: UserAccount | null;
+  bio: string;
+  extras: UserExtras;
+  social: SocialStoreData;
+  giftsSent: GiftRecord[];
+  giftsReceived?: GiftRecord[];
+  leaderboard?: PublicProfile[];
+  rooms?: VoiceRoom[];
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  onOpenWallet: () => void;
+  onOpenCharm: () => void;
+  onOpenChats: () => void;
+  onOpenFamily?: () => void;
+  onSelectRoom?: (room: VoiceRoom) => void;
+  onOpenAdmin: () => void;
+  onOpenVip: () => void;
+  onOpenShop: () => void;
+  onOpenInventory: () => void;
+  onOpenVisitors: () => void;
+  onOpenSettings: () => void;
+  onToggleLanguage: () => void;
+  onUpdateProfile: (displayName: string, bio: string) => Promise<void>;
+  onUpdatePhoto?: (url: string) => Promise<void> | void;
+  onUpdateBackground?: (url: string | null) => void;
+  onUpdateSocial: (updater: (prev: SocialStoreData) => SocialStoreData) => void;
+  onCopyToast: (message: string) => void;
+}
+
+const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
+
+export function MeProfileView({
+  user,
+  bio,
+  extras,
+  social,
+  giftsSent,
+  giftsReceived = [],
+  leaderboard = [],
+  rooms = [],
+  isAdmin,
+  isSuperAdmin,
+  onSignIn,
+  onSignOut,
+  onOpenWallet,
+  onOpenCharm,
+  onOpenChats,
+  onOpenFamily,
+  onSelectRoom,
+  onOpenAdmin,
+  onOpenVip,
+  onOpenShop,
+  onOpenInventory,
+  onOpenVisitors,
+  onOpenSettings,
+  onToggleLanguage,
+  onUpdateProfile,
+  onUpdatePhoto,
+  onUpdateBackground,
+  onUpdateSocial,
+  onCopyToast,
+}: MeProfileViewProps) {
+  const [profileCardOpen, setProfileCardOpen] = useState(false);
+  const [profileInitialTab, setProfileInitialTab] = useState<'about' | 'moments' | 'relationship' | 'badges'>('about');
+  const [copiedId, setCopiedId] = useState(false);
+  const [bffModalOpen, setBffModalOpen] = useState(false);
+  const [bffBonds, setBffBonds] = useState<BffTagBond[]>(() =>
+    user ? loadUserBffBonds(user.uid) : [],
+  );
+
+  if (!user) {
+    return (
+      <div className="max-w-md mx-auto py-16 text-center space-y-5 pb-24">
+        <img
+          src={LION_LOGO}
+          alt="Lio Play"
+          referrerPolicy="no-referrer"
+          className="w-24 h-24 rounded-full object-cover mx-auto ring-2 ring-emerald-400/60"
+        />
+        <div className="space-y-1.5">
+          <h1 className="font-display text-2xl font-bold text-[#F7F5F0]">
+            Welcome to Lio Play
+          </h1>
+          <p className="text-sm text-[#A9A4B2]">
+            Sign in with Mobile Number, Facebook, Twitter / X, or Google to get 500 welcome Lio Coin, save your Charm rank, and join live voice rooms.
+          </p>
+        </div>
+        <button
+          onClick={onSignIn}
+          className="min-h-[48px] px-8 rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer"
+        >
+          Sign In / Sign Up
+        </button>
+      </div>
+    );
+  }
+
+  const tier = getCharmTierInfo(user.charmPoints);
+  const shortId = user.uid.slice(0, 10).toUpperCase();
+  const frameClass = getFrameRingClass(extras.equippedFrameId);
+  const vipLevel = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+
+  const openProfile = (tab: 'about' | 'moments' | 'relationship' | 'badges') => {
+    setProfileInitialTab(tab);
+    setProfileCardOpen(true);
+  };
+
+  const handleCopyId = () => {
+    navigator.clipboard?.writeText(user.uid).catch(() => {});
+    setCopiedId(true);
+    onCopyToast('Player ID copied!');
+    setTimeout(() => setCopiedId(false), 1800);
+  };
+
+  const handleInvite = () => {
+    navigator.clipboard?.writeText(window.location.href).catch(() => {});
+    onCopyToast('Lio Play invite link copied! Share it with friends.');
+  };
+
+  const quickTiles = [
+    { label: 'VIP', icon: Crown, color: 'text-[#F5B731]', onClick: onOpenVip },
+    { label: 'Shop', icon: Store, color: 'text-[#34D399]', onClick: onOpenShop },
+    {
+      label: 'My Home',
+      icon: Home,
+      color: 'text-[#F45B69]',
+      onClick: () => openProfile('about'),
+    },
+    { label: 'Visitors', icon: Eye, color: 'text-[#38BDF8]', onClick: onOpenVisitors },
+  ];
+
+  const menuRows = [
+    {
+      label: 'Moments',
+      sub: `${social.moments.length} posts`,
+      icon: Camera,
+      onClick: () => openProfile('moments'),
+    },
+    {
+      label: 'Charm Profile',
+      sub: `${tier.current.name} · Lv.${tier.current.level}`,
+      icon: Trophy,
+      onClick: onOpenCharm,
+    },
+    {
+      label: 'My Inventory',
+      sub: `${extras.ownedItemIds.length + (extras.inventoryItems?.length ?? 0)} items · ${(extras.giftPackage ?? []).reduce((s, g) => s + g.count, 0)} gifts`,
+      icon: Backpack,
+      onClick: onOpenInventory,
+    },
+    {
+      label: 'Fancy ID',
+      sub: `ID: ${shortId}`,
+      icon: IdCard,
+      onClick: handleCopyId,
+    },
+    {
+      label: 'Badge',
+      sub: `Lv.${tier.current.level} tier`,
+      icon: Award,
+      onClick: () => openProfile('badges'),
+    },
+    {
+      label: 'BFF & Relationship Tags',
+      sub: `${bffBonds.length} cards`,
+      icon: Heart,
+      onClick: () => {
+        setBffBonds(loadUserBffBonds(user.uid));
+        setBffModalOpen(true);
+      },
+    },
+    {
+      label: 'Invite Friends',
+      sub: 'Copy share link',
+      icon: UserPlus,
+      onClick: handleInvite,
+    },
+    {
+      label: 'Lio Coin Wallet',
+      sub: `${user.coins.toLocaleString()} Lio Coin`,
+      icon: Wallet,
+      onClick: onOpenWallet,
+    },
+    {
+      label: 'Language',
+      sub: extras.language,
+      icon: Globe,
+      onClick: onToggleLanguage,
+    },
+    {
+      label: 'Help Center',
+      sub: 'FAQ & guides',
+      icon: HelpCircle,
+      onClick: onOpenSettings,
+    },
+    {
+      label: 'Safety Center',
+      sub: 'Privacy & rules',
+      icon: Shield,
+      onClick: onOpenSettings,
+    },
+    {
+      label: 'Settings',
+      sub: 'Account & privacy',
+      icon: Settings,
+      onClick: onOpenSettings,
+    },
+  ];
+
+  return (
+    <div className="space-y-5 pb-24 md:pb-12 max-w-3xl mx-auto">
+      {/* Top Profile Header */}
+      <button
+        onClick={() => openProfile('about')}
+        className="relative overflow-hidden w-full rounded-3xl bg-gradient-to-br from-[#352329] to-[#20161C] border border-[#D4A14E]/25 p-5 sm:p-6 flex items-center justify-between gap-4 text-left hover:brightness-105 transition-all cursor-pointer"
+      >
+        {extras.profileBgUrl && (
+          <>
+            <img
+              src={extras.profileBgUrl}
+              alt="Profile background"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none"
+            />
+            <div
+              className="absolute inset-0 bg-gradient-to-r from-[#1D1318]/90 via-[#1D1318]/70 to-[#1D1318]/85 pointer-events-none"
+              aria-hidden="true"
+            />
+          </>
+        )}
+        <div className="relative z-10 flex items-center gap-4 min-w-0">
+          <div className={`w-16 h-16 sm:w-18 sm:h-18 rounded-full overflow-hidden ${frameClass} bg-[#3A2B31] flex items-center justify-center shrink-0`}>
+            {extras.customAvatarUrl || user.photoURL ? (
+              <img
+                src={extras.customAvatarUrl || user.photoURL}
+                alt={user.displayName}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span className="font-display text-2xl font-bold text-[#F7F5F0]">
+                {user.displayName.charAt(0).toUpperCase()}
+              </span>
+            )}
+          </div>
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="font-display text-2xl font-bold text-[#F7F5F0] truncate">
+                {user.displayName}
+              </h1>
+              {extras.vipActive && (
+                <span className="px-2 py-0.5 rounded-md bg-[#F5B731] text-[#1B1209] text-[10px] font-extrabold">
+                  V{vipLevel}
+                </span>
+              )}
+              <CharmLevelPill charmPoints={user.charmPoints} size="xs" />
+            </div>
+            <div className="flex items-center gap-2 text-xs text-[#C9C3D1] tabular-nums">
+              <span>ID: {shortId}</span>
+              <span
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCopyId();
+                }}
+                className="inline-flex items-center gap-1 hover:text-[#F5B731]"
+              >
+                {copiedId ? (
+                  <Check className="w-3.5 h-3.5 text-[#22C55E]" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="relative z-10 flex items-center gap-2 shrink-0">
+          <ChevronRight className="w-5 h-5 text-[#A9A4B2] shrink-0" />
+        </div>
+      </button>
+
+      {/* 4 Quick Action Icon Tiles */}
+      <div className="grid grid-cols-4 gap-2 sm:gap-3">
+        {quickTiles.map((tile) => {
+          const Icon = tile.icon;
+          return (
+            <button
+              key={tile.label}
+              onClick={tile.onClick}
+              className="rounded-2xl bg-[#24191F] hover:bg-[#2F2129] border border-white/6 py-4 px-2 flex flex-col items-center gap-2 transition-colors cursor-pointer"
+            >
+              <Icon className={`w-6 h-6 ${tile.color}`} />
+              <span className="text-xs font-medium text-[#EAE6F0] truncate max-w-full">
+                {tile.label}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Menu Rows List */}
+      <section className="rounded-3xl bg-[#24191F] border border-white/8 divide-y divide-white/6 overflow-hidden">
+        {isAdmin && (
+          <button
+            onClick={onOpenAdmin}
+            className="w-full px-5 py-4 flex items-center justify-between bg-[#F5B731]/12 hover:bg-[#F5B731]/20 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-3.5 text-sm font-bold text-[#F5B731]">
+              <span className="w-9 h-9 rounded-xl bg-[#F5B731]/20 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5 text-[#F5B731]" />
+              </span>
+              {isSuperAdmin ? 'Super Admin Control Panel' : 'Admin Control Panel'}
+            </span>
+            <ChevronRight className="w-4 h-4 text-[#FFE6A3]" />
+          </button>
+        )}
+
+        {menuRows.map((row) => {
+          const Icon = row.icon;
+          return (
+            <button
+              key={row.label}
+              onClick={row.onClick}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-3.5 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-[#34262C] flex items-center justify-center shrink-0">
+                  <Icon className="w-4 h-4 text-[#E5B869]" />
+                </span>
+                <span className="text-sm font-medium text-[#F7F5F0] truncate">
+                  {row.label}
+                </span>
+              </span>
+              <span className="flex items-center gap-2 shrink-0">
+                <span className="text-xs text-[#A9A4B2] tabular-nums hidden sm:inline">
+                  {row.sub}
+                </span>
+                <ChevronRight className="w-4 h-4 text-[#6F6A7A]" />
+              </span>
+            </button>
+          );
+        })}
+
+        <button
+          onClick={onSignOut}
+          className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-[#F45B69]/10 transition-colors cursor-pointer"
+        >
+          <span className="flex items-center gap-3.5">
+            <span className="w-9 h-9 rounded-xl bg-[#F45B69]/15 flex items-center justify-center shrink-0">
+              <LogOut className="w-4 h-4 text-[#F45B69]" />
+            </span>
+            <span className="text-sm font-medium text-[#FFB3BB]">Sign Out</span>
+          </span>
+        </button>
+      </section>
+
+      {/* Public Profile Card Modal (My Home) */}
+      {profileCardOpen && (
+        <ProfileCardModal
+          user={user}
+          bio={bio}
+          extras={extras}
+          social={social}
+          giftsSent={giftsSent}
+          giftsReceived={giftsReceived}
+          leaderboard={leaderboard}
+          rooms={rooms}
+          initialTab={profileInitialTab}
+          onClose={() => setProfileCardOpen(false)}
+          onUpdateBio={onUpdateProfile}
+          onUpdatePhoto={onUpdatePhoto}
+          onUpdateBackground={onUpdateBackground}
+          onUpdateSocial={onUpdateSocial}
+          onSendGift={onOpenCharm}
+          onOpenChat={onOpenChats}
+          onOpenFamily={onOpenFamily}
+          onOpenSettings={onOpenSettings}
+          onSelectRoom={onSelectRoom}
+          onToast={onCopyToast}
+        />
+      )}
+
+      {bffModalOpen && (
+        <BffSpaceModal
+          user={user}
+          customAvatarUrl={extras.customAvatarUrl}
+          bonds={bffBonds}
+          onClose={() => setBffModalOpen(false)}
+          onUpdateMotto={(bondId, motto) => {
+            const updated = updateBffBondMotto(user.uid, bondId, motto);
+            setBffBonds(updated);
+            onCopyToast('Relationship motto saved!');
+          }}
+        />
+      )}
+    </div>
+  );
+}

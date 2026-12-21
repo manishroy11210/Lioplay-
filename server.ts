@@ -1,0 +1,1249 @@
+import express from 'express';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+import { WebSocketServer, WebSocket } from 'ws';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProd = process.env.NODE_ENV === 'production';
+
+function computeBuildVersion(): string {
+  try {
+    const candidates = [
+      path.resolve(__dirname, 'dist', 'index.html'),
+      path.resolve(__dirname, 'package.json'),
+      path.resolve(__dirname, 'src', 'App.tsx'),
+    ];
+    let latestMtime = 0;
+    for (const p of candidates) {
+      if (fs.existsSync(p)) {
+        const stat = fs.statSync(p);
+        if (stat.mtimeMs > latestMtime) latestMtime = stat.mtimeMs;
+      }
+    }
+    return latestMtime > 0 ? String(Math.floor(latestMtime)) : String(Date.now());
+  } catch {
+    return String(Date.now());
+  }
+}
+
+const APP_BUILD_VERSION = computeBuildVersion();
+
+interface SeatState {
+  seatIndex: number;
+  userId: string;
+  displayName: string;
+  photoURL?: string;
+  muted: boolean;
+  speaking: boolean;
+  locked: boolean;
+}
+
+interface Participant {
+  clientId: string;
+  userId: string;
+  displayName: string;
+  photoURL?: string;
+  roomId: string;
+  ws: WebSocket;
+}
+
+type RoomMode = 'normal' | 'auction' | 'video' | 'game';
+type RelationshipTagId = 'bro' | 'siblings' | 'confidant' | 'bestie' | 'guardian';
+type AuctionSubMode = 'bidding' | 'relationship';
+
+interface UserRoomTagSummary {
+  tagId: RelationshipTagId;
+  level: number;
+  partnerName: string;
+  exp: number;
+}
+
+interface AuctionState {
+  subMode: AuctionSubMode;
+  active: boolean;
+  relationshipTagId: RelationshipTagId | null;
+  subjectUid?: string | null;
+  subjectName?: string | null;
+  subjectPhoto?: string | null;
+  partnerBUid?: string | null;
+  partnerBName?: string | null;
+  partnerBPhoto?: string | null;
+  relationshipExp: number;
+  itemName: string;
+  startingBid: number;
+  currentBid: number;
+  highestBidderUid?: string;
+  highestBidderName?: string;
+  highestBidderPhoto?: string;
+  startedBy?: string;
+  endedAt?: number;
+}
+
+interface RoomGameResult {
+  id: string;
+  gameType: 'dice' | 'truth' | 'dare' | 'quiz';
+  value: string;
+  triggeredBy: string;
+  timestamp: number;
+}
+
+interface RoomLiveState {
+  roomId: string;
+  hostUid?: string;
+  seats: SeatState[];
+  participants: Map<string, Participant>;
+  lockedSeats: Set<number>;
+  roomAdminUids: Set<string>;
+  roomAdminsLoaded: boolean;
+  sideSeatEnabled: boolean;
+  roomMode: RoomMode;
+  youtubeVideoId: string | null;
+  badgeUids: Set<string>;
+  userTags: Map<string, UserRoomTagSummary>;
+  auction: AuctionState | null;
+  lastGame: RoomGameResult | null;
+  kickedUsers: Map<string, number>;
+  lastPrompt: {
+    id: string;
+    mode: 'truth' | 'dare' | 'quiz';
+    prompt: string;
+    triggeredBy: string;
+    timestamp: number;
+  } | null;
+  p2pConnected: Map<string, Set<string>>;
+}
+
+// Seat 0 = Owner Seat, Seats 1-9 = 9 Stage Seats, Seat 10 = Owner Side Seat
+const MAX_SEATS = 11;
+const MAX_VOICE_FRAME_BYTES = 16384;
+const MAX_VOICE_BACKPRESSURE_BYTES = 524288;
+const rooms = new Map<string, RoomLiveState>();
+
+function extractYoutubeVideoId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (parsed.hostname.includes('youtu.be') && segments[0] && /^[a-zA-Z0-9_-]{11}$/.test(segments[0])) {
+      return segments[0];
+    }
+    const markerIdx = segments.findIndex((s) => s === 'shorts' || s === 'embed' || s === 'live');
+    if (markerIdx >= 0 && segments[markerIdx + 1] && /^[a-zA-Z0-9_-]{11}$/.test(segments[markerIdx + 1])) {
+      return segments[markerIdx + 1];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function createDefaultAuction(): AuctionState {
+  return {
+    subMode: 'bidding',
+    active: false,
+    relationshipTagId: null,
+    subjectUid: null,
+    subjectName: null,
+    subjectPhoto: null,
+    partnerBUid: null,
+    partnerBName: null,
+    partnerBPhoto: null,
+    relationshipExp: 0,
+    itemName: 'BFF Relationship Tag',
+    startingBid: 0,
+    currentBid: 0,
+  };
+}
+
+function sanitizeTagId(raw: unknown): RelationshipTagId | null {
+  if (
+    raw === 'bro' ||
+    raw === 'siblings' ||
+    raw === 'confidant' ||
+    raw === 'bestie' ||
+    raw === 'guardian'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function getOrCreateRoom(roomId: string): RoomLiveState {
+  const safeId = String(roomId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  let room = rooms.get(safeId);
+  if (!room) {
+    room = {
+      roomId: safeId,
+      seats: [],
+      participants: new Map(),
+      lockedSeats: new Set(),
+      roomAdminUids: new Set(),
+      roomAdminsLoaded: false,
+      sideSeatEnabled: true,
+      roomMode: 'normal',
+      youtubeVideoId: null,
+      badgeUids: new Set(),
+      userTags: new Map(),
+      auction: null,
+      lastGame: null,
+      kickedUsers: new Map(),
+      lastPrompt: null,
+      p2pConnected: new Map(),
+    };
+    rooms.set(safeId, room);
+  }
+  return room;
+}
+
+function serializeRoom(room: RoomLiveState) {
+  return {
+    roomId: room.roomId,
+    seats: room.seats,
+    lockedSeats: Array.from(room.lockedSeats),
+    roomAdminUids: Array.from(room.roomAdminUids),
+    sideSeatEnabled: room.sideSeatEnabled,
+    roomMode: room.roomMode,
+    youtubeVideoId: room.youtubeVideoId,
+    badgeUids: Array.from(room.badgeUids),
+    userTags: Object.fromEntries(room.userTags.entries()),
+    auction: room.auction,
+    lastGame: room.lastGame,
+    participantCount: room.participants.size,
+    participants: Array.from(room.participants.values()).map((p) => ({
+      clientId: p.clientId,
+      userId: p.userId,
+      displayName: p.displayName,
+      photoURL: p.photoURL,
+    })),
+    lastPrompt: room.lastPrompt,
+  };
+}
+
+function isRoomModerator(room: RoomLiveState, userId: string): boolean {
+  return Boolean((room.hostUid && userId === room.hostUid) || room.roomAdminUids.has(userId));
+}
+
+function sendToUser(room: RoomLiveState, targetUserId: string, payload: Record<string, unknown>) {
+  const raw = JSON.stringify(payload);
+  for (const participant of room.participants.values()) {
+    if (participant.userId === targetUserId && participant.ws.readyState === WebSocket.OPEN) {
+      participant.ws.send(raw);
+    }
+  }
+}
+
+function broadcastModerationAudit(
+  room: RoomLiveState,
+  sender: Participant,
+  targetUserId: string,
+  targetName: string,
+  action: 'muted' | 'unmuted' | 'removed_seat' | 'kicked' | 'lifted' | 'locked',
+  text: string,
+) {
+  const auditId = `mod_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  broadcast(room, {
+    type: 'chat:message',
+    message: {
+      id: auditId,
+      senderUid: sender.userId,
+      senderName: 'Moderation',
+      text,
+      kind: 'system',
+      createdAt: Date.now(),
+    },
+  });
+  broadcast(room, {
+    type: 'moderation:audit',
+    action,
+    targetUserId,
+    targetName,
+    byName: sender.displayName,
+    text,
+  });
+}
+
+function broadcast(room: RoomLiveState, payload: Record<string, unknown>, excludeClientId?: string) {
+  const raw = JSON.stringify(payload);
+  for (const participant of room.participants.values()) {
+    if (excludeClientId && participant.clientId === excludeClientId) continue;
+    if (participant.ws.readyState === WebSocket.OPEN) {
+      participant.ws.send(raw);
+    }
+  }
+}
+
+function sendToClient(room: RoomLiveState, targetClientId: string, payload: Record<string, unknown>) {
+  const target = room.participants.get(targetClientId);
+  if (target && target.ws.readyState === WebSocket.OPEN) {
+    target.ws.send(JSON.stringify(payload));
+  }
+}
+
+function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/version', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ version: APP_BUILD_VERSION });
+  });
+
+  app.get('/api/rooms/live', (_req, res) => {
+    const summary: Record<string, { speakers: number; listeners: number }> = {};
+    for (const [roomId, room] of rooms.entries()) {
+      summary[roomId] = {
+        speakers: room.seats.length,
+        listeners: room.participants.size,
+      };
+    }
+    res.json({ rooms: summary });
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws: WebSocket) => {
+    let activeClientId: string | null = null;
+    let activeRoomId: string | null = null;
+
+    const cleanup = () => {
+      if (!activeRoomId || !activeClientId) return;
+      const room = rooms.get(activeRoomId);
+      if (!room) return;
+      const departing = room.participants.get(activeClientId);
+      room.participants.delete(activeClientId);
+      room.p2pConnected.delete(activeClientId);
+      for (const peerSet of room.p2pConnected.values()) {
+        peerSet.delete(activeClientId);
+      }
+      if (departing) {
+        const stillConnected = Array.from(room.participants.values()).some(
+          (p) => p.userId === departing.userId,
+        );
+        if (!stillConnected) {
+          room.seats = room.seats.filter((s) => s.userId !== departing.userId);
+        }
+        broadcast(room, {
+          type: 'user:left',
+          clientId: activeClientId,
+          userId: departing.userId,
+          state: serializeRoom(room),
+        });
+      }
+      if (room.participants.size === 0 && room.seats.length === 0) {
+        rooms.delete(activeRoomId);
+      }
+      activeClientId = null;
+      activeRoomId = null;
+    };
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        if (!activeRoomId || !activeClientId) return;
+        const room = rooms.get(activeRoomId);
+        if (!room) return;
+        const sender = room.participants.get(activeClientId);
+        if (!sender) return;
+        const senderSeat = room.seats.find((s) => s.userId === sender.userId);
+        if (!senderSeat || senderSeat.muted) return;
+
+        let pcmBuf: Buffer;
+        if (Buffer.isBuffer(data)) {
+          pcmBuf = data;
+        } else if (Array.isArray(data)) {
+          pcmBuf = Buffer.concat(data);
+        } else {
+          pcmBuf = Buffer.from(data as ArrayBuffer);
+        }
+        if (pcmBuf.length < 2 || pcmBuf.length > MAX_VOICE_FRAME_BYTES) return;
+        if (pcmBuf.length % 2 !== 0) {
+          pcmBuf = pcmBuf.subarray(0, pcmBuf.length - 1);
+        }
+
+        const clientIdBuf = Buffer.from(activeClientId, 'utf8');
+        if (clientIdBuf.length === 0 || clientIdBuf.length > 255) return;
+        const packet = Buffer.allocUnsafe(1 + clientIdBuf.length + pcmBuf.length);
+        packet[0] = clientIdBuf.length;
+        clientIdBuf.copy(packet, 1);
+        pcmBuf.copy(packet, 1 + clientIdBuf.length);
+
+        for (const participant of room.participants.values()) {
+          if (participant.clientId === activeClientId) continue;
+          if (participant.ws.readyState !== WebSocket.OPEN) continue;
+          if (participant.ws.bufferedAmount > MAX_VOICE_BACKPRESSURE_BYTES) continue;
+          participant.ws.send(packet, { binary: true });
+        }
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+
+      const type = String(msg.type || '');
+
+      if (type === 'room:join') {
+        cleanup();
+        const roomId = sanitizeText(msg.roomId, 80).replace(/[^a-zA-Z0-9_-]/g, '');
+        const clientId = sanitizeText(msg.clientId, 80);
+        const userId = sanitizeText(msg.userId, 128);
+        const hostUid = sanitizeText(msg.hostUid, 128);
+        const displayName = sanitizeText(msg.displayName, 50) || 'Guest';
+        const photoURL = sanitizeText(msg.photoURL, 300) || undefined;
+
+        if (!roomId || !clientId || !userId) return;
+
+        const room = getOrCreateRoom(roomId);
+        if (hostUid && !room.hostUid) {
+          room.hostUid = hostUid;
+        }
+
+        const kickExpiry = room.kickedUsers.get(userId);
+        if (kickExpiry && kickExpiry > Date.now() && userId !== room.hostUid) {
+          ws.send(
+            JSON.stringify({
+              type: 'moderation:kicked',
+              byName: 'Room Moderation',
+            }),
+          );
+          return;
+        }
+        if (kickExpiry && kickExpiry <= Date.now()) {
+          room.kickedUsers.delete(userId);
+        }
+
+        if (Array.isArray(msg.adminUids) && (userId === room.hostUid || !room.roomAdminsLoaded)) {
+          room.roomAdminUids = new Set(
+            msg.adminUids
+              .map((id) => sanitizeText(id, 128))
+              .filter((id) => Boolean(id) && id !== room.hostUid)
+              .slice(0, 20),
+          );
+          room.roomAdminsLoaded = true;
+        }
+
+        activeClientId = clientId;
+        activeRoomId = roomId;
+
+        room.participants.set(clientId, {
+          clientId,
+          userId,
+          displayName,
+          photoURL,
+          roomId,
+          ws,
+        });
+
+        if (msg.hasRoomBadge === true) {
+          room.badgeUids.add(userId);
+        }
+
+        if (msg.userTag && typeof msg.userTag === 'object') {
+          const rawTag = msg.userTag as Record<string, unknown>;
+          const tid = sanitizeTagId(rawTag.tagId);
+          if (tid) {
+            room.userTags.set(userId, {
+              tagId: tid,
+              level: Math.max(1, Math.min(4, Math.floor(Number(rawTag.level) || 1))),
+              partnerName: sanitizeText(rawTag.partnerName, 50) || 'Friend',
+              exp: Math.max(0, Math.floor(Number(rawTag.exp) || 0)),
+            });
+          }
+        }
+
+        // Automatically seat the room owner on Owner Seat (seatIndex 0) on room entry
+        if (room.hostUid && userId === room.hostUid) {
+          const existingOwnerSeat = room.seats.find(
+            (s) => s.seatIndex === 0 && s.userId === userId,
+          );
+          if (existingOwnerSeat) {
+            existingOwnerSeat.displayName = displayName;
+            existingOwnerSeat.photoURL = photoURL;
+          } else {
+            room.seats = room.seats.filter((s) => s.userId !== userId && s.seatIndex !== 0);
+            room.seats.push({
+              seatIndex: 0,
+              userId,
+              displayName,
+              photoURL,
+              muted: true,
+              speaking: false,
+              locked: false,
+            });
+            room.seats.sort((a, b) => a.seatIndex - b.seatIndex);
+          }
+        }
+
+        ws.send(JSON.stringify({ type: 'room:init', state: serializeRoom(room) }));
+        broadcast(
+          room,
+          {
+            type: 'user:joined',
+            clientId,
+            userId,
+            displayName,
+            state: serializeRoom(room),
+          },
+          clientId,
+        );
+        return;
+      }
+
+      if (!activeRoomId || !activeClientId) return;
+      const room = rooms.get(activeRoomId);
+      if (!room) return;
+      const sender = room.participants.get(activeClientId);
+      if (!sender) return;
+
+      if (type === 'room:leave') {
+        cleanup();
+        return;
+      }
+
+      if (type === 'seat:claim') {
+        const seatIndex = Number(msg.seatIndex);
+        if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= MAX_SEATS) return;
+        if (seatIndex === 10 && !room.sideSeatEnabled) return;
+        if (room.hostUid) {
+          const isRoomOwner = sender.userId === room.hostUid;
+          if (isRoomOwner && seatIndex > 0) return;
+          if (!isRoomOwner && seatIndex === 0) return;
+        }
+        if (room.lockedSeats.has(seatIndex)) return;
+        const alreadyOccupied = room.seats.find((s) => s.seatIndex === seatIndex && s.userId !== sender.userId);
+        if (alreadyOccupied) return;
+
+        room.seats = room.seats.filter((s) => s.userId !== sender.userId);
+        room.seats.push({
+          seatIndex,
+          userId: sender.userId,
+          displayName: sender.displayName,
+          photoURL: sender.photoURL,
+          muted: Boolean(msg.muted ?? true),
+          speaking: false,
+          locked: false,
+        });
+        room.seats.sort((a, b) => a.seatIndex - b.seatIndex);
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'seat:leave') {
+        room.seats = room.seats.filter((s) => s.userId !== sender.userId);
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'seat:mute') {
+        const muted = Boolean(msg.muted);
+        const seat = room.seats.find((s) => s.userId === sender.userId);
+        if (seat) {
+          seat.muted = muted;
+          if (muted) {
+            seat.speaking = false;
+          } else {
+            // Speaker just unmuted: ensure all listeners receive WS relay until they re-verify inbound WebRTC
+            for (const peerSet of room.p2pConnected.values()) {
+              peerSet.delete(activeClientId);
+            }
+          }
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        }
+        return;
+      }
+
+      if (type === 'seat:lock') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const seatIndex = Number(msg.seatIndex);
+        if (!Number.isInteger(seatIndex) || seatIndex < 1 || seatIndex >= MAX_SEATS) return;
+        if (room.lockedSeats.has(seatIndex)) {
+          room.lockedSeats.delete(seatIndex);
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcastModerationAudit(
+            room,
+            sender,
+            '',
+            `Seat ${seatIndex}`,
+            'locked',
+            `Seat ${seatIndex} was unlocked by ${sender.displayName}`,
+          );
+        } else {
+          const occupiedSeat = room.seats.find((s) => s.seatIndex === seatIndex);
+          if (occupiedSeat) {
+            room.seats = room.seats.filter((s) => s.seatIndex !== seatIndex);
+            sendToUser(room, occupiedSeat.userId, {
+              type: 'moderation:removed_seat',
+              byName: sender.displayName,
+            });
+          }
+          room.lockedSeats.add(seatIndex);
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcastModerationAudit(
+            room,
+            sender,
+            occupiedSeat?.userId || '',
+            occupiedSeat?.displayName || `Seat ${seatIndex}`,
+            'locked',
+            `Seat ${seatIndex} was locked by ${sender.displayName}`,
+          );
+        }
+        return;
+      }
+
+      if (type === 'room:admins_sync') {
+        if (!room.hostUid || sender.userId !== room.hostUid) return;
+        if (!Array.isArray(msg.adminUids)) return;
+        room.roomAdminUids = new Set(
+          msg.adminUids
+            .map((id) => sanitizeText(id, 128))
+            .filter((id) => Boolean(id) && id !== room.hostUid)
+            .slice(0, 20),
+        );
+        room.roomAdminsLoaded = true;
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'seat:admin_mute') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const targetUserId = sanitizeText(msg.targetUserId, 128);
+        if (!targetUserId || targetUserId === room.hostUid) return;
+        if (sender.userId !== room.hostUid && room.roomAdminUids.has(targetUserId)) return;
+        const muted = Boolean(msg.muted);
+        const targetSeat = room.seats.find((s) => s.userId === targetUserId);
+        if (targetSeat) {
+          targetSeat.muted = muted;
+          if (muted) targetSeat.speaking = false;
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          if (muted) {
+            sendToUser(room, targetUserId, {
+              type: 'moderation:muted',
+              byName: sender.displayName,
+            });
+          }
+          broadcastModerationAudit(
+            room,
+            sender,
+            targetUserId,
+            targetSeat.displayName,
+            muted ? 'muted' : 'unmuted',
+            `${targetSeat.displayName}'s mic was ${muted ? 'muted' : 'unmuted'} by ${sender.displayName}`,
+          );
+        }
+        return;
+      }
+
+      if (type === 'seat:admin_remove') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const targetUserId = sanitizeText(msg.targetUserId, 128);
+        if (!targetUserId || targetUserId === room.hostUid) return;
+        if (sender.userId !== room.hostUid && room.roomAdminUids.has(targetUserId)) return;
+        const targetSeat = room.seats.find((s) => s.userId === targetUserId);
+        if (targetSeat) {
+          room.seats = room.seats.filter((s) => s.userId !== targetUserId);
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          sendToUser(room, targetUserId, {
+            type: 'moderation:removed_seat',
+            byName: sender.displayName,
+          });
+          broadcastModerationAudit(
+            room,
+            sender,
+            targetUserId,
+            targetSeat.displayName,
+            'removed_seat',
+            `${targetSeat.displayName} was removed from Seat ${targetSeat.seatIndex} by ${sender.displayName}`,
+          );
+        }
+        return;
+      }
+
+      if (type === 'seat:admin_lift') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const targetUserId = sanitizeText(msg.targetUserId, 128);
+        const seatIndex = Number(msg.seatIndex);
+        if (!targetUserId || targetUserId === room.hostUid) return;
+        if (!Number.isInteger(seatIndex) || seatIndex < 1 || seatIndex >= MAX_SEATS) return;
+
+        const targetParticipant = Array.from(room.participants.values()).find(
+          (p) => p.userId === targetUserId,
+        );
+        if (!targetParticipant) return;
+
+        room.lockedSeats.delete(seatIndex);
+        const displacedSeat = room.seats.find(
+          (s) => s.seatIndex === seatIndex && s.userId !== targetUserId,
+        );
+        if (displacedSeat) {
+          sendToUser(room, displacedSeat.userId, {
+            type: 'moderation:removed_seat',
+            byName: sender.displayName,
+          });
+        }
+
+        room.seats = room.seats.filter(
+          (s) => s.userId !== targetUserId && s.seatIndex !== seatIndex,
+        );
+        room.seats.push({
+          seatIndex,
+          userId: targetParticipant.userId,
+          displayName: targetParticipant.displayName,
+          photoURL: targetParticipant.photoURL,
+          muted: true,
+          speaking: false,
+          locked: false,
+        });
+        room.seats.sort((a, b) => a.seatIndex - b.seatIndex);
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        sendToUser(room, targetUserId, {
+          type: 'moderation:lifted',
+          seatIndex,
+          byName: sender.displayName,
+        });
+        broadcastModerationAudit(
+          room,
+          sender,
+          targetUserId,
+          targetParticipant.displayName,
+          'lifted',
+          `${targetParticipant.displayName} was lifted to Seat ${seatIndex} by ${sender.displayName}`,
+        );
+        return;
+      }
+
+      if (type === 'room:kick') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const targetUserId = sanitizeText(msg.targetUserId, 128);
+        if (!targetUserId || targetUserId === room.hostUid) return;
+        if (sender.userId !== room.hostUid && room.roomAdminUids.has(targetUserId)) return;
+
+        const seatMatch = room.seats.find((s) => s.userId === targetUserId);
+        const participantMatch = Array.from(room.participants.values()).find(
+          (p) => p.userId === targetUserId,
+        );
+        const targetName = seatMatch?.displayName || participantMatch?.displayName || 'Member';
+
+        room.seats = room.seats.filter((s) => s.userId !== targetUserId);
+        room.kickedUsers.set(targetUserId, Date.now() + 5 * 60 * 1000);
+        sendToUser(room, targetUserId, {
+          type: 'moderation:kicked',
+          byName: sender.displayName,
+        });
+        for (const [cid, p] of Array.from(room.participants.entries())) {
+          if (p.userId === targetUserId) {
+            room.participants.delete(cid);
+            room.p2pConnected.delete(cid);
+            for (const peerSet of room.p2pConnected.values()) {
+              peerSet.delete(cid);
+            }
+          }
+        }
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        broadcastModerationAudit(
+          room,
+          sender,
+          targetUserId,
+          targetName,
+          'kicked',
+          `${targetName} was kicked from the room by ${sender.displayName}`,
+        );
+        return;
+      }
+
+      if (type === 'speaking:state') {
+        const speaking = Boolean(msg.speaking);
+        const seat = room.seats.find((s) => s.userId === sender.userId);
+        if (seat && !seat.muted && seat.speaking !== speaking) {
+          seat.speaking = speaking;
+          broadcast(room, {
+            type: 'speaking:updated',
+            userId: sender.userId,
+            speaking,
+          });
+        }
+        return;
+      }
+
+      if (type === 'chat:send') {
+        const text = sanitizeText(msg.text, 240);
+        const msgId = sanitizeText(msg.id, 80) || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        if (!text) return;
+        broadcast(room, {
+          type: 'chat:message',
+          message: {
+            id: msgId,
+            senderUid: sender.userId,
+            senderName: sender.displayName,
+            text,
+            kind: sanitizeText(msg.kind, 20) || 'chat',
+            createdAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (type === 'gift:send') {
+        const eventId = sanitizeText(msg.id, 80) || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const giftName = sanitizeText(msg.giftName, 50);
+        const giftTypeId = sanitizeText(msg.giftTypeId, 40);
+        const recipientName = sanitizeText(msg.recipientName, 50);
+        const quantity = Math.max(1, Math.min(10, Math.floor(Number(msg.quantity) || 1)));
+        const charmAwarded = Math.max(1, Math.min(100000, Math.floor(Number(msg.charmAwarded) || 0)));
+        const tagId = sanitizeTagId(msg.tagId);
+        const tagLevel = tagId ? Math.max(1, Math.min(4, Math.floor(Number(msg.tagLevel) || 1))) : undefined;
+        if (!giftName || !giftTypeId) return;
+
+        // Advance Relationship Advancement meter automatically when gifts are sent in that mode
+        if (room.roomMode === 'auction' && room.auction?.subMode === 'relationship') {
+          room.auction = {
+            ...room.auction,
+            relationshipExp: (room.auction.relationshipExp || 0) + charmAwarded,
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        }
+
+        broadcast(room, {
+          type: 'gift:event',
+          gift: {
+            id: eventId,
+            senderUid: sender.userId,
+            senderName: sender.displayName,
+            recipientName: recipientName || 'Room Stage',
+            giftTypeId,
+            giftName,
+            quantity,
+            charmAwarded,
+            ...(tagId ? { tagId, tagLevel } : {}),
+            createdAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (type === 'room:tag_award') {
+        const targetUid = sanitizeText(msg.targetUid, 128);
+        const tagId = sanitizeTagId(msg.tagId);
+        const partnerName = sanitizeText(msg.partnerName, 50) || sender.displayName;
+        const level = Math.max(1, Math.min(4, Math.floor(Number(msg.level) || 1)));
+        const exp = Math.max(0, Math.floor(Number(msg.exp) || 0));
+        if (!targetUid || !tagId) return;
+
+        room.userTags.set(targetUid, { tagId, level, partnerName, exp });
+        room.userTags.set(sender.userId, {
+          tagId,
+          level,
+          partnerName: sanitizeText(msg.targetName, 50) || partnerName,
+          exp,
+        });
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'room:side_seat_toggle') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const enabled = Boolean(msg.enabled);
+        room.sideSeatEnabled = enabled;
+        if (!enabled) {
+          const displaced = room.seats.find((s) => s.seatIndex === 10);
+          if (displaced) {
+            room.seats = room.seats.filter((s) => s.seatIndex !== 10);
+            sendToUser(room, displaced.userId, {
+              type: 'moderation:removed_seat',
+              byName: sender.displayName,
+            });
+          }
+          room.lockedSeats.delete(10);
+        }
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'room:badge_join') {
+        const joined = msg.joined !== false;
+        if (joined) {
+          room.badgeUids.add(sender.userId);
+        } else {
+          room.badgeUids.delete(sender.userId);
+        }
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'room:mode_change') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const modeRaw = sanitizeText(msg.mode, 16);
+        const nextMode: RoomMode =
+          modeRaw === 'auction' || modeRaw === 'video' || modeRaw === 'game' ? modeRaw : 'normal';
+        room.roomMode = nextMode;
+        if (nextMode === 'auction' && !room.auction) {
+          room.auction = createDefaultAuction();
+        }
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        broadcast(room, {
+          type: 'chat:message',
+          message: {
+            id: `mode_${Date.now()}`,
+            senderUid: sender.userId,
+            senderName: 'system',
+            text: `Owner changed the mode`,
+            kind: 'system',
+            createdAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (type === 'room:video_set') {
+        if (!isRoomModerator(room, sender.userId)) return;
+        const videoId = extractYoutubeVideoId(msg.urlOrId);
+        room.youtubeVideoId = videoId;
+        room.roomMode = 'video';
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'room:auction_action') {
+        const action = sanitizeText(msg.action, 24);
+        const currentAuc = room.auction || createDefaultAuction();
+
+        if (action === 'set_submode') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          const subMode: AuctionSubMode = msg.subMode === 'relationship' ? 'relationship' : 'bidding';
+          room.roomMode = 'auction';
+          room.auction = { ...currentAuc, subMode };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcast(room, {
+            type: 'chat:message',
+            message: {
+              id: `auc_sub_${Date.now()}`,
+              senderUid: sender.userId,
+              senderName: 'system',
+              text:
+                subMode === 'relationship'
+                  ? 'Owner switched the game to relationship advancement mode'
+                  : 'Owner switched the game to bidding mode',
+              kind: 'system',
+              createdAt: Date.now(),
+            },
+          });
+          return;
+        }
+
+        if (action === 'set_tag') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          const tagId = sanitizeTagId(msg.relationshipTagId);
+          room.auction = {
+            ...currentAuc,
+            relationshipTagId: tagId,
+            itemName: tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : 'BFF Relationship Tag',
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          return;
+        }
+
+        if (action === 'set_price') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          const price = Math.max(0, Math.min(1000000, Math.floor(Number(msg.startingBid) || 0)));
+          room.auction = {
+            ...currentAuc,
+            startingBid: price,
+            currentBid: currentAuc.active ? Math.max(currentAuc.currentBid, price) : price,
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          return;
+        }
+
+        if (action === 'set_subject') {
+          const slot = msg.slot === 'partnerB' ? 'partnerB' : 'subject';
+          const targetUid = sanitizeText(msg.targetUid, 128) || sender.userId;
+          const isSelf = targetUid === sender.userId;
+          if (!isSelf && !isRoomModerator(room, sender.userId)) return;
+          const participant = Array.from(room.participants.values()).find((p) => p.userId === targetUid);
+          const targetName = sanitizeText(msg.targetName, 50) || participant?.displayName || sender.displayName;
+          const targetPhoto = sanitizeText(msg.targetPhoto, 300) || participant?.photoURL || sender.photoURL;
+
+          room.auction =
+            slot === 'partnerB'
+              ? {
+                  ...currentAuc,
+                  partnerBUid: targetUid,
+                  partnerBName: targetName,
+                  partnerBPhoto: targetPhoto || null,
+                }
+              : {
+                  ...currentAuc,
+                  subjectUid: targetUid,
+                  subjectName: targetName,
+                  subjectPhoto: targetPhoto || null,
+                };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          return;
+        }
+
+        if (action === 'clear_subject') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          const slot = msg.slot === 'partnerB' ? 'partnerB' : 'subject';
+          room.auction =
+            slot === 'partnerB'
+              ? { ...currentAuc, partnerBUid: null, partnerBName: null, partnerBPhoto: null }
+              : { ...currentAuc, subjectUid: null, subjectName: null, subjectPhoto: null };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          return;
+        }
+
+        if (action === 'advance_gift') {
+          const delta = Math.max(1, Math.min(100000, Math.floor(Number(msg.amount) || 0)));
+          room.auction = {
+            ...currentAuc,
+            subMode: 'relationship',
+            relationshipExp: (currentAuc.relationshipExp || 0) + delta,
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          return;
+        }
+
+        if (action === 'start') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          const tagId = sanitizeTagId(msg.relationshipTagId) ?? currentAuc.relationshipTagId;
+          const itemName =
+            sanitizeText(msg.itemName, 60) ||
+            (tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : currentAuc.itemName) ||
+            'BFF Relationship Tag';
+          const startingBid = Math.max(
+            10,
+            Math.min(1000000, Math.floor(Number(msg.startingBid) || currentAuc.startingBid || 100)),
+          );
+          room.roomMode = 'auction';
+          room.auction = {
+            ...currentAuc,
+            subMode: 'bidding',
+            active: true,
+            relationshipTagId: tagId,
+            itemName,
+            startingBid,
+            currentBid: startingBid,
+            highestBidderUid: undefined,
+            highestBidderName: undefined,
+            highestBidderPhoto: undefined,
+            startedBy: sender.displayName,
+            endedAt: undefined,
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcast(room, {
+            type: 'chat:message',
+            message: {
+              id: `auc_start_${Date.now()}`,
+              senderUid: sender.userId,
+              senderName: sender.displayName,
+              text: `Started bidding for "${itemName}" at ${startingBid.toLocaleString()} Lio Coin!`,
+              kind: 'system',
+              createdAt: Date.now(),
+            },
+          });
+          return;
+        }
+
+        if (action === 'bid') {
+          if (!room.auction || !room.auction.active) return;
+          const bidAmount = Math.floor(Number(msg.amount) || 0);
+          const minRequired = room.auction.highestBidderUid
+            ? room.auction.currentBid + 10
+            : room.auction.startingBid;
+          if (bidAmount < minRequired || bidAmount > 10000000) return;
+          room.auction = {
+            ...room.auction,
+            currentBid: bidAmount,
+            highestBidderUid: sender.userId,
+            highestBidderName: sender.displayName,
+            highestBidderPhoto: sender.photoURL,
+          };
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcast(room, {
+            type: 'chat:message',
+            message: {
+              id: `auc_bid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              senderUid: sender.userId,
+              senderName: sender.displayName,
+              text: `Bid ${bidAmount.toLocaleString()} Lio Coin for "${room.auction.itemName}"!`,
+              kind: 'game',
+              createdAt: Date.now(),
+            },
+          });
+          return;
+        }
+
+        if (action === 'end') {
+          if (!isRoomModerator(room, sender.userId)) return;
+          if (!room.auction) return;
+          const endedAuction: AuctionState = {
+            ...room.auction,
+            active: false,
+            endedAt: Date.now(),
+          };
+          room.auction = endedAuction;
+          if (endedAuction.highestBidderUid && endedAuction.relationshipTagId) {
+            room.userTags.set(endedAuction.highestBidderUid, {
+              tagId: endedAuction.relationshipTagId,
+              level: 1,
+              partnerName: endedAuction.subjectName || sender.displayName,
+              exp: endedAuction.currentBid,
+            });
+          }
+          broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          broadcast(room, {
+            type: 'chat:message',
+            message: {
+              id: `auc_end_${Date.now()}`,
+              senderUid: sender.userId,
+              senderName: sender.displayName,
+              text: endedAuction.highestBidderName
+                ? `Bidding closed! ${endedAuction.highestBidderName} won "${endedAuction.itemName}" (${endedAuction.currentBid.toLocaleString()} Coins)`
+                : `Bidding closed for "${endedAuction.itemName}" with no bids.`,
+              kind: 'system',
+              createdAt: Date.now(),
+            },
+          });
+          return;
+        }
+        return;
+      }
+
+      if (type === 'room:game_action') {
+        const gameRaw = sanitizeText(msg.gameType, 16);
+        const gameType: 'dice' | 'truth' | 'dare' | 'quiz' =
+          gameRaw === 'truth' || gameRaw === 'dare' || gameRaw === 'quiz' ? gameRaw : 'dice';
+        const value = sanitizeText(msg.value, 220);
+        if (!value) return;
+        room.roomMode = 'game';
+        room.lastGame = {
+          id: `g_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          gameType,
+          value,
+          triggeredBy: sender.displayName,
+          timestamp: Date.now(),
+        };
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        broadcast(room, {
+          type: 'chat:message',
+          message: {
+            id: room.lastGame.id,
+            senderUid: sender.userId,
+            senderName: sender.displayName,
+            text: gameType === 'dice' ? `Rolled Dice: ${value}` : `[${gameType.toUpperCase()}] ${value}`,
+            kind: 'game',
+            createdAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (type === 'party:prompt') {
+        const modeRaw = sanitizeText(msg.mode, 16);
+        const mode: 'truth' | 'dare' | 'quiz' =
+          modeRaw === 'dare' ? 'dare' : modeRaw === 'quiz' ? 'quiz' : 'truth';
+        const prompt = sanitizeText(msg.prompt, 240);
+        if (!prompt) return;
+        room.lastPrompt = {
+          id: sanitizeText(msg.id, 80) || `${Date.now()}`,
+          mode,
+          prompt,
+          triggeredBy: sender.displayName,
+          timestamp: Date.now(),
+        };
+        broadcast(room, {
+          type: 'party:prompt',
+          lastPrompt: room.lastPrompt,
+        });
+        return;
+      }
+
+      if (type === 'voice:p2p_state') {
+        const peerClientId = sanitizeText(msg.peerClientId, 80);
+        if (!peerClientId || peerClientId === activeClientId) return;
+        const connectedFlag = Boolean(msg.connected);
+        let peerSet = room.p2pConnected.get(activeClientId);
+        if (connectedFlag) {
+          if (!peerSet) {
+            peerSet = new Set();
+            room.p2pConnected.set(activeClientId, peerSet);
+          }
+          peerSet.add(peerClientId);
+        } else if (peerSet) {
+          peerSet.delete(peerClientId);
+        }
+        return;
+      }
+
+      if (type === 'webrtc:offer' || type === 'webrtc:answer' || type === 'webrtc:ice') {
+        const targetClientId = sanitizeText(msg.targetClientId, 80);
+        if (!targetClientId) return;
+        sendToClient(room, targetClientId, {
+          type,
+          fromClientId: activeClientId,
+          payload: msg.payload,
+        });
+      }
+    });
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      }),
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Lio Play server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Lio Play server:', err);
+  process.exit(1);
+});
