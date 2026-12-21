@@ -76,7 +76,6 @@ import {
   syncFamilyToFirestore,
   syncUserFamilyBadgeToProfile,
   syncUserVipBadgeToProfile,
-  publishLiveAppUpdate,
   updateUserProfileInfo,
 } from './lib/firestoreService';
 import {
@@ -462,12 +461,6 @@ function LioPlayApp() {
           }
           setIsAdmin(role.isAdmin);
           setIsSuperAdmin(role.isSuperAdmin);
-          if (role.isSuperAdmin) {
-            void publishLiveAppUpdate(
-              fbUser.uid,
-              '✨ Lio Play Update Live: VIP Locked, Rankings Charm ≥1 Filtered & Family Leader Controls Active!',
-            );
-          }
           loadUserLists(fbUser.uid);
           loadLeaderboard();
         } catch {

@@ -1516,7 +1516,7 @@ export function VoiceRoomView({
                 });
                 return;
               }
-              if (isHost || isRoomAdmin) {
+              if (isLocked && (isHost || isRoomAdmin)) {
                 setSelectedSeatIndex(seatNumber);
                 setLiftUpPickerOpen(false);
                 return;

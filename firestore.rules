@@ -12,8 +12,10 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
-        && request.auth.token.email == 'manishroy11210@gmail.com';
+        && (
+          request.auth.token.email == 'manishroy11210@gmail.com'
+          || request.auth.uid == 'QKmvnOAcNOXxuLs2SZO18spPDq23'
+        );
     }
 
     function isAdmin() {
@@ -323,8 +325,8 @@ service cloud.firestore {
       return data.keys().hasAll(['configId', 'forceReloadNonce', 'updatedAt'])
         && data.keys().hasOnly(['configId', 'forceReloadNonce', 'announcement', 'updatedByUid', 'updatedAt'])
         && data.configId is string && data.configId == configId && isValidRoomId(data.configId)
-        && data.forceReloadNonce is number && data.forceReloadNonce >= 0 && data.forceReloadNonce <= 1000000000000
-        && isOptionalString(data, 'announcement', 240)
+        && data.forceReloadNonce is number && data.forceReloadNonce >= 0 && data.forceReloadNonce <= 5000000000000
+        && isOptionalString(data, 'announcement', 500)
         && isOptionalString(data, 'updatedByUid', 128)
         && data.updatedAt is timestamp;
     }
@@ -708,7 +710,7 @@ service cloud.firestore {
         && isSignedIn()
         && isAdmin()
         && isValidAppMeta(incoming(), configId)
-        && incoming().configId == existing().configId
+        && (!('configId' in existing()) || incoming().configId == existing().configId)
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }
