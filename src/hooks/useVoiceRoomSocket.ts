@@ -223,6 +223,10 @@ export function useVoiceRoomSocket({
   const localStreamRef = useRef<MediaStream | null>(null);
   const micActiveRef = useRef(false);
   const lastSeatIndexRef = useRef<number | null>(null);
+  const userProfileRef = useRef<{ displayName: string; photoURL?: string }>({
+    displayName: user?.displayName || 'Guest',
+    photoURL: user?.photoURL,
+  });
   const audioCtxRef = useRef<AudioContext | null>(null);
   const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const captureWorkletRef = useRef<AudioWorkletNode | null>(null);
@@ -812,8 +816,8 @@ export function useVoiceRoomSocket({
             hostUid,
             clientId: clientIdRef.current,
             userId: user.uid,
-            displayName: user.displayName,
-            photoURL: user.photoURL,
+            displayName: userProfileRef.current.displayName,
+            photoURL: userProfileRef.current.photoURL,
             adminUids: initialAdminUidsRef.current,
             hasRoomBadge: hasRoomBadgeRef.current,
             vipLevel: vipLevelRef.current,
@@ -1022,12 +1026,30 @@ export function useVoiceRoomSocket({
     roomId,
     hostUid,
     user?.uid,
-    user?.displayName,
-    user?.photoURL,
     playRelayPcmFrame,
     releaseMic,
     sendRaw,
   ]);
+
+  // Update live room profile in place without disconnecting or dropping owner seat
+  useEffect(() => {
+    if (!user) return;
+    const prev = userProfileRef.current;
+    if (prev.displayName === user.displayName && prev.photoURL === user.photoURL) return;
+    userProfileRef.current = {
+      displayName: user.displayName,
+      photoURL: user.photoURL,
+    };
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'room:profile_update',
+          displayName: user.displayName,
+          photoURL: user.photoURL ?? '',
+        }),
+      );
+    }
+  }, [user?.uid, user?.displayName, user?.photoURL]);
 
   const claimSeat = useCallback(
     (seatIndex: number) => {

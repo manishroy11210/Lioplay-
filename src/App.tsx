@@ -349,9 +349,22 @@ function LioPlayApp() {
       if (!uid) return null;
       if (activeRoom && uid === user?.uid) return activeRoom;
       const found = Object.entries(liveRoomUsers).find(([, uids]) => uids.includes(uid));
-      if (!found) return null;
-      const [roomId] = found;
-      return rooms.find((r) => r.roomId === roomId) || (activeRoom?.roomId === roomId ? activeRoom : null);
+      if (found) {
+        const [roomId] = found;
+        return (
+          rooms.find((r) => r.roomId === roomId) ||
+          (activeRoom?.roomId === roomId ? activeRoom : null)
+        );
+      }
+      const cutoff = Date.now() - 120_000;
+      const ownedLive = rooms.find(
+        (r) =>
+          r.status === 'active' &&
+          r.hostUid === uid &&
+          r.ownerOnline &&
+          (r.lastLiveAt || 0) >= cutoff,
+      );
+      return ownedLive || null;
     },
     [activeRoom, user?.uid, liveRoomUsers, rooms],
   );
@@ -360,7 +373,7 @@ function LioPlayApp() {
     void refreshLiveCounts();
     const timer = window.setInterval(() => {
       void refreshLiveCounts();
-    }, 15000);
+    }, 10000);
     return () => window.clearInterval(timer);
   }, [refreshLiveCounts]);
 
@@ -409,6 +422,11 @@ function LioPlayApp() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         setEnteringApp(true);
+        const localExtrasBeforeAuth = loadUserExtras(fbUser.uid);
+        const preferredFallbackPhoto =
+          localExtrasBeforeAuth.customAvatarUrl === ''
+            ? ''
+            : localExtrasBeforeAuth.customAvatarUrl || fbUser.photoURL || undefined;
         const fallbackAccount: UserAccount = {
           uid: fbUser.uid,
           email: fbUser.email || undefined,
@@ -416,7 +434,7 @@ function LioPlayApp() {
             fbUser.displayName ||
             fbUser.email?.split('@')[0] ||
             (fbUser.phoneNumber ? `Player ${fbUser.phoneNumber.slice(-4)}` : 'Lio Play Member'),
-          photoURL: fbUser.photoURL || undefined,
+          photoURL: preferredFallbackPhoto,
           coins: 500,
           charmPoints: 0,
           charmLevel: 1,
@@ -468,6 +486,31 @@ function LioPlayApp() {
             nextExtras = { ...nextExtras, vipActive: false };
             saveUserExtras(fbUser.uid, nextExtras);
             syncUserVipBadgeToProfile(fbUser.uid, { vipActive: false, vipLevel: 0 }).catch(() => {});
+          }
+          // Keep custom uploaded avatar or explicit removal synced with Firestore (never revert to Gmail photo)
+          const remotePhoto = finalAccount.photoURL;
+          const localAvatar = nextExtras.customAvatarUrl;
+          if (remotePhoto === '' || (typeof remotePhoto === 'string' && remotePhoto.startsWith('data:'))) {
+            if (nextExtras.customAvatarUrl !== remotePhoto) {
+              nextExtras = { ...nextExtras, customAvatarUrl: remotePhoto };
+              saveUserExtras(fbUser.uid, nextExtras);
+            }
+          } else if (
+            typeof localAvatar === 'string' &&
+            localAvatar.startsWith('data:') &&
+            localAvatar.length <= 58000
+          ) {
+            // Migrate previously local-only custom avatar to Firestore permanently
+            finalAccount = { ...finalAccount, photoURL: localAvatar };
+            updateUserProfileInfo(fbUser.uid, finalAccount.displayName, '', localAvatar)
+              .then(() => loadLeaderboard())
+              .catch(() => {});
+          } else if (localAvatar === '') {
+            // Migrate previously removed avatar state to Firestore permanently
+            finalAccount = { ...finalAccount, photoURL: '' };
+            updateUserProfileInfo(fbUser.uid, finalAccount.displayName, '', '')
+              .then(() => loadLeaderboard())
+              .catch(() => {});
           }
           setUser(finalAccount);
           setExtras(nextExtras);
@@ -543,6 +586,17 @@ function LioPlayApp() {
 
     const unsubUser = subscribeToUserAccount(uid, (nextAccount) => {
       setUser(nextAccount);
+      if (
+        nextAccount.photoURL === '' ||
+        (typeof nextAccount.photoURL === 'string' && nextAccount.photoURL.startsWith('data:'))
+      ) {
+        setExtras((prev) => {
+          if (prev.customAvatarUrl === nextAccount.photoURL) return prev;
+          const updated = { ...prev, customAvatarUrl: nextAccount.photoURL ?? null };
+          saveUserExtras(uid, updated);
+          return updated;
+        });
+      }
     });
     const unsubLeaderboard = subscribeToLeaderboard((list) => {
       setLeaderboard(list);
@@ -786,10 +840,17 @@ function LioPlayApp() {
       for (const m of social.moments.slice(0, 8)) {
         if (!syncedMomentIdsRef.current.has(m.id)) {
           syncedMomentIdsRef.current.add(m.id);
+          const rawAuthorPhoto = m.authorPhoto || user.photoURL;
+          const safeAuthorPhoto =
+            typeof rawAuthorPhoto === 'string' &&
+            !rawAuthorPhoto.startsWith('data:') &&
+            rawAuthorPhoto.length <= 400
+              ? rawAuthorPhoto
+              : undefined;
           syncUserMomentToFirestore(user.uid, {
             id: m.id,
             authorName: m.authorName || user.displayName,
-            authorPhoto: m.authorPhoto || user.photoURL,
+            authorPhoto: safeAuthorPhoto,
             text: m.text,
             mood: m.mood,
             mediaUrl: m.mediaUrl,
@@ -1363,14 +1424,27 @@ function LioPlayApp() {
 
   const handleUpdateProfilePhoto = async (url: string) => {
     if (!user) return;
-    handleUpdateExtras((prev) => ({ ...prev, customAvatarUrl: url }));
-    if (!url.startsWith('data:') && url.length <= 400) {
-      const currentBio = leaderboard.find((p) => p.uid === user.uid)?.bio || '';
-      await updateUserProfileInfo(user.uid, user.displayName, currentBio, url);
-      setUser((prev) => (prev ? { ...prev, photoURL: url } : null));
-      await loadLeaderboard();
+    if (url.length > 58000) {
+      showToast('Photo bahut badi hai, chhoti image choose karein.');
+      return;
     }
-    showToast('Profile photo updated!');
+    const prevPhoto = user.photoURL;
+    const prevCustomAvatar = extras.customAvatarUrl;
+    const currentBio = leaderboard.find((p) => p.uid === user.uid)?.bio || '';
+
+    // Optimistic local update (empty string '' means explicitly removed, never revert to Gmail)
+    handleUpdateExtras((prev) => ({ ...prev, customAvatarUrl: url }));
+    setUser((prev) => (prev ? { ...prev, photoURL: url } : null));
+
+    try {
+      await updateUserProfileInfo(user.uid, user.displayName, currentBio, url);
+      await loadLeaderboard();
+      showToast(url === '' ? 'Profile photo removed permanently.' : 'Profile photo saved!');
+    } catch {
+      handleUpdateExtras((prev) => ({ ...prev, customAvatarUrl: prevCustomAvatar }));
+      setUser((prev) => (prev ? { ...prev, photoURL: prevPhoto } : null));
+      showToast('Photo save nahi ho paya. Kripya dobara try karein.');
+    }
   };
 
   const handleUpdateProfileBackground = (url: string | null) => {

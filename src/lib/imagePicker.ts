@@ -35,3 +35,22 @@ export function compressImageFile(
     reader.readAsDataURL(file);
   });
 }
+
+export async function compressAvatarForCloud(
+  file: File,
+  maxChars = 58000,
+): Promise<string> {
+  const presets: Array<{ dim: number; q: number }> = [
+    { dim: 240, q: 0.74 },
+    { dim: 200, q: 0.68 },
+    { dim: 160, q: 0.62 },
+    { dim: 128, q: 0.54 },
+  ];
+  let last = '';
+  for (const preset of presets) {
+    last = await compressImageFile(file, preset.dim, preset.q);
+    if (last.length <= maxChars) return last;
+  }
+  return last;
+}
+

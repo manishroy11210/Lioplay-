@@ -555,7 +555,13 @@ export function saveUserExtras(uid: string, extras: UserExtras): void {
   try {
     window.localStorage.setItem(`lio_play_extras_${uid}`, JSON.stringify(extras));
   } catch {
-    // Ignore storage quota errors
+    // Quota exceeded — drop large optional profileBgUrl so avatar & account extras persist cleanly
+    try {
+      const compact: UserExtras = { ...extras, profileBgUrl: null };
+      window.localStorage.setItem(`lio_play_extras_${uid}`, JSON.stringify(compact));
+    } catch {
+      // Ignore unrecoverable storage errors
+    }
   }
 }
 

@@ -38,6 +38,7 @@ import type {
   RoomAdmin,
   RoomCategory,
   RoomCoverKey,
+  RoomPresence,
   RoomMessage,
   SharedRedPacket,
   SupportTicket,
@@ -198,6 +199,8 @@ function mapRoom(data: Record<string, unknown>): VoiceRoom {
     seatCount: Number(data.seatCount || 10),
     status: data.status === 'closed' ? 'closed' : 'active',
     isOwnerPinned: Boolean(data.isOwnerPinned),
+    ownerOnline: Boolean(data.ownerOnline),
+    lastLiveAt: data.lastLiveAt ? tsToMs(data.lastLiveAt) : undefined,
     createdAt: tsToMs(data.createdAt),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -244,6 +247,10 @@ export async function ensureUserAccount(user: User): Promise<UserAccount> {
     }
 
     if (!pubSnap.exists()) {
+      const existingUserPhoto =
+        snap.exists() && typeof snap.data()?.photoURL === 'string'
+          ? clampStr(String(snap.data()?.photoURL), 60000)
+          : undefined;
       const publicPayload: Record<string, unknown> = {
         uid: user.uid,
         displayName,
@@ -254,7 +261,11 @@ export async function ensureUserAccount(user: User): Promise<UserAccount> {
         giftsReceivedCount: 0,
         updatedAt: serverTimestamp(),
       };
-      if (safePhoto) publicPayload.photoURL = safePhoto;
+      if (existingUserPhoto !== undefined) {
+        publicPayload.photoURL = existingUserPhoto;
+      } else if (safePhoto) {
+        publicPayload.photoURL = safePhoto;
+      }
       batch.set(publicRef, publicPayload);
     }
 
@@ -321,8 +332,8 @@ export async function updateUserProfileInfo(
       bio: safeBio,
       updatedAt: serverTimestamp(),
     };
-    if (photoURL) {
-      const safePhoto = clampStr(photoURL, 400);
+    if (photoURL !== undefined) {
+      const safePhoto = photoURL === '' ? '' : clampStr(photoURL, 60000);
       userUpdates.photoURL = safePhoto;
       pubUpdates.photoURL = safePhoto;
     }
@@ -467,7 +478,7 @@ export async function createVoiceRoom(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
-  if (host.photoURL) {
+  if (host.photoURL && !host.photoURL.startsWith('data:') && host.photoURL.length <= 400) {
     payload.hostPhoto = clampStr(host.photoURL, 400);
   }
 
@@ -570,7 +581,9 @@ export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceR
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      if (host.photoURL) payload.hostPhoto = clampStr(host.photoURL, 400);
+      if (host.photoURL && !host.photoURL.startsWith('data:') && host.photoURL.length <= 400) {
+        payload.hostPhoto = clampStr(host.photoURL, 400);
+      }
       batch.set(doc(db, 'rooms', roomId), payload);
       created.push({
         roomId,
@@ -3206,3 +3219,100 @@ export function subscribeToAppMeta(
     },
   );
 }
+
+export async function setRoomOwnerOnline(roomId: string, online: boolean): Promise<void> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return;
+  try {
+    await setDoc(
+      doc(db, 'rooms', safeRoomId),
+      {
+        ownerOnline: online,
+        lastLiveAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } catch {
+    // Non-blocking presence update
+  }
+}
+
+export async function setRoomPresence(params: {
+  roomId: string;
+  uid: string;
+  displayName: string;
+  photoURL?: string;
+  seatIndex: number;
+  muted: boolean;
+  isOwner: boolean;
+  vipLevel: number;
+}): Promise<void> {
+  const safeRoomId = params.roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId || !params.uid) return;
+  const payload: Record<string, unknown> = {
+    uid: params.uid,
+    roomId: safeRoomId,
+    displayName: clampStr(params.displayName, 50) || 'Member',
+    seatIndex: Math.max(-1, Math.min(10, Math.floor(params.seatIndex))),
+    muted: Boolean(params.muted),
+    isOwner: Boolean(params.isOwner),
+    vipLevel: Math.max(0, Math.min(12, Math.floor(params.vipLevel || 0))),
+    lastActiveAt: Date.now(),
+  };
+  if (params.photoURL && !params.photoURL.startsWith('data:') && params.photoURL.length <= 400) {
+    payload.photoURL = params.photoURL;
+  }
+  try {
+    await setDoc(doc(db, 'rooms', safeRoomId, 'presence', params.uid), payload);
+  } catch {
+    // Non-blocking presence update
+  }
+}
+
+export async function removeRoomPresence(roomId: string, uid: string): Promise<void> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId || !uid) return;
+  try {
+    await deleteDoc(doc(db, 'rooms', safeRoomId, 'presence', uid));
+  } catch {
+    // Non-blocking cleanup
+  }
+}
+
+export function subscribeToRoomPresence(
+  roomId: string,
+  onData: (members: RoomPresence[]) => void,
+): Unsubscribe {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return () => {};
+  const q = query(
+    collection(db, 'rooms', safeRoomId, 'presence'),
+    where('roomId', '==', safeRoomId),
+    limit(60),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomPresence[] = snap.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          uid: String(data.uid || d.id),
+          roomId: String(data.roomId || safeRoomId),
+          displayName: String(data.displayName || 'Member'),
+          photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+          seatIndex: typeof data.seatIndex === 'number' ? data.seatIndex : -1,
+          muted: Boolean(data.muted),
+          isOwner: Boolean(data.isOwner),
+          vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : 0,
+          lastActiveAt: Number(data.lastActiveAt || 0),
+        };
+      });
+      onData(list);
+    },
+    (error) => {
+      console.warn('Room presence sync paused:', error.message);
+    },
+  );
+}
+

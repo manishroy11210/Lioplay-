@@ -67,8 +67,12 @@ import {
   fetchRoomMessages,
   grantRoomAdmin,
   postRoomMessage,
+  removeRoomPresence,
   revokeRoomAdmin,
+  setRoomOwnerOnline,
+  setRoomPresence,
   submitSupportTicket,
+  subscribeToRoomPresence,
   updateRoomDetails,
 } from '../lib/firestoreService';
 import { compressImageFile } from '../lib/imagePicker';
@@ -102,6 +106,7 @@ import type {
   RoomCoverKey,
   RoomMessage,
   RoomMode,
+  RoomPresence,
   UserAccount,
   UserRoomTagSummary,
   VoiceRoom,
@@ -311,6 +316,7 @@ export function VoiceRoomView({
   const [chatOff, setChatOff] = useState(false);
   const [emoteOff, setEmoteOff] = useState(false);
   const [ownerSeatExited, setOwnerSeatExited] = useState(false);
+  const [cloudPresence, setCloudPresence] = useState<RoomPresence[]>([]);
 
   // Room Badge State
   const [hasRoomBadge, setHasRoomBadge] = useState<boolean>(() =>
@@ -1048,6 +1054,10 @@ export function VoiceRoomView({
   };
 
   const handleExitRoom = useCallback(() => {
+    void removeRoomPresence(room.roomId, user.uid);
+    if (isHost) {
+      void setRoomOwnerOnline(room.roomId, false);
+    }
     setMessages([]);
     setGiftOverlays([]);
     setLuxuryGiftOverlay(null);
@@ -1055,7 +1065,7 @@ export function VoiceRoomView({
     setChatText('');
     setChatOpen(false);
     onBack();
-  }, [onBack]);
+  }, [onBack, room.roomId, user.uid, isHost]);
 
   const handleMinimizeClick = () => {
     if (onMinimize) {
@@ -1277,20 +1287,193 @@ export function VoiceRoomView({
     };
   }, []);
 
+  // Subscribe to real-time Firestore room presence so owner & members ALWAYS see each other
+  // even across separate app instances, reloads, or transient WebSocket reconnects.
+  useEffect(() => {
+    const unsub = subscribeToRoomPresence(room.roomId, (list) => {
+      setCloudPresence(list);
+    });
+    return () => {
+      unsub();
+    };
+  }, [room.roomId]);
+
+  const myWsSeat = roomState.seats.find((s) => s.userId === user.uid);
+  const myPresenceSeatIndex = myWsSeat
+    ? myWsSeat.seatIndex
+    : isHost && !ownerSeatExited
+      ? 0
+      : -1;
+  const myPresenceMuted = myWsSeat ? myWsSeat.muted : !micActive;
+
+  // Publish my own live presence + ownerOnline flag on join, seat/mute changes & 45s heartbeat
+  useEffect(() => {
+    const publishPresence = () => {
+      void setRoomPresence({
+        roomId: room.roomId,
+        uid: user.uid,
+        displayName: user.displayName,
+        photoURL: customAvatarUrl || user.photoURL,
+        seatIndex: myPresenceSeatIndex,
+        muted: myPresenceMuted,
+        isOwner: isHost,
+        vipLevel: vipActive ? vipLevel : 0,
+      });
+      if (isHost) {
+        void setRoomOwnerOnline(room.roomId, true);
+      }
+    };
+
+    publishPresence();
+    const timer = window.setInterval(publishPresence, 45000);
+    return () => window.clearInterval(timer);
+  }, [
+    room.roomId,
+    user.uid,
+    user.displayName,
+    user.photoURL,
+    customAvatarUrl,
+    myPresenceSeatIndex,
+    myPresenceMuted,
+    isHost,
+    vipActive,
+    vipLevel,
+  ]);
+
+  // Clean up my presence doc when leaving or closing tab
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      void removeRoomPresence(room.roomId, user.uid);
+      if (isHost) {
+        void setRoomOwnerOnline(room.roomId, false);
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      void removeRoomPresence(room.roomId, user.uid);
+      if (isHost) {
+        void setRoomOwnerOnline(room.roomId, false);
+      }
+    };
+  }, [room.roomId, user.uid, isHost]);
+
+  // Merge WebSocket live state with fresh Firestore presence (< 120s old)
+  const freshCloudPresence = useMemo(() => {
+    const cutoff = Date.now() - 120_000;
+    return cloudPresence.filter((p) => p.uid === user.uid || p.lastActiveAt >= cutoff);
+  }, [cloudPresence, user.uid]);
+
+  const mergedParticipants = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        clientId: string;
+        userId: string;
+        displayName: string;
+        photoURL?: string;
+        vipLevel?: number;
+      }
+    >();
+    for (const p of roomState.participants) {
+      const prof = profileMap.get(p.userId);
+      map.set(p.userId, {
+        ...p,
+        photoURL: p.photoURL || prof?.photoURL,
+      });
+    }
+    for (const p of freshCloudPresence) {
+      if (map.has(p.uid)) continue;
+      const prof = profileMap.get(p.uid);
+      map.set(p.uid, {
+        clientId: `cp_${p.uid}`,
+        userId: p.uid,
+        displayName: p.displayName || prof?.displayName || 'Member',
+        photoURL: prof?.photoURL || p.photoURL,
+        vipLevel: p.vipLevel || prof?.vipLevel || 0,
+      });
+    }
+    if (!map.has(user.uid)) {
+      map.set(user.uid, {
+        clientId: 'self',
+        userId: user.uid,
+        displayName: user.displayName,
+        photoURL: customAvatarUrl || user.photoURL,
+        vipLevel: vipActive ? vipLevel : 0,
+      });
+    }
+    return Array.from(map.values());
+  }, [
+    roomState.participants,
+    freshCloudPresence,
+    profileMap,
+    user.uid,
+    user.displayName,
+    user.photoURL,
+    customAvatarUrl,
+    vipActive,
+    vipLevel,
+  ]);
+
+  const mergedParticipantCount = Math.max(
+    mergedParticipants.length,
+    roomState.participantCount || 0,
+    1,
+  );
+
+  const mergedSeats = useMemo(() => {
+    const list = roomState.seats.map((s) => {
+      const prof = profileMap.get(s.userId);
+      return {
+        ...s,
+        photoURL: s.photoURL || prof?.photoURL,
+      };
+    });
+    const usedSeats = new Set(list.map((s) => s.seatIndex));
+    const seatedUsers = new Set(list.map((s) => s.userId));
+
+    for (const p of freshCloudPresence) {
+      if (p.seatIndex < 0 || p.seatIndex > 10) continue;
+      if (seatedUsers.has(p.uid)) continue;
+      if (usedSeats.has(p.seatIndex)) continue;
+      const prof = profileMap.get(p.uid);
+      list.push({
+        seatIndex: p.seatIndex,
+        userId: p.uid,
+        displayName: p.displayName || prof?.displayName || 'Member',
+        photoURL: prof?.photoURL || p.photoURL,
+        muted: p.muted,
+        speaking: false,
+        locked: false,
+      });
+      usedSeats.add(p.seatIndex);
+      seatedUsers.add(p.uid);
+    }
+
+    list.sort((a, b) => a.seatIndex - b.seatIndex);
+    return list;
+  }, [roomState.seats, freshCloudPresence, profileMap]);
+
   // Host seat is index 0. Side seat beside owner is index 10. Stage seats are indices 1 to 9.
-  const hostSeat = roomState.seats.find((s) => s.seatIndex === 0);
-  const ownerSideSeat = roomState.seats.find((s) => s.seatIndex === 10);
+  const hostSeat = mergedSeats.find((s) => s.seatIndex === 0);
+  const ownerPresence = mergedParticipants.find((p) => p.userId === room.hostUid);
+  const ownerIsOnlineHere = Boolean(
+    hostSeat ||
+      ownerPresence ||
+      (room.ownerOnline && Date.now() - (room.lastLiveAt || 0) < 120_000),
+  );
+  const ownerSideSeat = mergedSeats.find((s) => s.seatIndex === 10);
   const ownerSideSeatLocked = roomState.lockedSeats.includes(10);
   const isHostMine = hostSeat?.userId === user.uid;
   const hostAvatar = hostSeat
     ? hostSeat.userId === user.uid && customAvatarUrl
       ? customAvatarUrl
-      : hostSeat.photoURL
-    : undefined;
+      : hostSeat.photoURL || profileMap.get(hostSeat.userId)?.photoURL
+    : ownerPresence?.photoURL || profileMap.get(room.hostUid)?.photoURL || room.hostPhoto;
   const ownerSideAvatar = ownerSideSeat
     ? ownerSideSeat.userId === user.uid && customAvatarUrl
       ? customAvatarUrl
-      : ownerSideSeat.photoURL
+      : ownerSideSeat.photoURL || profileMap.get(ownerSideSeat.userId)?.photoURL
     : undefined;
 
   if (minimized) {
@@ -1368,26 +1551,46 @@ export function VoiceRoomView({
 
   const renderHostSeat = (compact = false) => (
     <div className="flex flex-col items-center justify-center shrink-0">
-      {ownerSeatExited || (!hostSeat && !isHost) ? (
+      {isHost && ownerSeatExited && !hostSeat ? (
         <button
           onClick={() => {
-            if (isHost) {
-              setOwnerSeatExited(false);
-              claimSeat(0);
-            } else {
-              showNotice('Only the room owner can sit on the Owner Seat.');
-            }
+            setOwnerSeatExited(false);
+            claimSeat(0);
           }}
           className="flex flex-col items-center gap-0.5 cursor-pointer"
         >
           <div
             className={`${
               compact ? 'w-14 h-14 sm:w-16 sm:h-16' : 'w-17 h-17 sm:w-20 sm:h-20'
-            } rounded-full bg-black/80 backdrop-blur-md border-2 border-white/20 flex flex-col items-center justify-center text-white shadow-2xl`}
+            } rounded-full bg-black/75 backdrop-blur-md border-2 border-[#F5B731]/50 flex flex-col items-center justify-center text-white shadow-2xl gap-0.5`}
           >
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#FDA4AF]">Exit</span>
+            <Crown className="w-4 h-4 text-[#F5B731]" />
+            <span className="text-[9px] font-bold uppercase tracking-wider text-[#FFE6A3]">Sit</span>
           </div>
           <p className="text-[10px] font-semibold text-[#A9A4B2]">Owner Seat</p>
+        </button>
+      ) : !hostSeat && !ownerIsOnlineHere ? (
+        <button
+          onClick={() => {
+            setProfileTarget({
+              uid: room.hostUid,
+              displayName: room.hostName || 'Owner',
+              photoURL: profileMap.get(room.hostUid)?.photoURL || room.hostPhoto,
+            });
+          }}
+          className="flex flex-col items-center gap-0.5 cursor-pointer"
+        >
+          <div
+            className={`${
+              compact ? 'w-14 h-14 sm:w-16 sm:h-16' : 'w-17 h-17 sm:w-20 sm:h-20'
+            } rounded-full bg-black/65 backdrop-blur-md border-2 border-white/20 flex flex-col items-center justify-center text-white shadow-2xl gap-0.5`}
+          >
+            <Crown className="w-5 h-5 text-[#F5B731]/70" />
+            <span className="text-[9px] font-semibold text-[#A9A4B2]">Away</span>
+          </div>
+          <p className="text-[10px] font-semibold text-[#A9A4B2] max-w-[96px] truncate">
+            {room.hostName || 'Owner Seat'}
+          </p>
         </button>
       ) : (
         (() => {
@@ -1411,13 +1614,17 @@ export function VoiceRoomView({
                       setProfileTarget({
                         uid: hostSeat.userId,
                         displayName: hostSeat.displayName,
-                        photoURL: hostSeat.photoURL,
+                        photoURL: hostAvatar,
                       });
                     } else if (isHost) {
                       setOwnerSeatExited(false);
                       claimSeat(0);
                     } else {
-                      showNotice('Only the room owner can sit on the Owner Seat.');
+                      setProfileTarget({
+                        uid: room.hostUid,
+                        displayName: ownerPresence?.displayName || room.hostName || 'Owner',
+                        photoURL: hostAvatar,
+                      });
                     }
                   }}
                   className={`relative ${
@@ -1432,19 +1639,19 @@ export function VoiceRoomView({
                     {hostAvatar ? (
                       <img
                         src={hostAvatar}
-                        alt={hostSeat?.displayName || 'Owner'}
+                        alt={hostSeat?.displayName || ownerPresence?.displayName || room.hostName || 'Owner'}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                    ) : hostSeat ? (
+                    ) : hostSeat || ownerPresence ? (
                       <span className="font-display text-lg font-bold text-[#F7F5F0]">
-                        {hostSeat.displayName.charAt(0).toUpperCase()}
+                        {(hostSeat?.displayName || ownerPresence?.displayName || 'O').charAt(0).toUpperCase()}
                       </span>
                     ) : (
                       <Crown className="w-6 h-6 text-[#F5B731]" />
                     )}
                   </div>
-                  {hostSeat && (
+                  {hostSeat ? (
                     <span
                       className={`absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full flex items-center justify-center text-[9px] ${
                         hostSeat.muted ? 'bg-[#3F2B48] text-[#FDA4AF]' : 'bg-[#22C55E] text-[#052E16]'
@@ -1452,7 +1659,12 @@ export function VoiceRoomView({
                     >
                       {hostSeat.muted ? <MicOff className="w-2.5 h-2.5" /> : <Mic className="w-2.5 h-2.5" />}
                     </span>
-                  )}
+                  ) : ownerIsOnlineHere ? (
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-400 border-2 border-[#1A1224]"
+                      title="Owner is live in room"
+                    />
+                  ) : null}
                 </button>
               </div>
               <div className="flex items-center justify-center gap-1 max-w-[116px]">
@@ -1461,9 +1673,9 @@ export function VoiceRoomView({
                     isHostSpeaking ? 'text-[#FDE68A]' : 'text-[#F5B731]'
                   }`}
                 >
-                  {hostSeat ? hostSeat.displayName : 'Owner Seat'}
+                  {hostSeat?.displayName || ownerPresence?.displayName || room.hostName || 'Owner Seat'}
                 </p>
-                {hostSeat && isOwnerBadgeUser(hostSeat.userId) && (
+                {(hostSeat ? isOwnerBadgeUser(hostSeat.userId) : ownerIsOnlineHere) && (
                   <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
                     Owner
                   </span>
@@ -1484,7 +1696,7 @@ export function VoiceRoomView({
   );
 
   const renderStageSeat = (seatNumber: number, compact = false) => {
-    const seat = roomState.seats.find((s) => s.seatIndex === seatNumber);
+    const seat = mergedSeats.find((s) => s.seatIndex === seatNumber);
     const isLocked = roomState.lockedSeats.includes(seatNumber);
     const isMine = seat?.userId === user.uid;
     const isSeatSpeaking = Boolean(
@@ -1495,7 +1707,7 @@ export function VoiceRoomView({
     const seatAvatar = seat
       ? isMine && customAvatarUrl
         ? customAvatarUrl
-        : seat.photoURL
+        : seat.photoURL || profileMap.get(seat.userId)?.photoURL
       : undefined;
     const isSeatAdmin = seat ? activeAdminUids.has(seat.userId) : false;
 
@@ -1808,7 +2020,7 @@ export function VoiceRoomView({
             className="h-10 px-3 rounded-xl bg-[#0F2032]/72 hover:bg-[#162C44]/85 border border-white/10 backdrop-blur-md text-[13px] font-bold text-white flex items-center gap-1.5 tabular-nums cursor-pointer"
           >
             <User className="w-3.5 h-3.5 text-[#60A5FA] fill-[#60A5FA]/80" />
-            <span>{roomState.participantCount || 1}</span>
+            <span>{mergedParticipantCount}</span>
           </button>
 
           <button
@@ -4955,9 +5167,7 @@ export function VoiceRoomView({
       {/* ------------------------------------------------------------- */}
       {roomInfoOpen &&
         (() => {
-          const uniqueParticipants = Array.from(
-            new Map(roomState.participants.map((p) => [p.userId, p])).values(),
-          );
+          const uniqueParticipants = mergedParticipants;
           const ownerPhoto =
             hostAvatar ||
             room.hostPhoto ||

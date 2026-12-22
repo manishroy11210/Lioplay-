@@ -206,14 +206,30 @@ export function RoomsLobby({
       );
     }
 
+    const isLive = (r: VoiceRoom) => {
+      const live = liveCounts[r.roomId];
+      const ownerFresh = Boolean(r.ownerOnline && Date.now() - (r.lastLiveAt || 0) < 120_000);
+      return Boolean((live && (live.listeners > 0 || live.speakers > 0)) || ownerFresh);
+    };
+
     if (scope === 'popular') {
       list.sort((a, b) => {
         const pinA = isPinnedOwnerRoom(a);
         const pinB = isPinnedOwnerRoom(b);
         if (pinA !== pinB) return pinA ? -1 : 1;
-        const peopleA = (liveCounts[a.roomId]?.speakers || 0) + (liveCounts[a.roomId]?.listeners || 0);
-        const peopleB = (liveCounts[b.roomId]?.speakers || 0) + (liveCounts[b.roomId]?.listeners || 0);
+        const liveA = isLive(a);
+        const liveB = isLive(b);
+        if (liveA !== liveB) return liveA ? -1 : 1;
+        const peopleA = Math.max(liveCounts[a.roomId]?.listeners || 0, a.ownerOnline ? 1 : 0);
+        const peopleB = Math.max(liveCounts[b.roomId]?.listeners || 0, b.ownerOnline ? 1 : 0);
         if (peopleB !== peopleA) return peopleB - peopleA;
+        return (b.charmTotal || 0) - (a.charmTotal || 0);
+      });
+    } else if (scope === 'all') {
+      list.sort((a, b) => {
+        const liveA = isLive(a);
+        const liveB = isLive(b);
+        if (liveA !== liveB) return liveA ? -1 : 1;
         return (b.charmTotal || 0) - (a.charmTotal || 0);
       });
     }
@@ -507,6 +523,14 @@ export function RoomsLobby({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {filtered.map((room) => {
             const live = liveCounts[room.roomId];
+            const ownerFresh = Boolean(
+              room.ownerOnline && Date.now() - (room.lastLiveAt || 0) < 120_000,
+            );
+            const isRoomLiveNow = Boolean(
+              (live && (live.listeners > 0 || live.speakers > 0)) || ownerFresh,
+            );
+            const displaySpeakers = Math.max(live?.speakers || 0, ownerFresh ? 1 : 0);
+            const displayListeners = Math.max(live?.listeners || 0, ownerFresh ? 1 : 0);
             const pinned = scope === 'popular' && isPinnedOwnerRoom(room);
             return (
               <button
@@ -515,12 +539,20 @@ export function RoomsLobby({
                 className={`group w-full rounded-2xl p-3.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
                   pinned
                     ? 'bg-gradient-to-r from-[#342318] via-[#2A1C1C] to-[#24191F] hover:brightness-110 border border-[#F5B731]/50 shadow-lg'
-                    : 'bg-[#24191F]/90 hover:bg-[#2F2129] border border-white/6'
+                    : isRoomLiveNow
+                      ? 'bg-[#24191F]/95 hover:bg-[#2F2129] border border-emerald-400/40 shadow-md'
+                      : 'bg-[#24191F]/90 hover:bg-[#2F2129] border border-white/6'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-15 h-15 sm:w-16 sm:h-16 rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/10">
+                  <div className="relative w-15 h-15 sm:w-16 sm:h-16 rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/10">
                     <RoomThumb roomId={room.roomId} coverKey={room.coverKey} title={room.title} />
+                    {isRoomLiveNow && (
+                      <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-emerald-500 text-[#052E16] text-[9px] font-black leading-none flex items-center gap-1 shadow">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#052E16] animate-pulse" />
+                        LIVE
+                      </span>
+                    )}
                   </div>
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -533,6 +565,11 @@ export function RoomsLobby({
                           Pinned
                         </span>
                       )}
+                      {ownerFresh && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[9px] font-extrabold shrink-0">
+                          Owner Live
+                        </span>
+                      )}
                       <span className="px-1.5 py-0.5 rounded-md bg-[#22C55E]/20 text-[#86EFAC] text-[10px] font-bold shrink-0 tabular-nums">
                         Lv.{getRoomLevel(room.charmTotal)}
                       </span>
@@ -543,11 +580,11 @@ export function RoomsLobby({
                     <div className="flex items-center gap-3 text-[11px] text-[#C9C3D1] tabular-nums">
                       <span className="flex items-center gap-1">
                         <Mic className="w-3 h-3 text-[#F5B731]" />
-                        {live?.speakers || 0}/{room.seatCount}
+                        {displaySpeakers}/{room.seatCount}
                       </span>
                       <span className="flex items-center gap-1">
                         <Headphones className="w-3 h-3 text-[#A9A4B2]" />
-                        {live?.listeners || 0}
+                        {displayListeners}
                       </span>
                       <span className="flex items-center gap-1 text-[#F45B69]">
                         <Sparkles className="w-3 h-3" />

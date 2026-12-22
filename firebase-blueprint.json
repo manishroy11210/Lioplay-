@@ -22,7 +22,7 @@
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
-        "photoURL": { "type": "string", "maxLength": 400 },
+        "photoURL": { "type": "string", "maxLength": 60000 },
         "coins": { "type": "number" },
         "charmPoints": { "type": "number" },
         "charmLevel": { "type": "number" },
@@ -45,7 +45,7 @@
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
-        "photoURL": { "type": "string", "maxLength": 400 },
+        "photoURL": { "type": "string", "maxLength": 60000 },
         "bio": { "type": "string", "maxLength": 140 },
         "charmPoints": { "type": "number" },
         "charmLevel": { "type": "number" },
@@ -102,10 +102,29 @@
         "seatCount": { "type": "number" },
         "status": { "type": "string", "enum": ["active", "closed"] },
         "isOwnerPinned": { "type": "boolean" },
+        "ownerOnline": { "type": "boolean" },
+        "lastLiveAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "title", "category", "description", "coverKey", "hostUid", "hostName", "charmTotal", "seatCount", "status", "createdAt", "updatedAt"]
+    },
+    "RoomPresence": {
+      "title": "Room Presence",
+      "description": "Real-time participant and seat presence inside a voice room across all servers and devices.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "seatIndex": { "type": "number" },
+        "muted": { "type": "boolean" },
+        "isOwner": { "type": "boolean" },
+        "vipLevel": { "type": "number" },
+        "lastActiveAt": { "type": "number" }
+      },
+      "required": ["uid", "roomId", "displayName", "seatIndex", "muted", "isOwner", "vipLevel", "lastActiveAt"]
     },
     "RoomMessage": {
       "title": "Room Message",
@@ -287,6 +306,10 @@
     "/rooms/{roomId}/roomAdmins/{adminUid}": {
       "schema": { "$ref": "#/entities/RoomAdmin" },
       "description": "Room admins assigned by the room owner, capped by the room's gift level."
+    },
+    "/rooms/{roomId}/presence/{userId}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Real-time participant and seat presence inside a voice room."
     },
     "/gifts/{giftId}": {
       "schema": { "$ref": "#/entities/GiftRecord" },

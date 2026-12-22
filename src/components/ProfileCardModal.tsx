@@ -34,7 +34,7 @@ import {
   GIFTS,
 } from '../lib/catalog';
 import { getCountryFlag, WORLD_COUNTRIES } from '../lib/countries';
-import { compressImageFile } from '../lib/imagePicker';
+import { compressAvatarForCloud, compressImageFile } from '../lib/imagePicker';
 import {
   getFrameRingClass,
   getVipLevel,
@@ -177,9 +177,15 @@ export function ProfileCardModal({
 
   const bffBonds: BffTagBond[] = useMemo(() => loadUserBffBonds(user.uid), [user.uid]);
 
-  const effectiveAvatar = extras.customAvatarUrl || user.photoURL || LION_LOGO;
+  const hasPhoto =
+    extras.customAvatarUrl === ''
+      ? false
+      : Boolean(extras.customAvatarUrl || user.photoURL);
+  const effectiveAvatar =
+    extras.customAvatarUrl === '' ? LION_LOGO : extras.customAvatarUrl || user.photoURL || LION_LOGO;
   const effectiveBg =
-    extras.profileBgUrl || extras.customAvatarUrl || user.photoURL || COVER_IMAGES.lounge;
+    extras.profileBgUrl ||
+    (extras.customAvatarUrl === '' ? COVER_IMAGES.lounge : extras.customAvatarUrl || user.photoURL || COVER_IMAGES.lounge);
 
   const tier = getCharmTierInfo(user.charmPoints);
   const shortId = format10DigitId(user.uid);
@@ -308,7 +314,7 @@ export function ProfileCardModal({
     e.target.value = '';
     if (!file || !onUpdatePhoto) return;
     try {
-      const compressed = await compressImageFile(file, 320, 0.8);
+      const compressed = await compressAvatarForCloud(file, 58000);
       await onUpdatePhoto(compressed);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Could not load image.');
@@ -1508,6 +1514,17 @@ export function ProfileCardModal({
                     className="sr-only"
                   />
                 </label>
+
+                {hasPhoto && onUpdatePhoto && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdatePhoto('')}
+                    className="w-full px-5 py-2.5 flex items-center justify-between text-xs font-semibold text-[#E11D48] hover:bg-[#FFF1F2] cursor-pointer"
+                  >
+                    <span>Remove profile photo</span>
+                    <span>Use default icon</span>
+                  </button>
+                )}
 
                 <EditRow
                   label="Nickname"

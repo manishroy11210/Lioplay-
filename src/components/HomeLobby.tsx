@@ -115,6 +115,23 @@ export function HomeLobby({
       }
     }
 
+    // Also include owners whose room has a fresh real-time ownerOnline heartbeat in Firestore
+    const cutoff = Date.now() - 120_000;
+    for (const room of roomMap.values()) {
+      if (!room.ownerOnline || (room.lastLiveAt || 0) < cutoff) continue;
+      const uid = room.hostUid;
+      if (!uid || uid === user?.uid || seen.has(uid)) continue;
+      seen.add(uid);
+      const prof = profileMap.get(uid);
+      list.push({
+        uid,
+        displayName: prof?.displayName || room.hostName || 'Owner',
+        photoURL: prof?.photoURL || room.hostPhoto,
+        charmLevel: prof?.charmLevel || 1,
+        activeRoom: room,
+      });
+    }
+
     return list;
   }, [liveRoomUsers, rooms, leaderboard, user?.uid]);
 

@@ -82,7 +82,7 @@ service cloud.firestore {
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && isOptionalString(data, 'email', 160)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
-        && isOptionalString(data, 'photoURL', 400)
+        && isOptionalString(data, 'photoURL', 60000)
         && data.coins is number && data.coins >= 0 && data.coins <= 100000000000
         && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000
         && data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100
@@ -118,7 +118,7 @@ service cloud.firestore {
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
-        && isOptionalString(data, 'photoURL', 400)
+        && isOptionalString(data, 'photoURL', 60000)
         && data.bio is string && data.bio.size() <= 140
         && data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000
         && data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100
@@ -177,7 +177,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'roomId', 'title', 'category', 'description', 'coverKey',
           'hostUid', 'hostName', 'hostPhoto', 'charmTotal', 'seatCount',
-          'status', 'isOwnerPinned', 'createdAt', 'updatedAt'
+          'status', 'isOwnerPinned', 'ownerOnline', 'lastLiveAt',
+          'createdAt', 'updatedAt'
         ])
         && data.roomId is string && data.roomId == roomId && isValidRoomId(data.roomId)
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 60
@@ -191,8 +192,28 @@ service cloud.firestore {
         && data.seatCount is number && data.seatCount in [8, 10]
         && data.status in ['active', 'closed']
         && isOptionalBool(data, 'isOwnerPinned')
+        && isOptionalBool(data, 'ownerOnline')
+        && isOptionalTimestamp(data, 'lastLiveAt')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPresence(data, roomId, userId) {
+      return data.keys().hasAll([
+          'uid', 'roomId', 'displayName', 'seatIndex', 'muted', 'isOwner', 'vipLevel', 'lastActiveAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'roomId', 'displayName', 'photoURL', 'seatIndex', 'muted', 'isOwner', 'vipLevel', 'lastActiveAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.roomId is string && data.roomId == roomId && isValidRoomId(data.roomId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && isOptionalString(data, 'photoURL', 400)
+        && data.seatIndex is number && data.seatIndex >= -1 && data.seatIndex <= 10
+        && data.muted is bool
+        && data.isOwner is bool
+        && data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12
+        && data.lastActiveAt is number && data.lastActiveAt >= 0;
     }
 
     function isValidRoomAdmin(data, roomId, adminUid) {
@@ -545,7 +566,7 @@ service cloud.firestore {
           (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'isOwnerPinned', 'updatedAt']))
           || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'updatedAt']))
           || (existing().status == 'active' && existing().hostUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'ownerOnline', 'lastLiveAt', 'updatedAt']))
           || (existing().status == 'active'
             && incoming().charmTotal > existing().charmTotal
             && incoming().charmTotal <= existing().charmTotal + 10000000
@@ -583,6 +604,18 @@ service cloud.firestore {
           && isValidId(adminUid)
           && isSignedIn()
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+      }
+
+      // Real-time room presence (owner & members synced across all servers/devices)
+      match /presence/{userId} {
+        allow get: if isValidRoomId(roomId) && isValidId(userId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow list: if isSignedIn() && resource.data.roomId == roomId;
+        allow create, update: if isValidRoomId(roomId) && isValidId(userId)
+          && isOwner(userId)
+          && isValidRoomPresence(incoming(), roomId, userId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow delete: if isValidRoomId(roomId) && isValidId(userId) && isOwner(userId);
       }
     }
 

@@ -112,8 +112,22 @@ export interface VoiceRoom {
   seatCount: number;
   status: 'active' | 'closed';
   isOwnerPinned?: boolean;
+  ownerOnline?: boolean;
+  lastLiveAt?: number;
   createdAt?: number;
   updatedAt?: number;
+}
+
+export interface RoomPresence {
+  uid: string;
+  roomId: string;
+  displayName: string;
+  photoURL?: string;
+  seatIndex: number; // -1 = listener, 0 = owner seat, 1..10 = stage/side seat
+  muted: boolean;
+  isOwner: boolean;
+  vipLevel: number;
+  lastActiveAt: number;
 }
 
 export interface RoomAdmin {

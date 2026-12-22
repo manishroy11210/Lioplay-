@@ -300,6 +300,19 @@ function sanitizeText(value: unknown, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
+function sanitizeAvatarUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[a-zA-Z0-9+/=]+$/.test(trimmed)) {
+    return trimmed.length <= 60000 ? trimmed : undefined;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed.slice(0, 500);
+  }
+  return undefined;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
@@ -647,7 +660,7 @@ async function startServer() {
         leaveLobby();
         const userId = sanitizeText(msg.userId, 128);
         const displayName = sanitizeText(msg.displayName, 50) || 'Player';
-        const photoURL = sanitizeText(msg.photoURL, 360) || undefined;
+        const photoURL = sanitizeAvatarUrl(msg.photoURL);
         const vipLevel = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || 0)));
         if (!userId) return;
         clientId = `lb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -887,8 +900,18 @@ async function startServer() {
     const cleanup = () => {
       if (!activeRoomId || !activeClientId) return;
       const room = rooms.get(activeRoomId);
-      if (!room) return;
+      if (!room) {
+        activeClientId = null;
+        activeRoomId = null;
+        return;
+      }
       const departing = room.participants.get(activeClientId);
+      // Never remove a newer reconnected socket that already took over this clientId
+      if (departing && departing.ws !== ws) {
+        activeClientId = null;
+        activeRoomId = null;
+        return;
+      }
       room.participants.delete(activeClientId);
       room.p2pConnected.delete(activeClientId);
       for (const peerSet of room.p2pConnected.values()) {
@@ -970,7 +993,7 @@ async function startServer() {
         const userId = sanitizeText(msg.userId, 128);
         const hostUid = sanitizeText(msg.hostUid, 128);
         const displayName = sanitizeText(msg.displayName, 50) || 'Guest';
-        const photoURL = sanitizeText(msg.photoURL, 300) || undefined;
+        const photoURL = sanitizeAvatarUrl(msg.photoURL);
 
         if (!roomId || !clientId || !userId) return;
 
@@ -1110,6 +1133,24 @@ async function startServer() {
 
       if (type === 'room:leave') {
         cleanup();
+        return;
+      }
+
+      if (type === 'room:profile_update') {
+        const nextName = sanitizeText(msg.displayName, 50);
+        if (nextName) sender.displayName = nextName;
+        if (msg.photoURL === '') {
+          sender.photoURL = undefined;
+        } else if (msg.photoURL !== undefined) {
+          sender.photoURL = sanitizeAvatarUrl(msg.photoURL);
+        }
+        for (const s of room.seats) {
+          if (s.userId === sender.userId) {
+            s.displayName = sender.displayName;
+            s.photoURL = sender.photoURL;
+          }
+        }
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         return;
       }
 
@@ -1606,7 +1647,7 @@ async function startServer() {
           if (!isSelf && !isRoomModerator(room, sender.userId)) return;
           const participant = Array.from(room.participants.values()).find((p) => p.userId === targetUid);
           const targetName = sanitizeText(msg.targetName, 50) || participant?.displayName || sender.displayName;
-          const targetPhoto = sanitizeText(msg.targetPhoto, 300) || participant?.photoURL || sender.photoURL;
+          const targetPhoto = sanitizeAvatarUrl(msg.targetPhoto) || participant?.photoURL || sender.photoURL;
 
           room.auction =
             slot === 'partnerB'
@@ -1834,6 +1875,29 @@ async function startServer() {
     ws.on('close', cleanup);
     ws.on('error', cleanup);
   });
+
+  // Keep WebSocket connections alive across cloud proxies (25s ping heartbeat)
+  const wsPingInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const client of lobbyWss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 25000);
+  server.on('close', () => clearInterval(wsPingInterval));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
