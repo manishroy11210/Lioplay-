@@ -104,6 +104,33 @@
         "isOwnerPinned": { "type": "boolean" },
         "ownerOnline": { "type": "boolean" },
         "lastLiveAt": { "type": "string", "format": "date-time" },
+        "roomMode": { "type": "string", "enum": ["normal", "auction", "video", "game"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 20 },
+        "sideSeatEnabled": { "type": "boolean" },
+        "auctionState": {
+          "type": "object",
+          "properties": {
+            "subMode": { "type": "string", "enum": ["bidding", "relationship"] },
+            "active": { "type": "boolean" },
+            "relationshipTagId": { "type": "string", "maxLength": 20 },
+            "subjectUid": { "type": "string", "maxLength": 128 },
+            "subjectName": { "type": "string", "maxLength": 50 },
+            "subjectPhoto": { "type": "string", "maxLength": 400 },
+            "partnerBUid": { "type": "string", "maxLength": 128 },
+            "partnerBName": { "type": "string", "maxLength": 50 },
+            "partnerBPhoto": { "type": "string", "maxLength": 400 },
+            "relationshipExp": { "type": "number" },
+            "itemName": { "type": "string", "maxLength": 60 },
+            "startingBid": { "type": "number" },
+            "currentBid": { "type": "number" },
+            "highestBidderUid": { "type": "string", "maxLength": 128 },
+            "highestBidderName": { "type": "string", "maxLength": 50 },
+            "highestBidderPhoto": { "type": "string", "maxLength": 400 },
+            "startedBy": { "type": "string", "maxLength": 50 },
+            "endedAt": { "type": "number" }
+          }
+        },
+        "liveStateAt": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

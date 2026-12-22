@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AuctionState,
   AuctionSubMode,
   GiftEventOverlay,
   PartyPrompt,
@@ -21,6 +22,13 @@ interface UseVoiceRoomSocketOptions {
   hasRoomBadge?: boolean;
   vipLevel?: number;
   initialUserTag?: UserRoomTagSummary | null;
+  initialLiveState?: {
+    roomMode?: RoomMode;
+    youtubeVideoId?: string;
+    sideSeatEnabled?: boolean;
+    auctionState?: AuctionState | null;
+    liveStateAt?: number;
+  };
   onRemoteMessage?: (message: RoomMessage) => void;
   onRemoteGift?: (gift: GiftEventOverlay) => void;
   onVipEntry?: (entry: {
@@ -49,8 +57,8 @@ interface UseVoiceRoomSocketOptions {
 const TARGET_SAMPLE_RATE = 16000;
 const WORKLET_FRAME_SAMPLES = 1024; // 64ms @ 16kHz
 const SCRIPT_BUFFER_SIZE = 2048;
-const VOICE_HANGOVER_MS = 900;
-const VOICE_RMS_THRESHOLD = 0.0018;
+const VOICE_HANGOVER_MS = 1200;
+const VOICE_RMS_THRESHOLD = 0.0007;
 const RELAY_OUTPUT_GAIN = 1.45;
 const MAX_WS_BUFFERED_BYTES = 262144;
 
@@ -155,10 +163,51 @@ function downsampleToInt16(input: Float32Array, inputSampleRate: number, targetS
   return out;
 }
 
+function extractYoutubeVideoIdLocal(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (parsed.hostname.includes('youtu.be') && segments[0] && /^[a-zA-Z0-9_-]{11}$/.test(segments[0])) {
+      return segments[0];
+    }
+    const markerIdx = segments.findIndex((s) => s === 'shorts' || s === 'embed' || s === 'live');
+    if (markerIdx >= 0 && segments[markerIdx + 1] && /^[a-zA-Z0-9_-]{11}$/.test(segments[markerIdx + 1])) {
+      return segments[markerIdx + 1];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildDefaultAuctionLocal(): AuctionState {
+  return {
+    subMode: 'bidding',
+    active: false,
+    relationshipTagId: null,
+    subjectUid: null,
+    subjectName: null,
+    subjectPhoto: null,
+    partnerBUid: null,
+    partnerBName: null,
+    partnerBPhoto: null,
+    relationshipExp: 0,
+    itemName: 'BFF Relationship Tag',
+    startingBid: 0,
+    currentBid: 0,
+  };
+}
+
 function buildInitialRoomState(
   roomId: string | null,
   hostUid: string | undefined,
   user: UserAccount | null,
+  initialLiveState?: UseVoiceRoomSocketOptions['initialLiveState'],
 ): RoomLiveState {
   const isOwner = Boolean(roomId && hostUid && user && hostUid === user.uid);
   return {
@@ -179,12 +228,13 @@ function buildInitialRoomState(
         : [],
     lockedSeats: [],
     roomAdminUids: [],
-    sideSeatEnabled: true,
-    roomMode: 'normal',
-    youtubeVideoId: null,
+    sideSeatEnabled: initialLiveState?.sideSeatEnabled !== false,
+    roomMode: initialLiveState?.roomMode || 'normal',
+    youtubeVideoId: initialLiveState?.youtubeVideoId || null,
     badgeUids: [],
     userTags: {},
-    auction: null,
+    auction: initialLiveState?.auctionState || null,
+    liveStateAt: initialLiveState?.liveStateAt || 0,
     lastGame: null,
     participantCount: user ? 1 : 0,
     participants: [],
@@ -200,6 +250,7 @@ export function useVoiceRoomSocket({
   hasRoomBadge = false,
   vipLevel = 0,
   initialUserTag = null,
+  initialLiveState,
   onRemoteMessage,
   onRemoteGift,
   onVipEntry,
@@ -209,8 +260,9 @@ export function useVoiceRoomSocket({
 }: UseVoiceRoomSocketOptions) {
   const [connected, setConnected] = useState(false);
   const [roomInitReceived, setRoomInitReceived] = useState(false);
+  const [wsLiveStateAt, setWsLiveStateAt] = useState(0);
   const [roomState, setRoomState] = useState<RoomLiveState>(() =>
-    buildInitialRoomState(roomId, hostUid, user),
+    buildInitialRoomState(roomId, hostUid, user, initialLiveState),
   );
   const [micActive, setMicActive] = useState(false);
   const [speakerMuted, setSpeakerMuted] = useState(false);
@@ -223,6 +275,8 @@ export function useVoiceRoomSocket({
   const clientIdRef = useRef<string>(`c_${Math.random().toString(36).slice(2, 10)}`);
   const localStreamRef = useRef<MediaStream | null>(null);
   const micActiveRef = useRef(false);
+  const micStartingPromiseRef = useRef<Promise<boolean> | null>(null);
+  const lastMicUnmuteSentAtRef = useRef(0);
   const lastSeatIndexRef = useRef<number | null>(null);
   const userProfileRef = useRef<{ displayName: string; photoURL?: string }>({
     displayName: user?.displayName || 'Guest',
@@ -234,6 +288,8 @@ export function useVoiceRoomSocket({
   const captureProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const captureSinkRef = useRef<GainNode | null>(null);
   const captureStartingRef = useRef(false);
+  const workletWatchdogRef = useRef<number | null>(null);
+  const workletFramesReceivedRef = useRef(0);
   const lastVoicePacketAtRef = useRef(0);
   const lastSpeakingSentAtRef = useRef(0);
   const lastSpokeAtRef = useRef(0);
@@ -272,6 +328,8 @@ export function useVoiceRoomSocket({
   vipLevelRef.current = vipLevel;
   const initialUserTagRef = useRef<UserRoomTagSummary | null>(initialUserTag);
   initialUserTagRef.current = initialUserTag;
+  const initialLiveStateRef = useRef(initialLiveState);
+  initialLiveStateRef.current = initialLiveState;
 
   const sendRaw = useCallback((payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload);
@@ -350,18 +408,18 @@ export function useVoiceRoomSocket({
     (pcmBuffer: ArrayBuffer, rms: number) => {
       if (!micActiveRef.current) return;
 
-      const normalized = Math.min(1, rms / 0.08);
+      const normalized = Math.min(1, rms / 0.06);
       setLocalVolume(normalized);
 
       const now = Date.now();
       if (rms > VOICE_RMS_THRESHOLD) {
         lastVoicePacketAtRef.current = now;
       }
-      if (rms > 0.012) {
+      if (rms > 0.006) {
         lastSpokeAtRef.current = now;
       }
 
-      const isNowSpeaking = now - lastSpokeAtRef.current < 320;
+      const isNowSpeaking = now - lastSpokeAtRef.current < 360;
       if (isNowSpeaking !== speakingRef.current && now - lastSpeakingSentAtRef.current > 100) {
         speakingRef.current = isNowSpeaking;
         lastSpeakingSentAtRef.current = now;
@@ -435,15 +493,27 @@ export function useVoiceRoomSocket({
           }
         }
 
+        const now = ctx.currentTime;
+        let startAt = nextPlayTimeBySenderRef.current.get(senderClientId) ?? 0;
+        let wasReset = false;
+        if (startAt < now + 0.004) {
+          startAt = now + 0.045;
+          wasReset = true;
+        } else if (startAt > now + 0.45) {
+          startAt = now + 0.08;
+          wasReset = true;
+        }
+
+        if (wasReset) {
+          const ramp = Math.min(Math.floor(outRate * 0.0025), outLen);
+          for (let i = 0; i < ramp; i++) {
+            channel[i] *= i / Math.max(1, ramp);
+          }
+        }
+
         const src = ctx.createBufferSource();
         src.buffer = buffer;
         src.connect(targetNode);
-
-        const now = ctx.currentTime;
-        let startAt = nextPlayTimeBySenderRef.current.get(senderClientId) ?? 0;
-        if (startAt < now + 0.02 || startAt > now + 0.55) {
-          startAt = now + 0.06;
-        }
         src.start(startAt);
         nextPlayTimeBySenderRef.current.set(senderClientId, startAt + buffer.duration);
       } catch {
@@ -454,6 +524,11 @@ export function useVoiceRoomSocket({
   );
 
   const stopCapturePipeline = useCallback(() => {
+    if (workletWatchdogRef.current !== null) {
+      window.clearTimeout(workletWatchdogRef.current);
+      workletWatchdogRef.current = null;
+    }
+    workletFramesReceivedRef.current = 0;
     if (captureWorkletRef.current) {
       captureWorkletRef.current.port.onmessage = null;
       try {
@@ -496,6 +571,23 @@ export function useVoiceRoomSocket({
     captureStartingRef.current = false;
   }, []);
 
+  const applyLocalMuteState = useCallback(
+    (muted: boolean) => {
+      if (!user) return;
+      setRoomState((prev) => {
+        if (!prev.seats.some((s) => s.userId === user.uid)) return prev;
+        const nextSeats = prev.seats.map((s) =>
+          s.userId === user.uid
+            ? { ...s, muted, speaking: muted ? false : s.speaking }
+            : s,
+        );
+        seatsRef.current = nextSeats;
+        return { ...prev, seats: nextSeats };
+      });
+    },
+    [user],
+  );
+
   const releaseMic = useCallback(() => {
     micActiveRef.current = false;
     stopCapturePipeline();
@@ -514,9 +606,10 @@ export function useVoiceRoomSocket({
       speakingRef.current = false;
       sendRaw({ type: 'speaking:state', speaking: false });
     }
+    applyLocalMuteState(true);
     sendRaw({ type: 'seat:mute', muted: true });
     unlockAudio();
-  }, [sendRaw, stopCapturePipeline, unlockAudio]);
+  }, [applyLocalMuteState, sendRaw, stopCapturePipeline, unlockAudio]);
 
   // Soft mute: keeps OS mic stream & AudioContext open so OFF -> ON is instant with zero glitch
   const stopMic = useCallback(() => {
@@ -533,9 +626,33 @@ export function useVoiceRoomSocket({
       speakingRef.current = false;
       sendRaw({ type: 'speaking:state', speaking: false });
     }
+    applyLocalMuteState(true);
     sendRaw({ type: 'seat:mute', muted: true });
     unlockAudio();
-  }, [sendRaw, unlockAudio]);
+  }, [applyLocalMuteState, sendRaw, unlockAudio]);
+
+  const attachScriptProcessor = useCallback(
+    (captureCtx: AudioContext, source: MediaStreamAudioSourceNode, sinkGain: GainNode) => {
+      if (captureCtx.state === 'closed' || captureProcessorRef.current) return;
+      const processor = captureCtx.createScriptProcessor(SCRIPT_BUFFER_SIZE, 1, 1);
+      processor.onaudioprocess = (event) => {
+        if (!micActiveRef.current) return;
+        const input = event.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i++) {
+          sumSq += input[i] * input[i];
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+        const pcm16 = downsampleToInt16(input, captureCtx.sampleRate, TARGET_SAMPLE_RATE);
+        handleCapturedFrame(pcm16.buffer as ArrayBuffer, rms);
+      };
+      source.connect(processor);
+      processor.connect(sinkGain);
+      sinkGain.connect(captureCtx.destination);
+      captureProcessorRef.current = processor;
+    },
+    [handleCapturedFrame],
+  );
 
   const startCapturePipeline = useCallback(
     async (captureCtx: AudioContext, stream: MediaStream) => {
@@ -566,14 +683,16 @@ export function useVoiceRoomSocket({
             const blob = new Blob([PCM_CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
             workletUrl = URL.createObjectURL(blob);
             await captureCtx.audioWorklet.addModule(workletUrl);
-            if (captureCtx.state === 'closed') return;
+            if ((captureCtx.state as string) === 'closed') return;
 
+            workletFramesReceivedRef.current = 0;
             const worklet = new AudioWorkletNode(captureCtx, 'lio-pcm-capture', {
               numberOfInputs: 1,
               numberOfOutputs: 1,
               outputChannelCount: [1],
             });
             worklet.port.onmessage = (e) => {
+              workletFramesReceivedRef.current += 1;
               const data = e.data as { pcm?: ArrayBuffer; rms?: number };
               if (data && data.pcm instanceof ArrayBuffer) {
                 handleCapturedFrame(data.pcm, Number(data.rms || 0));
@@ -583,6 +702,29 @@ export function useVoiceRoomSocket({
             worklet.connect(sinkGain);
             sinkGain.connect(captureCtx.destination);
             captureWorkletRef.current = worklet;
+
+            // Watchdog: if mobile WebView accepts AudioWorklet silently without invoking process(), fallback to ScriptProcessorNode
+            if (workletWatchdogRef.current !== null) {
+              window.clearTimeout(workletWatchdogRef.current);
+            }
+            workletWatchdogRef.current = window.setTimeout(() => {
+              workletWatchdogRef.current = null;
+              if (
+                micActiveRef.current &&
+                captureWorkletRef.current === worklet &&
+                workletFramesReceivedRef.current === 0 &&
+                captureCtx.state !== 'closed'
+              ) {
+                worklet.port.onmessage = null;
+                try {
+                  worklet.disconnect();
+                } catch {
+                  // Ignore
+                }
+                captureWorkletRef.current = null;
+                attachScriptProcessor(captureCtx, source, sinkGain);
+              }
+            }, 1200);
             return;
           } catch {
             // Fallback to ScriptProcessorNode below if AudioWorklet is blocked by CSP/WebView
@@ -594,148 +736,149 @@ export function useVoiceRoomSocket({
         }
 
         // Fallback: ScriptProcessorNode
-        if (captureCtx.state === 'closed') return;
-        const processor = captureCtx.createScriptProcessor(SCRIPT_BUFFER_SIZE, 1, 1);
-        processor.onaudioprocess = (event) => {
-          if (!micActiveRef.current) return;
-          const input = event.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < input.length; i++) {
-            sumSq += input[i] * input[i];
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-          const pcm16 = downsampleToInt16(input, captureCtx.sampleRate, TARGET_SAMPLE_RATE);
-          handleCapturedFrame(pcm16.buffer as ArrayBuffer, rms);
-        };
-        source.connect(processor);
-        processor.connect(sinkGain);
-        sinkGain.connect(captureCtx.destination);
-        captureProcessorRef.current = processor;
+        attachScriptProcessor(captureCtx, source, sinkGain);
       } finally {
         captureStartingRef.current = false;
       }
     },
-    [handleCapturedFrame],
+    [attachScriptProcessor, handleCapturedFrame],
   );
 
   const startMic = useCallback(async () => {
-    setMicError(null);
-    // Unlock audio playback & capture contexts synchronously inside the tap gesture
-    unlockAudio();
+    if (micStartingPromiseRef.current) {
+      return micStartingPromiseRef.current;
+    }
 
-    // Fast path: reuse existing live mic stream so OFF -> ON is instant & glitch-free
-    const existingStream = localStreamRef.current;
-    const existingTrack = existingStream?.getAudioTracks()[0];
-    if (existingStream && existingTrack && existingTrack.readyState === 'live') {
-      existingTrack.enabled = true;
-      micActiveRef.current = true;
-      setMicActive(true);
-      sendRaw({ type: 'seat:mute', muted: false });
+    const run = async (): Promise<boolean> => {
+      setMicError(null);
+      // Unlock audio playback & capture contexts synchronously inside the tap gesture
+      unlockAudio();
 
-      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-        const AudioCtx = getAudioContextConstructor();
-        if (AudioCtx) {
-          try {
-            const ctx = new AudioCtx();
-            audioCtxRef.current = ctx;
-            await startCapturePipeline(ctx, existingStream);
-          } catch {
-            // Keep UI consistent
+      // Fast path: reuse existing live mic stream so OFF -> ON is instant & glitch-free
+      const existingStream = localStreamRef.current;
+      const existingTrack = existingStream?.getAudioTracks()[0];
+      if (existingStream && existingTrack && existingTrack.readyState === 'live') {
+        existingTrack.enabled = true;
+        micActiveRef.current = true;
+        setMicActive(true);
+        applyLocalMuteState(false);
+        lastMicUnmuteSentAtRef.current = Date.now();
+        sendRaw({ type: 'seat:mute', muted: false });
+
+        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+          const AudioCtx = getAudioContextConstructor();
+          if (AudioCtx) {
+            try {
+              const ctx = new AudioCtx();
+              audioCtxRef.current = ctx;
+              await startCapturePipeline(ctx, existingStream);
+            } catch {
+              // Keep UI consistent
+            }
+          }
+        } else {
+          if (isCtxPaused(audioCtxRef.current)) {
+            await audioCtxRef.current.resume().catch(() => {});
+          }
+          if (!captureWorkletRef.current && !captureProcessorRef.current) {
+            await startCapturePipeline(audioCtxRef.current, existingStream);
           }
         }
-      } else {
-        if (isCtxPaused(audioCtxRef.current)) {
-          audioCtxRef.current.resume().catch(() => {});
+
+        unlockAudio();
+        return true;
+      }
+
+      // Fresh acquisition path (first time enabling mic, or after OS ended track / leaveSeat)
+      const AudioCtx = getAudioContextConstructor();
+      let captureCtx: AudioContext | null = null;
+      if (AudioCtx) {
+        try {
+          stopCapturePipeline();
+          captureCtx = new AudioCtx();
+          audioCtxRef.current = captureCtx;
+          if (isCtxPaused(captureCtx)) {
+            captureCtx.resume().catch(() => {});
+          }
+        } catch {
+          captureCtx = null;
         }
-        if (!captureWorkletRef.current && !captureProcessorRef.current) {
-          await startCapturePipeline(audioCtxRef.current, existingStream);
+      }
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (captureCtx) {
+          captureCtx.close().catch(() => {});
+          audioCtxRef.current = null;
         }
-      }
-
-      unlockAudio();
-      return true;
-    }
-
-    // Fresh acquisition path (first time enabling mic, or after OS ended track / leaveSeat)
-    const AudioCtx = getAudioContextConstructor();
-    let captureCtx: AudioContext | null = null;
-    if (AudioCtx) {
-      try {
-        stopCapturePipeline();
-        captureCtx = new AudioCtx();
-        audioCtxRef.current = captureCtx;
-        if (isCtxPaused(captureCtx)) {
-          captureCtx.resume().catch(() => {});
-        }
-      } catch {
-        captureCtx = null;
-      }
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      if (captureCtx) {
-        captureCtx.close().catch(() => {});
-        audioCtxRef.current = null;
-      }
-      setMicError('Microphone API unavailable in this browser.');
-      return false;
-    }
-
-    try {
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((t) => {
-          t.onended = null;
-          t.stop();
-        });
-        localStreamRef.current = null;
-      }
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      const audioTrack = stream.getAudioTracks()[0];
-      if (!audioTrack) {
-        stream.getTracks().forEach((t) => t.stop());
-        setMicError('No microphone input track found.');
+        setMicError('Microphone API unavailable in this browser.');
         return false;
       }
-      audioTrack.enabled = true;
-      audioTrack.onended = () => {
-        if (micActiveRef.current) {
-          releaseMic();
+
+      try {
+        if (localStreamRef.current) {
+          localStreamRef.current.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+          localStreamRef.current = null;
         }
-      };
 
-      localStreamRef.current = stream;
-      micActiveRef.current = true;
-      setMicActive(true);
-      sendRaw({ type: 'seat:mute', muted: false });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        const audioTrack = stream.getAudioTracks()[0];
+        if (!audioTrack) {
+          stream.getTracks().forEach((t) => t.stop());
+          setMicError('No microphone input track found.');
+          return false;
+        }
+        audioTrack.enabled = true;
+        audioTrack.onended = () => {
+          if (micActiveRef.current) {
+            releaseMic();
+          }
+        };
 
-      // On iOS/Android, getUserMedia can interrupt AudioContexts — re-unlock immediately
-      unlockAudio();
+        localStreamRef.current = stream;
+        micActiveRef.current = true;
+        setMicActive(true);
+        applyLocalMuteState(false);
+        lastMicUnmuteSentAtRef.current = Date.now();
+        sendRaw({ type: 'seat:mute', muted: false });
 
-      if ((!captureCtx || captureCtx.state === 'closed') && AudioCtx) {
-        captureCtx = new AudioCtx();
-        audioCtxRef.current = captureCtx;
+        // On iOS/Android, getUserMedia can interrupt AudioContexts — re-unlock immediately
+        unlockAudio();
+
+        if ((!captureCtx || captureCtx.state === 'closed') && AudioCtx) {
+          captureCtx = new AudioCtx();
+          audioCtxRef.current = captureCtx;
+        }
+        if (captureCtx) {
+          await startCapturePipeline(captureCtx, stream);
+        }
+
+        unlockAudio();
+        return true;
+      } catch {
+        micActiveRef.current = false;
+        stopCapturePipeline();
+        setMicError('Mic permission denied — allow microphone in browser settings to speak.');
+        setMicActive(false);
+        applyLocalMuteState(true);
+        return false;
       }
-      if (captureCtx) {
-        await startCapturePipeline(captureCtx, stream);
-      }
+    };
 
-      unlockAudio();
-      return true;
-    } catch {
-      micActiveRef.current = false;
-      stopCapturePipeline();
-      setMicError('Mic permission denied — allow microphone in browser settings to speak.');
-      setMicActive(false);
-      return false;
-    }
-  }, [releaseMic, sendRaw, startCapturePipeline, stopCapturePipeline, unlockAudio]);
+    const p = run().finally(() => {
+      micStartingPromiseRef.current = null;
+    });
+    micStartingPromiseRef.current = p;
+    return p;
+  }, [applyLocalMuteState, releaseMic, sendRaw, startCapturePipeline, stopCapturePipeline, unlockAudio]);
 
   const toggleSpeaker = useCallback(() => {
     setSpeakerMuted((prev) => {
@@ -748,8 +891,10 @@ export function useVoiceRoomSocket({
         );
       }
       if (!next) {
+        nextPlayTimeBySenderRef.current.clear();
         unlockAudio();
       } else {
+        nextPlayTimeBySenderRef.current.clear();
         setAudioBlocked(false);
       }
       return next;
@@ -777,8 +922,9 @@ export function useVoiceRoomSocket({
 
   useEffect(() => {
     if (!roomId || !user) return;
-    const initialState = buildInitialRoomState(roomId, hostUid, user);
+    const initialState = buildInitialRoomState(roomId, hostUid, user, initialLiveStateRef.current);
     setRoomInitReceived(false);
+    setWsLiveStateAt(0);
     setRoomState(initialState);
     seatsRef.current = initialState.seats;
     participantsRef.current = [];
@@ -796,6 +942,15 @@ export function useVoiceRoomSocket({
 
       if (serverUserSeat) {
         lastSeatIndexRef.current = serverUserSeat.seatIndex;
+        if (serverUserSeat.muted && micActiveRef.current) {
+          nextSeats = nextSeats.map((s) =>
+            s.userId === user.uid ? { ...s, muted: false } : s,
+          );
+          if (Date.now() - lastMicUnmuteSentAtRef.current > 800) {
+            lastMicUnmuteSentAtRef.current = Date.now();
+            sendRaw({ type: 'seat:mute', muted: false });
+          }
+        }
       } else if (desiredSeat !== null) {
         const isForbiddenOwnerSeat = Boolean(hostUid && desiredSeat === 0 && user.uid !== hostUid);
         const isLocked = (nextState.lockedSeats || []).includes(desiredSeat);
@@ -849,6 +1004,7 @@ export function useVoiceRoomSocket({
             hasRoomBadge: hasRoomBadgeRef.current,
             vipLevel: vipLevelRef.current,
             userTag: initialUserTagRef.current,
+            initialLiveState: initialLiveStateRef.current,
           }),
         );
         if (pendingPayloadsRef.current.length > 0) {
@@ -857,6 +1013,10 @@ export function useVoiceRoomSocket({
           for (const item of queued) {
             ws.send(item);
           }
+        }
+        if (micActiveRef.current) {
+          lastMicUnmuteSentAtRef.current = Date.now();
+          ws.send(JSON.stringify({ type: 'seat:mute', muted: false }));
         }
       };
 
@@ -884,11 +1044,16 @@ export function useVoiceRoomSocket({
           setRoomInitReceived(true);
           if (msg.state) {
             const nextState = msg.state as RoomLiveState;
+            const serverLiveAt = Number(nextState.liveStateAt || 0);
+            if (serverLiveAt > 0) {
+              setWsLiveStateAt((prev) => Math.max(prev, serverLiveAt));
+            }
             const serverUserSeat = nextState.seats.find((s) => s.userId === user.uid);
             const desiredSeat = lastSeatIndexRef.current;
             applyRoomState(nextState);
             if (serverUserSeat) {
               if (micActiveRef.current && serverUserSeat.muted) {
+                lastMicUnmuteSentAtRef.current = Date.now();
                 sendRaw({ type: 'seat:mute', muted: false });
               }
             } else if (desiredSeat !== null) {
@@ -911,7 +1076,12 @@ export function useVoiceRoomSocket({
 
         if (type === 'room:state' || type === 'user:joined') {
           if (msg.state) {
-            applyRoomState(msg.state as RoomLiveState);
+            const nextState = msg.state as RoomLiveState;
+            const serverLiveAt = Number(nextState.liveStateAt || 0);
+            if (serverLiveAt > 0) {
+              setWsLiveStateAt((prev) => Math.max(prev, serverLiveAt));
+            }
+            applyRoomState(nextState);
           }
           return;
         }
@@ -1088,6 +1258,7 @@ export function useVoiceRoomSocket({
     (seatIndex: number) => {
       if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= 11) return;
       if (hostUid && seatIndex === 0 && user.uid !== hostUid) return;
+      unlockAudio();
       lastSeatIndexRef.current = seatIndex;
       setRoomState((prev) => {
         if (prev.lockedSeats.includes(seatIndex)) return prev;
@@ -1111,7 +1282,7 @@ export function useVoiceRoomSocket({
       });
       sendRaw({ type: 'seat:claim', seatIndex, muted: !micActiveRef.current });
     },
-    [hostUid, sendRaw, user],
+    [hostUid, sendRaw, unlockAudio, user],
   );
 
   const leaveSeat = useCallback(() => {
@@ -1236,6 +1407,12 @@ export function useVoiceRoomSocket({
 
   const toggleSideSeat = useCallback(
     (enabled: boolean) => {
+      setWsLiveStateAt(Date.now());
+      setRoomState((prev) => ({
+        ...prev,
+        sideSeatEnabled: enabled,
+        seats: enabled ? prev.seats : prev.seats.filter((s) => s.seatIndex !== 10),
+      }));
       sendRaw({ type: 'room:side_seat_toggle', enabled });
     },
     [sendRaw],
@@ -1250,6 +1427,12 @@ export function useVoiceRoomSocket({
 
   const setRoomMode = useCallback(
     (mode: RoomMode) => {
+      setWsLiveStateAt(Date.now());
+      setRoomState((prev) => ({
+        ...prev,
+        roomMode: mode,
+        auction: mode === 'auction' && !prev.auction ? buildDefaultAuctionLocal() : prev.auction,
+      }));
       sendRaw({ type: 'room:mode_change', mode });
     },
     [sendRaw],
@@ -1257,6 +1440,13 @@ export function useVoiceRoomSocket({
 
   const setYoutubeVideo = useCallback(
     (urlOrId: string) => {
+      const videoId = extractYoutubeVideoIdLocal(urlOrId);
+      setWsLiveStateAt(Date.now());
+      setRoomState((prev) => ({
+        ...prev,
+        roomMode: 'video',
+        youtubeVideoId: videoId,
+      }));
       sendRaw({ type: 'room:video_set', urlOrId });
     },
     [sendRaw],
@@ -1284,9 +1474,96 @@ export function useVoiceRoomSocket({
       startingBid?: number;
       amount?: number;
     }) => {
+      setWsLiveStateAt(Date.now());
+      setRoomState((prev) => {
+        const cur = prev.auction || buildDefaultAuctionLocal();
+        let nextAuc: AuctionState = cur;
+        let nextMode: RoomMode = prev.roomMode || 'normal';
+
+        if (params.action === 'set_submode') {
+          nextMode = 'auction';
+          nextAuc = {
+            ...cur,
+            subMode: params.subMode === 'relationship' ? 'relationship' : 'bidding',
+          };
+        } else if (params.action === 'set_tag') {
+          const tagId = params.relationshipTagId ?? null;
+          nextAuc = {
+            ...cur,
+            relationshipTagId: tagId,
+            itemName: tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : 'BFF Relationship Tag',
+          };
+        } else if (params.action === 'set_price') {
+          const price = Math.max(0, Math.min(1000000, Math.floor(Number(params.startingBid) || 0)));
+          nextAuc = {
+            ...cur,
+            startingBid: price,
+            currentBid: cur.active ? Math.max(cur.currentBid, price) : price,
+          };
+        } else if (params.action === 'set_subject') {
+          const slot = params.slot === 'partnerB' ? 'partnerB' : 'subject';
+          const targetUid = params.targetUid || user?.uid || '';
+          const targetName = params.targetName || userProfileRef.current.displayName;
+          const targetPhoto = params.targetPhoto ?? userProfileRef.current.photoURL ?? null;
+          nextAuc =
+            slot === 'partnerB'
+              ? { ...cur, partnerBUid: targetUid, partnerBName: targetName, partnerBPhoto: targetPhoto }
+              : { ...cur, subjectUid: targetUid, subjectName: targetName, subjectPhoto: targetPhoto };
+        } else if (params.action === 'clear_subject') {
+          const slot = params.slot === 'partnerB' ? 'partnerB' : 'subject';
+          nextAuc =
+            slot === 'partnerB'
+              ? { ...cur, partnerBUid: null, partnerBName: null, partnerBPhoto: null }
+              : { ...cur, subjectUid: null, subjectName: null, subjectPhoto: null };
+        } else if (params.action === 'advance_gift') {
+          const delta = Math.max(1, Math.min(100000, Math.floor(Number(params.amount) || 0)));
+          nextAuc = {
+            ...cur,
+            subMode: 'relationship',
+            relationshipExp: (cur.relationshipExp || 0) + delta,
+          };
+        } else if (params.action === 'start') {
+          const tagId = params.relationshipTagId ?? cur.relationshipTagId ?? null;
+          const startingBid = Math.max(10, Math.min(1000000, Math.floor(Number(params.startingBid) || cur.startingBid || 100)));
+          nextMode = 'auction';
+          nextAuc = {
+            ...cur,
+            subMode: 'bidding',
+            active: true,
+            relationshipTagId: tagId,
+            itemName: params.itemName || (tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : cur.itemName) || 'BFF Relationship Tag',
+            startingBid,
+            currentBid: startingBid,
+            highestBidderUid: undefined,
+            highestBidderName: undefined,
+            highestBidderPhoto: undefined,
+            startedBy: userProfileRef.current.displayName,
+            endedAt: undefined,
+          };
+        } else if (params.action === 'bid' && cur.active && user) {
+          const bidAmount = Math.floor(Number(params.amount) || 0);
+          const minReq = cur.highestBidderUid ? cur.currentBid + 10 : cur.startingBid;
+          if (bidAmount >= minReq) {
+            nextAuc = {
+              ...cur,
+              currentBid: bidAmount,
+              highestBidderUid: user.uid,
+              highestBidderName: userProfileRef.current.displayName,
+              highestBidderPhoto: userProfileRef.current.photoURL,
+            };
+          }
+        } else if (params.action === 'end' && prev.auction) {
+          nextAuc = {
+            ...prev.auction,
+            active: false,
+            endedAt: Date.now(),
+          };
+        }
+        return { ...prev, roomMode: nextMode, auction: nextAuc };
+      });
       sendRaw({ type: 'room:auction_action', ...params });
     },
-    [sendRaw],
+    [sendRaw, user],
   );
 
   const triggerRoomGame = useCallback(
@@ -1306,6 +1583,7 @@ export function useVoiceRoomSocket({
   return {
     connected,
     roomInitReceived,
+    wsLiveStateAt,
     roomState,
     micActive,
     speakerMuted,

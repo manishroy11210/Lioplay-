@@ -168,6 +168,37 @@ service cloud.firestore {
         && data.createdAt is number && data.createdAt >= 0;
     }
 
+    function isValidAuctionState(auc) {
+      return auc is map
+        && auc.keys().hasAll(['active', 'itemName', 'startingBid', 'currentBid'])
+        && auc.keys().hasOnly([
+          'subMode', 'active', 'relationshipTagId',
+          'subjectUid', 'subjectName', 'subjectPhoto',
+          'partnerBUid', 'partnerBName', 'partnerBPhoto',
+          'relationshipExp', 'itemName', 'startingBid', 'currentBid',
+          'highestBidderUid', 'highestBidderName', 'highestBidderPhoto',
+          'startedBy', 'endedAt'
+        ])
+        && (!('subMode' in auc) || auc.subMode in ['bidding', 'relationship'])
+        && auc.active is bool
+        && isOptionalString(auc, 'relationshipTagId', 20)
+        && isOptionalString(auc, 'subjectUid', 128)
+        && isOptionalString(auc, 'subjectName', 50)
+        && isOptionalString(auc, 'subjectPhoto', 400)
+        && isOptionalString(auc, 'partnerBUid', 128)
+        && isOptionalString(auc, 'partnerBName', 50)
+        && isOptionalString(auc, 'partnerBPhoto', 400)
+        && (!('relationshipExp' in auc) || (auc.relationshipExp is number && auc.relationshipExp >= 0 && auc.relationshipExp <= 1000000000))
+        && auc.itemName is string && auc.itemName.size() >= 1 && auc.itemName.size() <= 60
+        && auc.startingBid is number && auc.startingBid >= 0 && auc.startingBid <= 1000000
+        && auc.currentBid is number && auc.currentBid >= 0 && auc.currentBid <= 10000000
+        && isOptionalString(auc, 'highestBidderUid', 128)
+        && isOptionalString(auc, 'highestBidderName', 50)
+        && isOptionalString(auc, 'highestBidderPhoto', 400)
+        && isOptionalString(auc, 'startedBy', 50)
+        && (!('endedAt' in auc) || (auc.endedAt is number && auc.endedAt >= 0));
+    }
+
     function isValidVoiceRoom(data, roomId) {
       return data.keys().hasAll([
           'roomId', 'title', 'category', 'description', 'coverKey',
@@ -178,6 +209,7 @@ service cloud.firestore {
           'roomId', 'title', 'category', 'description', 'coverKey',
           'hostUid', 'hostName', 'hostPhoto', 'charmTotal', 'seatCount',
           'status', 'isOwnerPinned', 'ownerOnline', 'lastLiveAt',
+          'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt',
           'createdAt', 'updatedAt'
         ])
         && data.roomId is string && data.roomId == roomId && isValidRoomId(data.roomId)
@@ -194,6 +226,11 @@ service cloud.firestore {
         && isOptionalBool(data, 'isOwnerPinned')
         && isOptionalBool(data, 'ownerOnline')
         && isOptionalTimestamp(data, 'lastLiveAt')
+        && (!('roomMode' in data) || data.roomMode in ['normal', 'auction', 'video', 'game'])
+        && isOptionalString(data, 'youtubeVideoId', 20)
+        && isOptionalBool(data, 'sideSeatEnabled')
+        && (!('auctionState' in data) || isValidAuctionState(data.auctionState))
+        && (!('liveStateAt' in data) || (data.liveStateAt is number && data.liveStateAt >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -563,10 +600,17 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'isOwnerPinned', 'updatedAt']))
-          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'updatedAt']))
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'isOwnerPinned', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
           || (existing().status == 'active' && existing().hostUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'ownerOnline', 'lastLiveAt', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'ownerOnline', 'lastLiveAt', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          || (existing().status == 'active'
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/roomAdmins/$(request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          || (existing().status == 'active'
+            && ('roomMode' in existing())
+            && existing().roomMode == 'auction'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['auctionState', 'liveStateAt', 'updatedAt']))
           || (existing().status == 'active'
             && incoming().charmTotal > existing().charmTotal
             && incoming().charmTotal <= existing().charmTotal + 10000000

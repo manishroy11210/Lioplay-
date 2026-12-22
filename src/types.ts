@@ -114,6 +114,11 @@ export interface VoiceRoom {
   isOwnerPinned?: boolean;
   ownerOnline?: boolean;
   lastLiveAt?: number;
+  roomMode?: RoomMode;
+  youtubeVideoId?: string;
+  sideSeatEnabled?: boolean;
+  auctionState?: AuctionState | null;
+  liveStateAt?: number;
   createdAt?: number;
   updatedAt?: number;
 }
@@ -240,6 +245,7 @@ export interface RoomLiveState {
   badgeUids?: string[];
   userTags?: Record<string, UserRoomTagSummary>;
   auction?: AuctionState | null;
+  liveStateAt?: number;
   lastGame?: RoomGameResult | null;
   participantCount: number;
   participants: RoomParticipant[];

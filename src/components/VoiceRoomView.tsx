@@ -74,6 +74,7 @@ import {
   submitSupportTicket,
   subscribeToRoomPresence,
   updateRoomDetails,
+  updateRoomLiveSettings,
 } from '../lib/firestoreService';
 import { compressImageFile } from '../lib/imagePicker';
 import {
@@ -97,6 +98,8 @@ import {
 } from '../lib/dateKeys';
 import type { SocialStoreData } from '../lib/socialStore';
 import type {
+  AuctionState,
+  AuctionSubMode,
   BffTagBond,
   GiftDefinition,
   GiftEventOverlay,
@@ -227,6 +230,24 @@ function extractYoutubeVideoIdClient(raw: string): string | null {
     return null;
   }
   return null;
+}
+
+function createDefaultClientAuction(): AuctionState {
+  return {
+    subMode: 'bidding',
+    active: false,
+    relationshipTagId: null,
+    subjectUid: null,
+    subjectName: null,
+    subjectPhoto: null,
+    partnerBUid: null,
+    partnerBName: null,
+    partnerBPhoto: null,
+    relationshipExp: 0,
+    itemName: 'BFF Relationship Tag',
+    startingBid: 0,
+    currentBid: 0,
+  };
 }
 
 export function VoiceRoomView({
@@ -638,9 +659,32 @@ export function VoiceRoomView({
     };
   }, [bffBonds]);
 
+  const liveRoomDoc = useMemo(
+    () => allRooms.find((r) => r.roomId === room.roomId) || room,
+    [allRooms, room],
+  );
+
+  const initialLiveState = useMemo(
+    () => ({
+      roomMode: liveRoomDoc.roomMode,
+      youtubeVideoId: liveRoomDoc.youtubeVideoId,
+      sideSeatEnabled: liveRoomDoc.sideSeatEnabled,
+      auctionState: liveRoomDoc.auctionState,
+      liveStateAt: liveRoomDoc.liveStateAt,
+    }),
+    [
+      liveRoomDoc.roomMode,
+      liveRoomDoc.youtubeVideoId,
+      liveRoomDoc.sideSeatEnabled,
+      liveRoomDoc.auctionState,
+      liveRoomDoc.liveStateAt,
+    ],
+  );
+
   const {
     connected,
     roomInitReceived,
+    wsLiveStateAt,
     roomState,
     micActive,
     speakerMuted,
@@ -675,6 +719,7 @@ export function VoiceRoomView({
     hasRoomBadge,
     vipLevel: vipActive ? vipLevel : 0,
     initialUserTag,
+    initialLiveState,
     onRemoteMessage: appendUniqueMessage,
     onVipEntry: pushVipEntry,
     onRemoteGift: (gift) => {
@@ -907,8 +952,8 @@ export function VoiceRoomView({
       if (res) {
         const activeTagId =
           selectedGiftTag ||
-          (activeRoomMode === 'auction' && roomState.auction?.relationshipTagId
-            ? roomState.auction.relationshipTagId
+          (activeRoomMode === 'auction' && effectiveAuction?.relationshipTagId
+            ? effectiveAuction.relationshipTagId
             : null);
 
         let tagLevel: number | undefined;
@@ -961,6 +1006,16 @@ export function VoiceRoomView({
         broadcastChat(giftChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
+        if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
+          void updateRoomLiveSettings(room.roomId, {
+            roomMode: 'auction',
+            auctionState: {
+              ...effectiveAuction,
+              relationshipExp: (effectiveAuction.relationshipExp || 0) + res.charmAwarded,
+            },
+            liveStateAt: Date.now(),
+          });
+        }
         completeRoomDailyTask('send_gift');
         const prevLvl = getRoomLevelInfo(roomCharmLocal).current.level;
         const nextCharm = roomCharmLocal + res.charmAwarded;
@@ -1047,6 +1102,16 @@ export function VoiceRoomView({
         broadcastChat(comboChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
+        if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
+          void updateRoomLiveSettings(room.roomId, {
+            roomMode: 'auction',
+            auctionState: {
+              ...effectiveAuction,
+              relationshipExp: (effectiveAuction.relationshipExp || 0) + res.charmAwarded,
+            },
+            liveStateAt: Date.now(),
+          });
+        }
         const nextCharm = roomCharmLocal + res.charmAwarded;
         setRoomCharmLocal(nextCharm);
       }
@@ -1156,9 +1221,189 @@ export function VoiceRoomView({
   const totalGiftCost = selectedGift.coinCost * quantity;
   const totalGiftCharm = selectedGift.charmValue * quantity;
 
-  // Room mode, side seat, and badge helpers
-  const sideSeatEnabled = roomState.sideSeatEnabled !== false;
-  const activeRoomMode: RoomMode = roomState.roomMode || 'normal';
+  // Room mode, side seat, and badge helpers (merge live WebSocket + Firestore snapshots)
+  const preferCloudLive = (liveRoomDoc.liveStateAt || 0) > wsLiveStateAt;
+  const sideSeatEnabled =
+    preferCloudLive && typeof liveRoomDoc.sideSeatEnabled === 'boolean'
+      ? liveRoomDoc.sideSeatEnabled
+      : roomState.sideSeatEnabled !== false;
+  const activeRoomMode: RoomMode =
+    (preferCloudLive && liveRoomDoc.roomMode ? liveRoomDoc.roomMode : roomState.roomMode) || 'normal';
+  const effectiveYoutubeVideoId: string | null =
+    preferCloudLive && liveRoomDoc.youtubeVideoId !== undefined
+      ? liveRoomDoc.youtubeVideoId || null
+      : roomState.youtubeVideoId || null;
+  const effectiveAuction: AuctionState | null =
+    (preferCloudLive && liveRoomDoc.auctionState ? liveRoomDoc.auctionState : roomState.auction) || null;
+
+  const handleSetRoomMode = useCallback(
+    (mode: RoomMode) => {
+      setRoomMode(mode);
+      const now = Date.now();
+      void updateRoomLiveSettings(room.roomId, {
+        roomMode: mode,
+        ...(mode === 'auction' && !effectiveAuction
+          ? { auctionState: createDefaultClientAuction() }
+          : {}),
+        liveStateAt: now,
+      });
+    },
+    [effectiveAuction, room.roomId, setRoomMode],
+  );
+
+  const handleSetYoutubeVideo = useCallback(
+    (parsedId: string) => {
+      setYoutubeVideo(parsedId);
+      void updateRoomLiveSettings(room.roomId, {
+        roomMode: 'video',
+        youtubeVideoId: parsedId,
+        liveStateAt: Date.now(),
+      });
+    },
+    [room.roomId, setYoutubeVideo],
+  );
+
+  const handleToggleSideSeat = useCallback(
+    (enabled: boolean) => {
+      toggleSideSeat(enabled);
+      void updateRoomLiveSettings(room.roomId, {
+        sideSeatEnabled: enabled,
+        liveStateAt: Date.now(),
+      });
+    },
+    [room.roomId, toggleSideSeat],
+  );
+
+  const handleAuctionAction = useCallback(
+    (params: {
+      action:
+        | 'set_submode'
+        | 'set_tag'
+        | 'set_price'
+        | 'set_subject'
+        | 'clear_subject'
+        | 'advance_gift'
+        | 'start'
+        | 'bid'
+        | 'end';
+      subMode?: AuctionSubMode;
+      relationshipTagId?: RelationshipTagId | null;
+      slot?: 'subject' | 'partnerB';
+      targetUid?: string;
+      targetName?: string;
+      targetPhoto?: string;
+      itemName?: string;
+      startingBid?: number;
+      amount?: number;
+    }) => {
+      sendAuctionAction(params);
+      const cur = effectiveAuction || createDefaultClientAuction();
+      let nextAuc: AuctionState = cur;
+      let nextMode: RoomMode = activeRoomMode;
+
+      if (params.action === 'set_submode') {
+        nextMode = 'auction';
+        nextAuc = {
+          ...cur,
+          subMode: params.subMode === 'relationship' ? 'relationship' : 'bidding',
+        };
+      } else if (params.action === 'set_tag') {
+        const tagId = params.relationshipTagId ?? null;
+        nextAuc = {
+          ...cur,
+          relationshipTagId: tagId,
+          itemName: tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : 'BFF Relationship Tag',
+        };
+      } else if (params.action === 'set_price') {
+        const price = Math.max(0, Math.min(1000000, Math.floor(Number(params.startingBid) || 0)));
+        nextAuc = {
+          ...cur,
+          startingBid: price,
+          currentBid: cur.active ? Math.max(cur.currentBid, price) : price,
+        };
+      } else if (params.action === 'set_subject') {
+        const slot = params.slot === 'partnerB' ? 'partnerB' : 'subject';
+        const targetUid = params.targetUid || user.uid;
+        const targetName = params.targetName || user.displayName;
+        const targetPhoto = params.targetPhoto ?? customAvatarUrl ?? user.photoURL ?? null;
+        nextAuc =
+          slot === 'partnerB'
+            ? { ...cur, partnerBUid: targetUid, partnerBName: targetName, partnerBPhoto: targetPhoto }
+            : { ...cur, subjectUid: targetUid, subjectName: targetName, subjectPhoto: targetPhoto };
+      } else if (params.action === 'clear_subject') {
+        const slot = params.slot === 'partnerB' ? 'partnerB' : 'subject';
+        nextAuc =
+          slot === 'partnerB'
+            ? { ...cur, partnerBUid: null, partnerBName: null, partnerBPhoto: null }
+            : { ...cur, subjectUid: null, subjectName: null, subjectPhoto: null };
+      } else if (params.action === 'advance_gift') {
+        const delta = Math.max(1, Math.min(100000, Math.floor(Number(params.amount) || 0)));
+        nextAuc = {
+          ...cur,
+          subMode: 'relationship',
+          relationshipExp: (cur.relationshipExp || 0) + delta,
+        };
+      } else if (params.action === 'start') {
+        const tagId = params.relationshipTagId ?? cur.relationshipTagId ?? null;
+        const startingBid = Math.max(
+          10,
+          Math.min(1000000, Math.floor(Number(params.startingBid) || cur.startingBid || 100)),
+        );
+        nextMode = 'auction';
+        nextAuc = {
+          ...cur,
+          subMode: 'bidding',
+          active: true,
+          relationshipTagId: tagId,
+          itemName:
+            params.itemName ||
+            (tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : cur.itemName) ||
+            'BFF Relationship Tag',
+          startingBid,
+          currentBid: startingBid,
+          highestBidderUid: undefined,
+          highestBidderName: undefined,
+          highestBidderPhoto: undefined,
+          startedBy: user.displayName,
+          endedAt: undefined,
+        };
+      } else if (params.action === 'bid' && cur.active) {
+        const bidAmount = Math.floor(Number(params.amount) || 0);
+        const minReq = cur.highestBidderUid ? cur.currentBid + 10 : cur.startingBid;
+        if (bidAmount >= minReq) {
+          nextAuc = {
+            ...cur,
+            currentBid: bidAmount,
+            highestBidderUid: user.uid,
+            highestBidderName: user.displayName,
+            highestBidderPhoto: customAvatarUrl || user.photoURL,
+          };
+        }
+      } else if (params.action === 'end') {
+        nextAuc = {
+          ...cur,
+          active: false,
+          endedAt: Date.now(),
+        };
+      }
+
+      void updateRoomLiveSettings(room.roomId, {
+        roomMode: nextMode,
+        auctionState: nextAuc,
+        liveStateAt: Date.now(),
+      });
+    },
+    [
+      activeRoomMode,
+      customAvatarUrl,
+      effectiveAuction,
+      room.roomId,
+      sendAuctionAction,
+      user.displayName,
+      user.photoURL,
+      user.uid,
+    ],
+  );
   const badgeUidSet = useMemo(() => new Set(roomState.badgeUids || []), [roomState.badgeUids]);
   const roomBadgeLabel = useMemo(() => {
     const word = currentTitle.trim().split(/\s+/)[0] || 'Room';
@@ -1475,10 +1720,6 @@ export function VoiceRoomView({
   }, [roomState.seats, roomState.participants, freshCloudPresence, profileMap, user.uid]);
 
   // Host seat is index 0. Side seat beside owner is index 10. Stage seats are indices 1 to 9.
-  const liveRoomDoc = useMemo(
-    () => allRooms.find((r) => r.roomId === room.roomId) || room,
-    [allRooms, room],
-  );
   const hostSeat = mergedSeats.find((s) => s.seatIndex === 0);
   const ownerPresence = mergedParticipants.find((p) => p.userId === room.hostUid);
   const ownerIsOnlineHere =
@@ -1655,7 +1896,7 @@ export function VoiceRoomView({
           const isHostSpeaking = Boolean(
             hostSeat &&
               !hostSeat.muted &&
-              (hostSeat.speaking || (isHostMine && micActive && localVolume > 0.2)),
+              (hostSeat.speaking || (isHostMine && micActive && localVolume > 0.08)),
           );
           return (
             <div className="flex flex-col items-center gap-0.5">
@@ -1760,7 +2001,7 @@ export function VoiceRoomView({
     const isSeatSpeaking = Boolean(
       seat &&
         !seat.muted &&
-        (seat.speaking || (isMine && micActive && localVolume > 0.2)),
+        (seat.speaking || (isMine && micActive && localVolume > 0.08)),
     );
     const seatAvatar = seat
       ? isMine && customAvatarUrl
@@ -2163,7 +2404,7 @@ export function VoiceRoomView({
         )}
         {activeRoomMode === 'auction' ? (
           (() => {
-            const auc = roomState.auction;
+            const auc = effectiveAuction;
             const subMode = auc?.subMode || 'bidding';
             const tagMeta = auc?.relationshipTagId
               ? getRelationshipTagMeta(auc.relationshipTagId)
@@ -2188,7 +2429,7 @@ export function VoiceRoomView({
                               showNotice('Only Room Owner or Admins can switch Auction sub-mode.');
                               return;
                             }
-                            sendAuctionAction({ action: 'set_submode', subMode: 'bidding' });
+                            handleAuctionAction({ action: 'set_submode', subMode: 'bidding' });
                           }}
                           className={`px-2.5 py-1 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
                             subMode === 'bidding'
@@ -2206,7 +2447,7 @@ export function VoiceRoomView({
                               showNotice('Only Room Owner or Admins can switch Auction sub-mode.');
                               return;
                             }
-                            sendAuctionAction({ action: 'set_submode', subMode: 'relationship' });
+                            handleAuctionAction({ action: 'set_submode', subMode: 'relationship' });
                           }}
                           className={`px-2.5 py-1 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
                             subMode === 'relationship'
@@ -2276,7 +2517,7 @@ export function VoiceRoomView({
                                 if (canModerate) {
                                   setAuctionSubjectPicker('subject');
                                 } else if (!auc?.subjectUid) {
-                                  sendAuctionAction({
+                                  handleAuctionAction({
                                     action: 'set_subject',
                                     slot: 'subject',
                                     targetUid: user.uid,
@@ -2365,7 +2606,7 @@ export function VoiceRoomView({
                                           showNotice(`Need ${nextBid.toLocaleString()} Lio Coin to bid.`);
                                           return;
                                         }
-                                        sendAuctionAction({ action: 'bid', amount: nextBid });
+                                        handleAuctionAction({ action: 'bid', amount: nextBid });
                                       }}
                                       className="px-1.5 py-0.5 rounded-md bg-[#F5B731] text-[#140E07] text-[10px] font-bold cursor-pointer"
                                     >
@@ -2376,7 +2617,7 @@ export function VoiceRoomView({
                                 {canModerate && (
                                   <button
                                     type="button"
-                                    onClick={() => sendAuctionAction({ action: 'end' })}
+                                    onClick={() => handleAuctionAction({ action: 'end' })}
                                     className="px-1.5 py-0.5 rounded-md bg-[#F43F5E]/25 border border-[#F43F5E]/40 text-[#FDA4AF] text-[10px] font-bold cursor-pointer"
                                   >
                                     End
@@ -2395,7 +2636,7 @@ export function VoiceRoomView({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    sendAuctionAction({
+                                    handleAuctionAction({
                                       action: 'start',
                                       relationshipTagId: auc?.relationshipTagId || 'bestie',
                                       startingBid: auc?.startingBid || 100,
@@ -2419,7 +2660,7 @@ export function VoiceRoomView({
                                 if (canModerate) {
                                   setAuctionSubjectPicker('subject');
                                 } else {
-                                  sendAuctionAction({
+                                  handleAuctionAction({
                                     action: 'set_subject',
                                     slot: 'subject',
                                     targetUid: user.uid,
@@ -2477,7 +2718,7 @@ export function VoiceRoomView({
                                 if (canModerate) {
                                   setAuctionSubjectPicker('partnerB');
                                 } else {
-                                  sendAuctionAction({
+                                  handleAuctionAction({
                                     action: 'set_subject',
                                     slot: 'partnerB',
                                     targetUid: user.uid,
@@ -2582,7 +2823,7 @@ export function VoiceRoomView({
                   const isOwnerSideSpeaking = Boolean(
                     ownerSideSeat &&
                       !ownerSideSeat.muted &&
-                      (ownerSideSeat.speaking || (isSideMine && micActive && localVolume > 0.2)),
+                      (ownerSideSeat.speaking || (isSideMine && micActive && localVolume > 0.08)),
                   );
                   return (
                     <div className="flex flex-col items-center gap-0.5">
@@ -2701,10 +2942,10 @@ export function VoiceRoomView({
         {/* ROOM MODE STAGE PANEL (YouTube Video / Game) */}
         {activeRoomMode === 'video' && (
           <div className="w-full max-w-md mt-2 rounded-2xl bg-black/75 border border-[#F5B731]/35 p-2 space-y-1.5 backdrop-blur-md">
-            {roomState.youtubeVideoId ? (
+            {effectiveYoutubeVideoId ? (
               <div className="relative w-full aspect-video max-h-[150px] rounded-xl overflow-hidden bg-black">
                 <iframe
-                  src={`https://www.youtube.com/embed/${roomState.youtubeVideoId}?rel=0`}
+                  src={`https://www.youtube.com/embed/${effectiveYoutubeVideoId}?rel=0&playsinline=1`}
                   title="Room YouTube Video"
                   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                   allowFullScreen
@@ -2731,7 +2972,7 @@ export function VoiceRoomView({
                     showNotice('Enter a valid YouTube link or 11-character video ID.');
                     return;
                   }
-                  setYoutubeVideo(parsed);
+                  handleSetYoutubeVideo(parsed);
                   setYoutubeInput('');
                   showNotice('YouTube video connected for everyone!');
                 }}
@@ -3112,8 +3353,9 @@ export function VoiceRoomView({
           {/* 1. Speaker Toggle */}
           <button
             onClick={() => {
+              const nextMuted = !speakerMuted;
               toggleSpeaker();
-              showNotice(!speakerMuted ? 'Speaker muted' : 'Speaker on');
+              showNotice(nextMuted ? 'Speaker muted' : 'Speaker on');
             }}
             aria-label={speakerMuted ? 'Unmute speaker' : 'Mute speaker'}
             title={speakerMuted ? 'Turn On Speaker' : 'Mute Speaker'}
@@ -3339,7 +3581,7 @@ export function VoiceRoomView({
                       showNotice('Only Room Owner or Admins can change Room Mode.');
                       return;
                     }
-                    setRoomMode('normal');
+                    handleSetRoomMode('normal');
                     showNotice('Room mode: Normal');
                   }}
                   className={`py-2.5 px-1.5 rounded-2xl flex flex-col items-center gap-1.5 cursor-pointer transition-colors ${
@@ -3370,7 +3612,7 @@ export function VoiceRoomView({
                       showNotice('Only Room Owner or Admins can change Room Mode.');
                       return;
                     }
-                    setRoomMode('auction');
+                    handleSetRoomMode('auction');
                     setRoomMenuOpen(false);
                     showNotice('Room mode: Auction');
                   }}
@@ -3402,7 +3644,7 @@ export function VoiceRoomView({
                       showNotice('Only Room Owner or Admins can change Room Mode.');
                       return;
                     }
-                    setRoomMode('video');
+                    handleSetRoomMode('video');
                     setRoomMenuOpen(false);
                     showNotice('Room mode: YouTube Video');
                   }}
@@ -3429,7 +3671,7 @@ export function VoiceRoomView({
                       showNotice('Only Room Owner or Admins can change Room Mode.');
                       return;
                     }
-                    setRoomMode('game');
+                    handleSetRoomMode('game');
                     setRoomMenuOpen(false);
                     showNotice('Room mode: Games');
                   }}
@@ -3752,7 +3994,7 @@ export function VoiceRoomView({
                     return;
                   }
                   const next = !sideSeatEnabled;
-                  toggleSideSeat(next);
+                  handleToggleSideSeat(next);
                   showNotice(next ? 'Partner Seat enabled' : 'Partner Seat disabled');
                 }}
                 className="w-full min-h-[54px] px-4 flex items-center justify-between gap-3 text-left hover:bg-[#FAFAFB] cursor-pointer"
@@ -4068,7 +4310,7 @@ export function VoiceRoomView({
                               showNotice('Only Room Owner or Admins can change Room Mode.');
                               return;
                             }
-                            setRoomMode(opt.id);
+                            handleSetRoomMode(opt.id);
                             if (opt.id !== 'video') setSettingsSubSheet(null);
                             showNotice(`Room mode: ${opt.label}`);
                           }}
@@ -4100,7 +4342,7 @@ export function VoiceRoomView({
                               showNotice('Enter a valid YouTube link.');
                               return;
                             }
-                            setYoutubeVideo(parsed);
+                            handleSetYoutubeVideo(parsed);
                             setYoutubeInput('');
                             setSettingsSubSheet(null);
                             setSettingsOpen(false);
@@ -5751,7 +5993,7 @@ export function VoiceRoomView({
                   key={tag.id}
                   type="button"
                   onClick={() => {
-                    sendAuctionAction({ action: 'set_tag', relationshipTagId: tag.id });
+                    handleAuctionAction({ action: 'set_tag', relationshipTagId: tag.id });
                     setAuctionTagPickerOpen(false);
                     showNotice(`Auction Tag set to ${tag.label}`);
                   }}
@@ -5802,7 +6044,7 @@ export function VoiceRoomView({
                   key={val}
                   type="button"
                   onClick={() => {
-                    sendAuctionAction({ action: 'set_price', startingBid: val });
+                    handleAuctionAction({ action: 'set_price', startingBid: val });
                     setAuctionPricePickerOpen(false);
                   }}
                   className="py-2 rounded-xl bg-white/10 hover:bg-[#F5B731] hover:text-[#140E07] text-xs font-bold text-[#FFE6A3] cursor-pointer tabular-nums"
@@ -5814,7 +6056,7 @@ export function VoiceRoomView({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                sendAuctionAction({
+                handleAuctionAction({
                   action: 'set_price',
                   startingBid: Math.max(10, Number(auctionPriceDraft) || 100),
                 });
@@ -5874,7 +6116,7 @@ export function VoiceRoomView({
                   key={member.userId}
                   type="button"
                   onClick={() => {
-                    sendAuctionAction({
+                    handleAuctionAction({
                       action: 'set_subject',
                       slot: auctionSubjectPicker,
                       targetUid: member.userId,
@@ -5911,7 +6153,7 @@ export function VoiceRoomView({
             <button
               type="button"
               onClick={() => {
-                sendAuctionAction({
+                handleAuctionAction({
                   action: 'clear_subject',
                   slot: auctionSubjectPicker,
                 });

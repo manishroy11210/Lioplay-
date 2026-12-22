@@ -30,14 +30,17 @@ import type { FamilyState } from './socialStore';
 import type {
   AdminMember,
   AppMeta,
+  AuctionState,
   GiftDefinition,
   GiftRecord,
   PublicFamily,
   PublicMoment,
   PublicProfile,
+  RelationshipTagId,
   RoomAdmin,
   RoomCategory,
   RoomCoverKey,
+  RoomMode,
   RoomPresence,
   RoomMessage,
   SharedRedPacket,
@@ -185,7 +188,51 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
   };
 }
 
+function parseFirestoreAuctionState(raw: unknown): AuctionState | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const tagRaw = typeof r.relationshipTagId === 'string' ? r.relationshipTagId : '';
+  const validTag: RelationshipTagId | null =
+    tagRaw === 'bro' ||
+    tagRaw === 'siblings' ||
+    tagRaw === 'confidant' ||
+    tagRaw === 'bestie' ||
+    tagRaw === 'guardian'
+      ? tagRaw
+      : null;
+  return {
+    subMode: r.subMode === 'relationship' ? 'relationship' : 'bidding',
+    active: Boolean(r.active),
+    relationshipTagId: validTag,
+    subjectUid: typeof r.subjectUid === 'string' && r.subjectUid ? r.subjectUid : null,
+    subjectName: typeof r.subjectName === 'string' && r.subjectName ? r.subjectName : null,
+    subjectPhoto: typeof r.subjectPhoto === 'string' && r.subjectPhoto ? r.subjectPhoto : null,
+    partnerBUid: typeof r.partnerBUid === 'string' && r.partnerBUid ? r.partnerBUid : null,
+    partnerBName: typeof r.partnerBName === 'string' && r.partnerBName ? r.partnerBName : null,
+    partnerBPhoto: typeof r.partnerBPhoto === 'string' && r.partnerBPhoto ? r.partnerBPhoto : null,
+    relationshipExp: typeof r.relationshipExp === 'number' ? r.relationshipExp : 0,
+    itemName: typeof r.itemName === 'string' && r.itemName ? r.itemName : 'BFF Relationship Tag',
+    startingBid: typeof r.startingBid === 'number' ? r.startingBid : 0,
+    currentBid: typeof r.currentBid === 'number' ? r.currentBid : 0,
+    highestBidderUid:
+      typeof r.highestBidderUid === 'string' && r.highestBidderUid ? r.highestBidderUid : undefined,
+    highestBidderName:
+      typeof r.highestBidderName === 'string' && r.highestBidderName ? r.highestBidderName : undefined,
+    highestBidderPhoto:
+      typeof r.highestBidderPhoto === 'string' && r.highestBidderPhoto
+        ? r.highestBidderPhoto
+        : undefined,
+    startedBy: typeof r.startedBy === 'string' && r.startedBy ? r.startedBy : undefined,
+    endedAt: typeof r.endedAt === 'number' ? r.endedAt : undefined,
+  };
+}
+
 function mapRoom(data: Record<string, unknown>): VoiceRoom {
+  const modeRaw = data.roomMode;
+  const roomMode: RoomMode | undefined =
+    modeRaw === 'auction' || modeRaw === 'video' || modeRaw === 'game' || modeRaw === 'normal'
+      ? modeRaw
+      : undefined;
   return {
     roomId: String(data.roomId || ''),
     title: String(data.title || 'Untitled Room'),
@@ -201,6 +248,11 @@ function mapRoom(data: Record<string, unknown>): VoiceRoom {
     isOwnerPinned: Boolean(data.isOwnerPinned),
     ownerOnline: Boolean(data.ownerOnline),
     lastLiveAt: data.lastLiveAt ? tsToMs(data.lastLiveAt) : undefined,
+    roomMode,
+    youtubeVideoId: typeof data.youtubeVideoId === 'string' ? data.youtubeVideoId : undefined,
+    sideSeatEnabled: typeof data.sideSeatEnabled === 'boolean' ? data.sideSeatEnabled : undefined,
+    auctionState: parseFirestoreAuctionState(data.auctionState),
+    liveStateAt: typeof data.liveStateAt === 'number' ? data.liveStateAt : undefined,
     createdAt: tsToMs(data.createdAt),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -401,22 +453,7 @@ export async function fetchOwnedActiveRoomByHost(hostUid: string): Promise<Voice
     const snap = await getDocs(q);
     if (snap.empty) return null;
     const d = snap.docs[0];
-    const data = d.data() as Record<string, unknown>;
-    return {
-      roomId: String(data.roomId || d.id),
-      title: String(data.title || 'My Room'),
-      category: (data.category as RoomCategory) || 'Music',
-      description: String(data.description || ''),
-      coverKey: (data.coverKey as RoomCoverKey) || 'lounge',
-      hostUid: String(data.hostUid || hostUid),
-      hostName: String(data.hostName || 'Host'),
-      hostPhoto: typeof data.hostPhoto === 'string' ? data.hostPhoto : undefined,
-      charmTotal: Number(data.charmTotal || 0),
-      seatCount: Number(data.seatCount || 10),
-      status: (data.status as 'active' | 'closed') || 'active',
-      isOwnerPinned: Boolean(data.isOwnerPinned),
-      createdAt: tsToMs(data.createdAt) || Date.now(),
-    };
+    return mapRoom(d.data() as Record<string, unknown>);
   } catch {
     return null;
   }
@@ -3235,6 +3272,66 @@ export async function setRoomOwnerOnline(roomId: string, online: boolean): Promi
     );
   } catch {
     // Non-blocking presence update
+  }
+}
+
+function clampRemotePhoto(url?: string | null): string {
+  if (!url || typeof url !== 'string' || url.startsWith('data:')) return '';
+  return clampStr(url, 400);
+}
+
+export async function updateRoomLiveSettings(
+  roomId: string,
+  updates: {
+    roomMode?: RoomMode;
+    youtubeVideoId?: string | null;
+    sideSeatEnabled?: boolean;
+    auctionState?: AuctionState | null;
+    liveStateAt?: number;
+  },
+): Promise<void> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return;
+  const payload: Record<string, unknown> = {
+    liveStateAt: typeof updates.liveStateAt === 'number' ? updates.liveStateAt : Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.roomMode) {
+    payload.roomMode = updates.roomMode;
+  }
+  if (updates.youtubeVideoId !== undefined) {
+    payload.youtubeVideoId = updates.youtubeVideoId ? clampStr(updates.youtubeVideoId, 20) : '';
+  }
+  if (typeof updates.sideSeatEnabled === 'boolean') {
+    payload.sideSeatEnabled = updates.sideSeatEnabled;
+  }
+  if (updates.auctionState) {
+    const a = updates.auctionState;
+    payload.auctionState = {
+      subMode: a.subMode === 'relationship' ? 'relationship' : 'bidding',
+      active: Boolean(a.active),
+      relationshipTagId: a.relationshipTagId ? clampStr(a.relationshipTagId, 20) : '',
+      subjectUid: a.subjectUid ? clampStr(a.subjectUid, 128) : '',
+      subjectName: a.subjectName ? clampStr(a.subjectName, 50) : '',
+      subjectPhoto: clampRemotePhoto(a.subjectPhoto),
+      partnerBUid: a.partnerBUid ? clampStr(a.partnerBUid, 128) : '',
+      partnerBName: a.partnerBName ? clampStr(a.partnerBName, 50) : '',
+      partnerBPhoto: clampRemotePhoto(a.partnerBPhoto),
+      relationshipExp: Math.max(0, Math.min(1000000000, Math.floor(a.relationshipExp || 0))),
+      itemName: clampStr(a.itemName || 'BFF Relationship Tag', 60) || 'BFF Relationship Tag',
+      startingBid: Math.max(0, Math.min(1000000, Math.floor(a.startingBid || 0))),
+      currentBid: Math.max(0, Math.min(10000000, Math.floor(a.currentBid || 0))),
+      highestBidderUid: a.highestBidderUid ? clampStr(a.highestBidderUid, 128) : '',
+      highestBidderName: a.highestBidderName ? clampStr(a.highestBidderName, 50) : '',
+      highestBidderPhoto: clampRemotePhoto(a.highestBidderPhoto),
+      startedBy: a.startedBy ? clampStr(a.startedBy, 50) : '',
+      endedAt: typeof a.endedAt === 'number' && a.endedAt >= 0 ? Math.floor(a.endedAt) : 0,
+    };
+  }
+  try {
+    await setDoc(doc(db, 'rooms', safeRoomId), payload, { merge: true });
+  } catch {
+    // Non-blocking room live sync
   }
 }
 

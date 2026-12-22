@@ -41,7 +41,7 @@ interface HomeLobbyProps {
   lobbyOnlineCount?: number;
 }
 
-const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
+const HERO_CENTER_CREST = '/assets/aistudio/IMG_20261220_052718_179_ac05c2e6.jpg';
 
 export function HomeLobby({
   user,
@@ -229,17 +229,17 @@ export function HomeLobby({
         />
 
         <div className="relative z-10 flex flex-col items-center justify-center gap-3">
-          {/* Glowing Lion Emblem */}
+          {/* Glowing Royal Lio Play Crest */}
           <div className="relative">
             <div
               className="absolute -inset-3 rounded-full bg-emerald-500/25 blur-xl animate-pulse"
               aria-hidden="true"
             />
             <img
-              src={LION_LOGO}
-              alt="Lio Play Lion"
+              src={HERO_CENTER_CREST}
+              alt="Lio Play"
               referrerPolicy="no-referrer"
-              className="relative w-24 h-24 sm:w-32 sm:h-32 rounded-full object-cover ring-2 ring-emerald-400/80 shadow-2xl"
+              className="relative w-32 h-32 sm:w-40 sm:h-40 rounded-full object-cover ring-2 ring-[#F5B731]/80 shadow-[0_0_28px_rgba(16,185,129,0.35)]"
             />
           </div>
 

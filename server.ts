@@ -111,6 +111,7 @@ interface RoomLiveState {
   badgeUids: Set<string>;
   userTags: Map<string, UserRoomTagSummary>;
   auction: AuctionState | null;
+  liveStateAt: number;
   lastGame: RoomGameResult | null;
   kickedUsers: Map<string, number>;
   lastPrompt: {
@@ -200,6 +201,7 @@ function getOrCreateRoom(roomId: string): RoomLiveState {
       badgeUids: new Set(),
       userTags: new Map(),
       auction: null,
+      liveStateAt: 0,
       lastGame: null,
       kickedUsers: new Map(),
       lastPrompt: null,
@@ -222,6 +224,7 @@ function serializeRoom(room: RoomLiveState) {
     badgeUids: Array.from(room.badgeUids),
     userTags: Object.fromEntries(room.userTags.entries()),
     auction: room.auction,
+    liveStateAt: room.liveStateAt,
     lastGame: room.lastGame,
     participantCount: room.participants.size,
     participants: Array.from(room.participants.values()).map((p) => ({
@@ -1036,6 +1039,54 @@ async function startServer() {
           }
         }
 
+        if (
+          room.participants.size === 0 &&
+          room.roomMode === 'normal' &&
+          !room.auction &&
+          !room.youtubeVideoId &&
+          msg.initialLiveState &&
+          typeof msg.initialLiveState === 'object'
+        ) {
+          const seed = msg.initialLiveState as Record<string, unknown>;
+          const seedMode = sanitizeText(seed.roomMode, 16);
+          if (seedMode === 'auction' || seedMode === 'video' || seedMode === 'game' || seedMode === 'normal') {
+            room.roomMode = seedMode;
+          }
+          if (typeof seed.youtubeVideoId === 'string' && seed.youtubeVideoId.trim()) {
+            const vid = extractYoutubeVideoId(seed.youtubeVideoId);
+            if (vid) room.youtubeVideoId = vid;
+          }
+          if (typeof seed.sideSeatEnabled === 'boolean') {
+            room.sideSeatEnabled = seed.sideSeatEnabled;
+          }
+          if (typeof seed.liveStateAt === 'number' && seed.liveStateAt > 0) {
+            room.liveStateAt = seed.liveStateAt;
+          }
+          if (seed.auctionState && typeof seed.auctionState === 'object') {
+            const rawA = seed.auctionState as Record<string, unknown>;
+            room.auction = {
+              subMode: rawA.subMode === 'relationship' ? 'relationship' : 'bidding',
+              active: Boolean(rawA.active),
+              relationshipTagId: sanitizeTagId(rawA.relationshipTagId),
+              subjectUid: sanitizeText(rawA.subjectUid, 128) || null,
+              subjectName: sanitizeText(rawA.subjectName, 50) || null,
+              subjectPhoto: sanitizeAvatarUrl(rawA.subjectPhoto) || null,
+              partnerBUid: sanitizeText(rawA.partnerBUid, 128) || null,
+              partnerBName: sanitizeText(rawA.partnerBName, 50) || null,
+              partnerBPhoto: sanitizeAvatarUrl(rawA.partnerBPhoto) || null,
+              relationshipExp: Math.max(0, Math.floor(Number(rawA.relationshipExp) || 0)),
+              itemName: sanitizeText(rawA.itemName, 60) || 'BFF Relationship Tag',
+              startingBid: Math.max(0, Math.floor(Number(rawA.startingBid) || 0)),
+              currentBid: Math.max(0, Math.floor(Number(rawA.currentBid) || 0)),
+              highestBidderUid: sanitizeText(rawA.highestBidderUid, 128) || undefined,
+              highestBidderName: sanitizeText(rawA.highestBidderName, 50) || undefined,
+              highestBidderPhoto: sanitizeAvatarUrl(rawA.highestBidderPhoto) || undefined,
+              startedBy: sanitizeText(rawA.startedBy, 50) || undefined,
+              endedAt: typeof rawA.endedAt === 'number' && rawA.endedAt > 0 ? rawA.endedAt : undefined,
+            };
+          }
+        }
+
         const vipLevel = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || 0)));
 
         room.participants.set(clientId, {
@@ -1496,6 +1547,7 @@ async function startServer() {
             ...room.auction,
             relationshipExp: (room.auction.relationshipExp || 0) + charmAwarded,
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         }
 
@@ -1547,6 +1599,7 @@ async function startServer() {
         if (!isRoomModerator(room, sender.userId)) return;
         const enabled = Boolean(msg.enabled);
         room.sideSeatEnabled = enabled;
+        room.liveStateAt = Date.now();
         if (!enabled) {
           const displaced = room.seats.find((s) => s.seatIndex === 10);
           if (displaced) {
@@ -1579,6 +1632,7 @@ async function startServer() {
         const nextMode: RoomMode =
           modeRaw === 'auction' || modeRaw === 'video' || modeRaw === 'game' ? modeRaw : 'normal';
         room.roomMode = nextMode;
+        room.liveStateAt = Date.now();
         if (nextMode === 'auction' && !room.auction) {
           room.auction = createDefaultAuction();
         }
@@ -1602,6 +1656,7 @@ async function startServer() {
         const videoId = extractYoutubeVideoId(msg.urlOrId);
         room.youtubeVideoId = videoId;
         room.roomMode = 'video';
+        room.liveStateAt = Date.now();
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         return;
       }
@@ -1615,6 +1670,7 @@ async function startServer() {
           const subMode: AuctionSubMode = msg.subMode === 'relationship' ? 'relationship' : 'bidding';
           room.roomMode = 'auction';
           room.auction = { ...currentAuc, subMode };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           broadcast(room, {
             type: 'chat:message',
@@ -1641,6 +1697,7 @@ async function startServer() {
             relationshipTagId: tagId,
             itemName: tagId ? `${tagId.charAt(0).toUpperCase() + tagId.slice(1)} Tag` : 'BFF Relationship Tag',
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
         }
@@ -1653,6 +1710,7 @@ async function startServer() {
             startingBid: price,
             currentBid: currentAuc.active ? Math.max(currentAuc.currentBid, price) : price,
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
         }
@@ -1680,6 +1738,7 @@ async function startServer() {
                   subjectName: targetName,
                   subjectPhoto: targetPhoto || null,
                 };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
         }
@@ -1691,6 +1750,7 @@ async function startServer() {
             slot === 'partnerB'
               ? { ...currentAuc, partnerBUid: null, partnerBName: null, partnerBPhoto: null }
               : { ...currentAuc, subjectUid: null, subjectName: null, subjectPhoto: null };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
         }
@@ -1702,6 +1762,7 @@ async function startServer() {
             subMode: 'relationship',
             relationshipExp: (currentAuc.relationshipExp || 0) + delta,
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
         }
@@ -1732,6 +1793,7 @@ async function startServer() {
             startedBy: sender.displayName,
             endedAt: undefined,
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           broadcast(room, {
             type: 'chat:message',
@@ -1761,6 +1823,7 @@ async function startServer() {
             highestBidderName: sender.displayName,
             highestBidderPhoto: sender.photoURL,
           };
+          room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           broadcast(room, {
             type: 'chat:message',
@@ -1785,6 +1848,7 @@ async function startServer() {
             endedAt: Date.now(),
           };
           room.auction = endedAuction;
+          room.liveStateAt = Date.now();
           if (endedAuction.highestBidderUid && endedAuction.relationshipTagId) {
             room.userTags.set(endedAuction.highestBidderUid, {
               tagId: endedAuction.relationshipTagId,
