@@ -366,6 +366,39 @@ export async function pinOwnerRooms(ownerUid: string, rooms: VoiceRoom[]): Promi
   }
 }
 
+export async function fetchOwnedActiveRoomByHost(hostUid: string): Promise<VoiceRoom | null> {
+  if (!hostUid) return null;
+  try {
+    const q = query(
+      collection(db, 'rooms'),
+      where('hostUid', '==', hostUid),
+      where('status', '==', 'active'),
+      limit(1),
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+    const d = snap.docs[0];
+    const data = d.data() as Record<string, unknown>;
+    return {
+      roomId: String(data.roomId || d.id),
+      title: String(data.title || 'My Room'),
+      category: (data.category as RoomCategory) || 'Music',
+      description: String(data.description || ''),
+      coverKey: (data.coverKey as RoomCoverKey) || 'lounge',
+      hostUid: String(data.hostUid || hostUid),
+      hostName: String(data.hostName || 'Host'),
+      hostPhoto: typeof data.hostPhoto === 'string' ? data.hostPhoto : undefined,
+      charmTotal: Number(data.charmTotal || 0),
+      seatCount: Number(data.seatCount || 10),
+      status: (data.status as 'active' | 'closed') || 'active',
+      isOwnerPinned: Boolean(data.isOwnerPinned),
+      createdAt: tsToMs(data.createdAt) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function createVoiceRoom(
   host: UserAccount,
   input: {
@@ -383,6 +416,13 @@ export async function createVoiceRoom(
   newCoins: number;
   tx: WalletTransaction | null;
 }> {
+  const existingOwned = await fetchOwnedActiveRoomByHost(host.uid);
+  if (existingOwned) {
+    throw new Error(
+      `Aap sirf 1 hi room create kar sakte hain. Aapka room "${existingOwned.title}" pehle se bana hua hai.`,
+    );
+  }
+
   const shouldCharge = options?.chargeCoins !== false;
   const hostRef = doc(db, 'users', host.uid);
   const hostSnap = await getDoc(hostRef);
@@ -478,6 +518,13 @@ export async function createVoiceRoom(
 }
 
 export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceRoom[]> {
+  const existingOwned = await fetchOwnedActiveRoomByHost(host.uid);
+  if (existingOwned) {
+    throw new Error(
+      `Aap sirf 1 hi room create kar sakte hain. Aapka room "${existingOwned.title}" pehle se bana hua hai.`,
+    );
+  }
+
   const starters: Array<{
     title: string;
     category: RoomCategory;
@@ -489,18 +536,6 @@ export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceR
       category: 'Music',
       description: 'Soft unplugged melodies, open mic singing, and evening gift spotlights.',
       coverKey: 'music',
-    },
-    {
-      title: 'Dastoor Shayari Courtyard',
-      category: 'Shayari',
-      description: 'Two-line nazms, ghazal requests, and warm courtyard conversations.',
-      coverKey: 'courtyard',
-    },
-    {
-      title: 'Late Night Chai Lounge',
-      category: 'Chai & Chat',
-      description: 'Chill voice hangout, friendly conversations, and Lio Coin gifting.',
-      coverKey: 'lounge',
     },
   ];
 

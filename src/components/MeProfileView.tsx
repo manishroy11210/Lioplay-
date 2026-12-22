@@ -33,6 +33,13 @@ import {
 import type { SocialStoreData } from '../lib/socialStore';
 import type { BffTagBond, GiftRecord, PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { BffSpaceModal } from './BffSpaceModal';
+import {
+  BronzeMedallion,
+  MyHomeHeartIcon,
+  ShopStoreIcon,
+  VipGemIcon,
+  VisitorsEyeIcon,
+} from './CustomIcons';
 import { ProfileCardModal } from './ProfileCardModal';
 
 interface MeProfileViewProps {
@@ -161,15 +168,20 @@ export function MeProfileView({
   };
 
   const quickTiles = [
-    { label: 'VIP', icon: Crown, color: 'text-[#F5B731]', onClick: onOpenVip },
-    { label: 'Shop', icon: Store, color: 'text-[#34D399]', onClick: onOpenShop },
+    { label: 'VIP', CustomIcon: VipGemIcon, badge: 0, onClick: onOpenVip },
+    { label: 'Shop', CustomIcon: ShopStoreIcon, dot: true, onClick: onOpenShop },
     {
       label: 'My Home',
-      icon: Home,
-      color: 'text-[#F45B69]',
+      CustomIcon: MyHomeHeartIcon,
+      badge: 0,
       onClick: () => openProfile('about'),
     },
-    { label: 'Visitors', icon: Eye, color: 'text-[#38BDF8]', onClick: onOpenVisitors },
+    {
+      label: 'Visitors',
+      CustomIcon: VisitorsEyeIcon,
+      badge: 0,
+      onClick: onOpenVisitors,
+    },
   ];
 
   const menuRows = [
@@ -327,17 +339,27 @@ export function MeProfileView({
         </div>
       </button>
 
-      {/* 4 Quick Action Icon Tiles */}
+      {/* 4 Quick Action Icon Tiles (Exact Screenshot Match: VIP · Shop · My Home · Visitors) */}
       <div className="grid grid-cols-4 gap-2 sm:gap-3">
         {quickTiles.map((tile) => {
-          const Icon = tile.icon;
+          const TileIcon = tile.CustomIcon;
           return (
             <button
               key={tile.label}
               onClick={tile.onClick}
-              className="rounded-2xl bg-[#24191F] hover:bg-[#2F2129] border border-white/6 py-4 px-2 flex flex-col items-center gap-2 transition-colors cursor-pointer"
+              className="rounded-2xl bg-[#24191F] hover:bg-[#2F2129] border border-white/6 py-3.5 px-2 flex flex-col items-center gap-1.5 transition-all cursor-pointer group"
             >
-              <Icon className={`w-6 h-6 ${tile.color}`} />
+              <span className="relative flex items-center justify-center">
+                <TileIcon className="w-11 h-11 drop-shadow-md group-hover:scale-105 transition-transform" />
+                {tile.dot && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#FF4D4F] ring-2 ring-[#24191F]" />
+                )}
+                {tile.badge > 0 && (
+                  <span className="absolute -top-1 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#FF4D4F] text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-[#24191F] tabular-nums">
+                    {tile.badge > 99 ? '99+' : tile.badge}
+                  </span>
+                )}
+              </span>
               <span className="text-xs font-medium text-[#EAE6F0] truncate max-w-full">
                 {tile.label}
               </span>
@@ -354,9 +376,9 @@ export function MeProfileView({
             className="w-full px-5 py-4 flex items-center justify-between bg-[#F5B731]/12 hover:bg-[#F5B731]/20 transition-colors cursor-pointer"
           >
             <span className="flex items-center gap-3.5 text-sm font-bold text-[#F5B731]">
-              <span className="w-9 h-9 rounded-xl bg-[#F5B731]/20 flex items-center justify-center shrink-0">
-                <ShieldCheck className="w-5 h-5 text-[#F5B731]" />
-              </span>
+              <BronzeMedallion className="w-9 h-9">
+                <ShieldCheck className="w-4 h-4 text-[#F5B731]" />
+              </BronzeMedallion>
               {isSuperAdmin ? 'Super Admin Control Panel' : 'Admin Control Panel'}
             </span>
             <ChevronRight className="w-4 h-4 text-[#FFE6A3]" />
@@ -372,9 +394,9 @@ export function MeProfileView({
               className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-3.5 min-w-0">
-                <span className="w-9 h-9 rounded-xl bg-[#34262C] flex items-center justify-center shrink-0">
-                  <Icon className="w-4 h-4 text-[#E5B869]" />
-                </span>
+                <BronzeMedallion className="w-9 h-9">
+                  <Icon className="w-4 h-4 text-[#F3E5D8]" />
+                </BronzeMedallion>
                 <span className="text-sm font-medium text-[#F7F5F0] truncate">
                   {row.label}
                 </span>
@@ -394,9 +416,9 @@ export function MeProfileView({
           className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-[#F45B69]/10 transition-colors cursor-pointer"
         >
           <span className="flex items-center gap-3.5">
-            <span className="w-9 h-9 rounded-xl bg-[#F45B69]/15 flex items-center justify-center shrink-0">
+            <BronzeMedallion className="w-9 h-9">
               <LogOut className="w-4 h-4 text-[#F45B69]" />
-            </span>
+            </BronzeMedallion>
             <span className="text-sm font-medium text-[#FFB3BB]">Sign Out</span>
           </span>
         </button>

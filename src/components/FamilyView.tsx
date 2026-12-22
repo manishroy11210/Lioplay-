@@ -126,6 +126,7 @@ interface FamilyViewProps {
   onOpenWallet?: () => void;
   onOpenRooms: () => void;
   onOpenFamilyRanking?: () => void;
+  onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onToast: (msg: string) => void;
 }
 
@@ -169,6 +170,7 @@ export function FamilyView({
   onOpenWallet,
   onOpenRooms,
   onOpenFamilyRanking,
+  onOpenDirectChat,
   onToast,
 }: FamilyViewProps) {
   const family = social.family;
@@ -1784,6 +1786,14 @@ export function FamilyView({
             setMemberProfileTarget(null);
             onSelectRoom?.(targetRoom);
           }}
+          onOpenDirectChat={
+            onOpenDirectChat
+              ? (target) => {
+                  setMemberProfileTarget(null);
+                  onOpenDirectChat(target);
+                }
+              : undefined
+          }
           onClose={() => setMemberProfileTarget(null)}
           onSendGift={(member) => {
             setGiftTarget({

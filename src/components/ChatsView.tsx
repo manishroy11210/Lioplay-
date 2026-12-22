@@ -10,6 +10,7 @@ import {
   ScanLine,
   Search,
   Sparkles,
+  User,
   Users,
   UserPlus,
   VolumeX,
@@ -30,6 +31,7 @@ import { isWelcomeRedPacketClaimed } from '../lib/firestoreService';
 import { playWinFanfare } from '../lib/sound';
 import type { SocialStoreData } from '../lib/socialStore';
 import type { GiftRecord, PublicProfile, UserAccount, VoiceRoom } from '../types';
+import { DirectChatModal } from './DirectChatModal';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { LioCoinIcon } from './LioCoinIcon';
 
@@ -38,6 +40,7 @@ interface ChatsViewProps {
   rooms: VoiceRoom[];
   giftsSent: GiftRecord[];
   leaderboard?: PublicProfile[];
+  liveRoomUsers?: Record<string, string[]>;
   social?: SocialStoreData;
   onSignIn: () => void;
   onSelectRoom: (room: VoiceRoom) => void;
@@ -48,6 +51,7 @@ interface ChatsViewProps {
   onOpenTeam?: () => void;
   onOpenPartner?: () => void;
   onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
+  onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string; shortId?: string }) => void;
   onToast?: (msg: string) => void;
   onClaimWelcomeRedPacket?: () => Promise<{
     success: boolean;
@@ -67,6 +71,7 @@ export function ChatsView({
   rooms,
   giftsSent,
   leaderboard = [],
+  liveRoomUsers = {},
   social,
   onSignIn,
   onSelectRoom,
@@ -77,6 +82,7 @@ export function ChatsView({
   onOpenTeam,
   onOpenPartner,
   onOpenUserProfile,
+  onOpenDirectChat,
   onToast,
   onClaimWelcomeRedPacket,
 }: ChatsViewProps) {
@@ -93,6 +99,25 @@ export function ChatsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+
+  // 1-on-1 Direct Chat State
+  const [activeChatFriend, setActiveChatFriend] = useState<{
+    uid: string;
+    displayName: string;
+    photoURL?: string;
+    shortId?: string;
+  } | null>(null);
+
+  const handleStartChat = useCallback(
+    (f: { uid: string; displayName: string; photoURL?: string; shortId?: string }) => {
+      if (onOpenDirectChat) {
+        onOpenDirectChat(f);
+      } else {
+        setActiveChatFriend(f);
+      }
+    },
+    [onOpenDirectChat],
+  );
 
   // Lio Bhai Official Welcome Chat & 50K Red Packet
   const [lioBhaiChatOpen, setLioBhaiChatOpen] = useState(false);
@@ -779,50 +804,78 @@ export function ChatsView({
                         {list.map((f) => {
                           const checked = selectedIds.has(f.requestId);
                           return (
-                            <button
+                            <div
                               key={f.requestId}
-                              type="button"
-                              onClick={() => {
-                                if (editMode) {
-                                  toggleSelect(f.requestId);
-                                } else if (onOpenUserProfile) {
-                                  onOpenUserProfile({
-                                    uid: f.uid,
-                                    displayName: f.displayName,
-                                    photoURL: f.photoURL,
-                                  });
-                                } else {
-                                  onToast?.(`${f.displayName} · ID: ${f.shortId}`);
-                                }
-                              }}
-                              className="w-full py-2.5 px-1 flex items-center gap-3 text-left cursor-pointer hover:bg-[#FAFBFD]"
+                              className="w-full py-2 px-1 flex items-center justify-between gap-3 text-left hover:bg-[#FAFBFD] rounded-xl transition-colors"
                             >
-                              {editMode && (
-                                <span
-                                  className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                                    checked
-                                      ? 'bg-[#EF4444] border-[#EF4444] text-white'
-                                      : 'border-[#D1D5DB]'
-                                  }`}
-                                >
-                                  {checked && <Check className="w-3 h-3" strokeWidth={3} />}
-                                </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (editMode) {
+                                    toggleSelect(f.requestId);
+                                  } else {
+                                    handleStartChat(f);
+                                  }
+                                }}
+                                className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer text-left"
+                              >
+                                {editMode && (
+                                  <span
+                                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                      checked
+                                        ? 'bg-[#EF4444] border-[#EF4444] text-white'
+                                        : 'border-[#D1D5DB]'
+                                    }`}
+                                  >
+                                    {checked && <Check className="w-3 h-3" strokeWidth={3} />}
+                                  </span>
+                                )}
+                                <img
+                                  src={f.photoURL || LION_LOGO}
+                                  alt={f.displayName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-11 h-11 rounded-full object-cover shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-[15px] font-medium text-[#1E1E2E] truncate">
+                                    {f.displayName}
+                                  </p>
+                                  <p className="text-[11px] text-[#9CA3AF] tabular-nums">
+                                    ID: {f.shortId}
+                                  </p>
+                                </div>
+                              </button>
+
+                              {!editMode && (
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartChat(f)}
+                                    title={`Chat with ${f.displayName}`}
+                                    className="px-3 py-1.5 rounded-full bg-[#E6FAF7] text-[#0D9488] hover:bg-[#CCFBF1] text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
+                                  >
+                                    <MessageSquare className="w-3.5 h-3.5" />
+                                    <span>Chat</span>
+                                  </button>
+                                  {onOpenUserProfile && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenUserProfile({
+                                          uid: f.uid,
+                                          displayName: f.displayName,
+                                          photoURL: f.photoURL,
+                                        })
+                                      }
+                                      title="View profile"
+                                      className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#1E1E2E] hover:bg-black/5 cursor-pointer"
+                                    >
+                                      <User className="w-4 h-4" />
+                                    </button>
+                                  )}
+                                </div>
                               )}
-                              <img
-                                src={f.photoURL || LION_LOGO}
-                                alt={f.displayName}
-                                referrerPolicy="no-referrer"
-                                className="w-11 h-11 rounded-full object-cover shrink-0"
-                              />
-                              <div className="min-w-0">
-                                <p className="text-[15px] font-medium text-[#1E1E2E] truncate">
-                                  {f.displayName}
-                                </p>
-                                <p className="text-[11px] text-[#9CA3AF] tabular-nums">
-                                  ID: {f.shortId}
-                                </p>
-                              </div>
-                            </button>
+                            </div>
                           );
                         })}
                       </div>
@@ -923,7 +976,7 @@ export function ChatsView({
       <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-3xl font-bold text-[#F7F5F0]">Chats</h1>
-          <p className="text-xs text-[#A9A4B2]">Friends, requests, room threads &amp; gifts</p>
+          <p className="text-xs text-[#A9A4B2]">Your direct chats &amp; group messages</p>
         </div>
 
         <div className="flex items-center gap-2.5 relative">
@@ -1026,67 +1079,6 @@ export function ChatsView({
             </>
           )}
         </div>
-      </div>
-
-      {/* Quick Social Shortcuts Row (Matches Screenshot 3) */}
-      <div className="grid grid-cols-4 gap-3 text-center">
-        {[
-          {
-            label: 'New Friends',
-            icon: UserPlus,
-            cls: 'from-[#34D399] to-[#0D9488]',
-            badge: incomingRequests.length,
-            onClick: () => (user ? setSubView('newFriends') : onSignIn()),
-          },
-          {
-            label: 'Family',
-            icon: Users,
-            cls: 'from-[#F59E0B] to-[#D97706]',
-            badge: 0,
-            onClick: () =>
-              social?.family.joined && onOpenFamilyChat
-                ? onOpenFamilyChat()
-                : onOpenFamily?.(),
-          },
-          {
-            label: 'Team',
-            icon: Sparkles,
-            cls: 'from-[#38BDF8] to-[#2563EB]',
-            badge: 0,
-            onClick: () => onOpenTeam?.(),
-          },
-          {
-            label: 'Partner',
-            icon: Heart,
-            cls: 'from-[#FB7185] to-[#E11D48]',
-            badge: 0,
-            onClick: () => onOpenPartner?.(),
-          },
-        ].map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.label}
-              type="button"
-              onClick={item.onClick}
-              className="flex flex-col items-center gap-1.5 cursor-pointer"
-            >
-              <span
-                className={`relative w-12 h-12 rounded-full bg-gradient-to-br ${item.cls} flex items-center justify-center text-white shadow-md`}
-              >
-                <Icon className="w-5 h-5" />
-                {item.badge > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold flex items-center justify-center">
-                    {item.badge}
-                  </span>
-                )}
-              </span>
-              <span className="text-[11px] font-medium text-[#D5D0DD] truncate max-w-full">
-                {item.label}
-              </span>
-            </button>
-          );
-        })}
       </div>
 
       {/* Pinned Official Message from Lio Bhai (Official) */}
@@ -1252,40 +1244,78 @@ export function ChatsView({
           </div>
         ) : (
           <div className="divide-y divide-white/6">
-            {acceptedFriends.map((f) => (
-              <button
+            {acceptedFriends.map((f) => {
+              const liveEntry = Object.entries(liveRoomUsers).find(([, uids]) =>
+                Array.isArray(uids) && uids.includes(f.uid),
+              );
+              const friendLiveRoom = liveEntry
+                ? rooms.find((r) => r.roomId === liveEntry[0] && r.status === 'active') || null
+                : null;
+              return (
+              <div
                 key={f.requestId}
-                type="button"
-                onClick={() =>
-                  onOpenUserProfile
-                    ? onOpenUserProfile({
-                        uid: f.uid,
-                        displayName: f.displayName,
-                        photoURL: f.photoURL,
-                      })
-                    : onToast?.(`${f.displayName} · ID: ${f.shortId}`)
-                }
-                className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors text-left cursor-pointer"
+                className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors text-left"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <img
-                    src={f.photoURL || LION_LOGO}
-                    alt={f.displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-11 h-11 rounded-full object-cover shrink-0 ring-1 ring-white/15"
-                  />
+                <button
+                  type="button"
+                  onClick={() => handleStartChat(f)}
+                  className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer text-left"
+                >
+                  <div className="relative shrink-0">
+                    <img
+                      src={f.photoURL || LION_LOGO}
+                      alt={f.displayName}
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-11 rounded-full object-cover ring-1 ring-white/15"
+                    />
+                    {friendLiveRoom && (
+                      <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-[#1F1420]" />
+                    )}
+                  </div>
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold text-[#F7F5F0] truncate">
-                      {f.displayName}
+                    <p className="text-sm font-semibold text-[#F7F5F0] truncate flex items-center gap-1.5">
+                      <span>{f.displayName}</span>
                     </p>
-                    <p className="text-[11px] text-[#A9A4B2] tabular-nums">
-                      ID: {f.shortId}
+                    <p className="text-[11px] truncate tabular-nums">
+                      {friendLiveRoom ? (
+                        <span className="text-emerald-400 font-medium">
+                          In Room · {friendLiveRoom.title}
+                        </span>
+                      ) : (
+                        <span className="text-[#A9A4B2]">ID: {f.shortId} · Tap to message</span>
+                      )}
                     </p>
                   </div>
+                </button>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleStartChat(f)}
+                    className="px-3.5 py-1.5 rounded-full bg-gradient-to-r from-[#2EC4B6] to-[#0D9488] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer hover:brightness-110 shadow-sm"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Chat</span>
+                  </button>
+                  {onOpenUserProfile && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenUserProfile({
+                          uid: f.uid,
+                          displayName: f.displayName,
+                          photoURL: f.photoURL,
+                        })
+                      }
+                      className="text-xs font-semibold text-[#A9A4B2] hover:text-white px-2 py-1 rounded cursor-pointer"
+                    >
+                      Profile
+                    </button>
+                  )}
                 </div>
-                <span className="text-xs font-semibold text-[#2EC4B6] shrink-0">Profile</span>
-              </button>
-            ))}
+              </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -1462,6 +1492,25 @@ export function ChatsView({
             </button>
           </div>
         </div>
+      )}
+
+      {/* 1-on-1 Direct Messaging Modal with Real-Time Messages, Recall & Deletion */}
+      {activeChatFriend && user && (
+        <DirectChatModal
+          currentUser={user}
+          friend={activeChatFriend}
+          liveRoomTitle={(() => {
+            const entry = Object.entries(liveRoomUsers).find(
+              ([, uids]) => Array.isArray(uids) && uids.includes(activeChatFriend.uid),
+            );
+            return entry
+              ? rooms.find((r) => r.roomId === entry[0] && r.status === 'active')?.title || null
+              : null;
+          })()}
+          onClose={() => setActiveChatFriend(null)}
+          onOpenProfile={onOpenUserProfile}
+          onToast={onToast}
+        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from '@firebase/auth';
 import {
   Compass,
@@ -17,6 +17,14 @@ import { AuthModal } from './components/AuthModal';
 import { CharmHub } from './components/CharmHub';
 import { ChatsView } from './components/ChatsView';
 import { CreateRoomModal } from './components/CreateRoomModal';
+import {
+  NavChatsIcon,
+  NavDiscoverIcon,
+  NavHomeIcon,
+  NavMeIcon,
+  NavVoiceRoomIcon,
+} from './components/CustomIcons';
+import { DirectChatModal } from './components/DirectChatModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FamilyView } from './components/FamilyView';
 import { HomeLobby } from './components/HomeLobby';
@@ -145,6 +153,12 @@ function LioPlayApp() {
   const [giftsReceived, setGiftsReceived] = useState<GiftRecord[]>([]);
   const [homeProfileOpen, setHomeProfileOpen] = useState(false);
   const [globalProfileTarget, setGlobalProfileTarget] = useState<RoomMemberTarget | null>(null);
+  const [activeDirectChatFriend, setActiveDirectChatFriend] = useState<{
+    uid: string;
+    displayName: string;
+    photoURL?: string;
+    shortId?: string;
+  } | null>(null);
   const [extras, setExtras] = useState<UserExtras>(() => loadUserExtras('guest'));
   const [social, setSocial] = useState<SocialStoreData>(() => createDefaultSocialStore());
   const [shopInitialCategory, setShopInitialCategory] = useState<ShopCategory>('relationship');
@@ -781,6 +795,24 @@ function LioPlayApp() {
     });
   }, [isSuperAdmin, user, rooms]);
 
+  const myOwnedRoom = useMemo(
+    () => (user ? rooms.find((r) => r.hostUid === user.uid && r.status === 'active') || null : null),
+    [rooms, user],
+  );
+
+  const openCreateRoomOrExisting = useCallback(() => {
+    if (!user) {
+      handleSignIn();
+      return;
+    }
+    if (myOwnedRoom) {
+      showToast('Aap sirf 1 hi room create kar sakte hain! Aapka room open ho raha hai.');
+      handleSelectRoom(myOwnedRoom);
+      return;
+    }
+    setCreateOpen(true);
+  }, [user, myOwnedRoom]);
+
   const handleCreateRoom = async (input: {
     title: string;
     category: RoomCategory;
@@ -788,6 +820,12 @@ function LioPlayApp() {
     coverKey: RoomCoverKey;
   }) => {
     if (!user) return;
+    if (myOwnedRoom) {
+      showToast(`Aap sirf 1 hi room create kar sakte hain. "${myOwnedRoom.title}" pehle se active hai.`);
+      setCreateOpen(false);
+      handleSelectRoom(myOwnedRoom);
+      return;
+    }
     const { room, newCoins, tx } = await createVoiceRoom(user, input, {
       chargeCoins: true,
       isSuperAdmin,
@@ -805,9 +843,17 @@ function LioPlayApp() {
 
   const handleSeedStarters = async () => {
     if (!user) return;
-    const created = await seedStarterRoomsForUser(user);
-    setRooms((prev) => [...created, ...prev]);
-    showToast('Added 3 starter voice rooms.');
+    if (myOwnedRoom) {
+      showToast('Aap sirf 1 hi room create kar sakte hain.');
+      return;
+    }
+    try {
+      const created = await seedStarterRoomsForUser(user);
+      setRooms((prev) => [...created, ...prev]);
+      showToast('Added 1 starter voice room.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Room already exists.');
+    }
   };
 
   const handleSelectRoom = (room: VoiceRoom) => {
@@ -1347,12 +1393,16 @@ function LioPlayApp() {
     }
   };
 
-  const bottomNavItems: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'rooms', label: 'Voice Room', icon: Radio },
-    { id: 'chats', label: 'Chats', icon: MessageSquare },
-    { id: 'other', label: 'Other', icon: Compass },
-    { id: 'me', label: 'Me', icon: User },
+  const bottomNavItems: Array<{
+    id: AppTab;
+    label: string;
+    renderIcon: (active: boolean) => ReactNode;
+  }> = [
+    { id: 'home', label: 'Home', renderIcon: (a) => <NavHomeIcon active={a} className="w-6 h-6" /> },
+    { id: 'rooms', label: 'Voice Room', renderIcon: (a) => <NavVoiceRoomIcon active={a} className="w-6 h-6" /> },
+    { id: 'chats', label: 'Chats', renderIcon: (a) => <NavChatsIcon active={a} className="w-6 h-6" /> },
+    { id: 'other', label: 'Other', renderIcon: (a) => <NavDiscoverIcon active={a} className="w-6 h-6" /> },
+    { id: 'me', label: 'Me', renderIcon: (a) => <NavMeIcon active={a} className="w-6 h-6" /> },
   ];
 
   const isNavActive = (id: AppTab) => {
@@ -1566,6 +1616,7 @@ function LioPlayApp() {
             loadLeaderboard();
             setHomeProfileOpen(true);
           }}
+          onOpenDirectChat={(target) => setActiveDirectChatFriend(target)}
           onToast={(msg) => showToast(msg)}
         />
       )}
@@ -1614,6 +1665,7 @@ function LioPlayApp() {
             user={user}
             rooms={rooms}
             leaderboard={leaderboard}
+            liveRoomUsers={liveRoomUsers}
             onSignIn={handleSignIn}
             onOpenRooms={() => {
               setTab('rooms');
@@ -1621,7 +1673,8 @@ function LioPlayApp() {
               refreshLiveCounts();
             }}
             onSelectRoom={handleSelectRoom}
-            onOpenCreateRoom={() => (user ? setCreateOpen(true) : handleSignIn())}
+            onOpenCreateRoom={openCreateRoomOrExisting}
+            myRoom={myOwnedRoom}
             onOpenCharm={() => {
               setTab('charm');
               loadLeaderboard();
@@ -1649,7 +1702,7 @@ function LioPlayApp() {
             onSelectRoom={handleSelectRoom}
             onJoinById={handleJoinById}
             onClearRecent={clearRecentRooms}
-            onOpenCreate={() => setCreateOpen(true)}
+            onOpenCreate={openCreateRoomOrExisting}
             onSeedStarters={handleSeedStarters}
             onSignIn={handleSignIn}
             onRefreshLiveCounts={refreshLiveCounts}
@@ -1663,11 +1716,12 @@ function LioPlayApp() {
             rooms={rooms}
             giftsSent={giftsSent}
             leaderboard={leaderboard}
+            liveRoomUsers={liveRoomUsers}
             social={social}
             onSignIn={handleSignIn}
             onSelectRoom={handleSelectRoom}
             onOpenRooms={() => setTab('rooms')}
-            onOpenCreateRoom={() => (user ? setCreateOpen(true) : handleSignIn())}
+            onOpenCreateRoom={openCreateRoomOrExisting}
             onOpenFamily={() => {
               setFamilyBackTab('chats');
               setFamilyInitialView('hub');
@@ -1681,6 +1735,7 @@ function LioPlayApp() {
             onOpenTeam={() => setTab('team')}
             onOpenPartner={() => setTab('partner')}
             onOpenUserProfile={handleOpenUserProfile}
+            onOpenDirectChat={(target) => setActiveDirectChatFriend(target)}
             onToast={(msg) => showToast(msg)}
             onClaimWelcomeRedPacket={async () => {
               if (!user) return { success: false, newCoins: 0 };
@@ -1844,6 +1899,7 @@ function LioPlayApp() {
               loadLeaderboard();
             }}
             onOpenUserProfile={handleOpenUserProfile}
+            onOpenDirectChat={(target) => setActiveDirectChatFriend(target)}
             onToast={(msg) => showToast(msg)}
           />
         ) : tab === 'me' ? (
@@ -2080,6 +2136,7 @@ function LioPlayApp() {
               setTab('rankings');
               loadLeaderboard();
             }}
+            onOpenDirectChat={(target) => setActiveDirectChatFriend(target)}
             onToast={(msg) => showToast(msg)}
           />
         ) : tab === 'wedding' || tab === 'team' || tab === 'partner' ? (
@@ -2217,8 +2274,11 @@ function LioPlayApp() {
       {(!activeRoom || roomMinimized) && tab !== 'family' && (
         <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-[64px] bg-[#2C1E1B]/96 backdrop-blur-md border-t border-[#D4A14E]/25 grid grid-cols-5 items-center">
           {bottomNavItems.map((item) => {
-            const Icon = item.icon;
             const active = isNavActive(item.id);
+            const activeTextCls =
+              item.id === 'chats' || item.id === 'other'
+                ? 'text-[#1CD7C2]'
+                : 'text-[#F5B731]';
             return (
               <button
                 key={item.id}
@@ -2230,17 +2290,16 @@ function LioPlayApp() {
                   }
                   if (item.id === 'me') loadLeaderboard();
                 }}
-                className={`h-full flex flex-col items-center justify-center gap-1 cursor-pointer ${
-                  active ? 'text-[#F5B731]' : 'text-[#B5A8A4]'
+                className={`h-full flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  active ? activeTextCls : 'text-[#B5A8A4]'
                 }`}
               >
-                {item.id === 'home' && active ? (
-                  <div className="w-7 h-7 rounded-lg bg-[#F5B731]/20 flex items-center justify-center">
-                    <Hexagon className="w-5 h-5 text-[#F5B731]" fill="#F5B731" fillOpacity={0.85} />
-                  </div>
-                ) : (
-                  <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.7} />
-                )}
+                <span className="relative flex items-center justify-center">
+                  {item.renderIcon(active)}
+                  {item.id === 'me' && active && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#FF4D4F] ring-1 ring-[#2C1E1B]" />
+                  )}
+                </span>
                 <span className="text-[10px] font-semibold leading-none">{item.label}</span>
               </button>
             );
@@ -2262,6 +2321,8 @@ function LioPlayApp() {
       {createOpen && user && (
         <CreateRoomModal
           userCoins={user.coins}
+          existingRoom={myOwnedRoom}
+          onOpenExistingRoom={handleSelectRoom}
           onClose={() => setCreateOpen(false)}
           onOpenWallet={() => setTab('wallet')}
           onCreate={handleCreateRoom}
@@ -2316,12 +2377,28 @@ function LioPlayApp() {
             setGlobalProfileTarget(null);
             handleSelectRoom(r);
           }}
+          onOpenDirectChat={(target) => {
+            setGlobalProfileTarget(null);
+            setActiveDirectChatFriend(target);
+          }}
           onClose={() => setGlobalProfileTarget(null)}
           onSendGift={() => {
             setGlobalProfileTarget(null);
             setTab('charm');
             loadLeaderboard();
           }}
+          onToast={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* Global 1-on-1 Direct Messaging Modal with Real-Time Messages, Recall & Deletion */}
+      {activeDirectChatFriend && user && (
+        <DirectChatModal
+          currentUser={user}
+          friend={activeDirectChatFriend}
+          liveRoomTitle={getUserLiveRoom(activeDirectChatFriend.uid)?.title || null}
+          onClose={() => setActiveDirectChatFriend(null)}
+          onOpenProfile={handleOpenUserProfile}
           onToast={(msg) => showToast(msg)}
         />
       )}

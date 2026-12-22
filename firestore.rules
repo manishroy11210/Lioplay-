@@ -331,6 +331,29 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDirectMessage(data, messageId) {
+      return data.keys().hasAll([
+          'messageId', 'conversationId', 'fromUid', 'toUid', 'senderUid', 'senderName', 'text', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'conversationId', 'fromUid', 'toUid', 'senderUid', 'senderName', 'senderPhoto',
+          'text', 'isRecalled', 'recalledAt', 'deletedForUids', 'createdAt', 'updatedAt'
+        ])
+        && data.messageId is string && data.messageId == messageId && isValidRoomId(data.messageId)
+        && data.conversationId is string && data.conversationId.size() >= 3 && data.conversationId.size() <= 160
+        && data.fromUid is string && isValidId(data.fromUid)
+        && data.toUid is string && isValidId(data.toUid)
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50
+        && isOptionalString(data, 'senderPhoto', 400)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && isOptionalBool(data, 'isRecalled')
+        && isOptionalTimestamp(data, 'recalledAt')
+        && (!('deletedForUids' in data) || (data.deletedForUids is list && data.deletedForUids.size() <= 10))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // 0. Assigned Admins (Managed exclusively by Super Admin owner)
     match /admins/{adminUid} {
       allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
@@ -713,6 +736,45 @@ service cloud.firestore {
         && (!('configId' in existing()) || incoming().configId == existing().configId)
         && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // 10. Direct Messages between Friends (Send, List, Recall & Delete)
+    match /directMessages/{messageId} {
+      allow get: if isValidRoomId(messageId) && isSignedIn()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isValidRoomId(messageId)
+        && isSignedIn()
+        && isValidDirectMessage(incoming(), messageId)
+        && incoming().fromUid == request.auth.uid
+        && incoming().toUid != request.auth.uid
+        && (!('isRecalled' in incoming()) || incoming().isRecalled == false)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidRoomId(messageId)
+        && isSignedIn()
+        && isValidDirectMessage(incoming(), messageId)
+        && incoming().messageId == existing().messageId
+        && incoming().conversationId == existing().conversationId
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().senderUid == existing().senderUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().fromUid == request.auth.uid
+           && (!('isRecalled' in existing()) || existing().isRecalled == false)
+           && incoming().isRecalled == true
+           && incoming().text == 'This message was recalled'
+           && incoming().diff(existing()).affectedKeys().hasOnly(['isRecalled', 'recalledAt', 'text', 'updatedAt']))
+          ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['deletedForUids', 'updatedAt'])
+           && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+        );
+      allow delete: if isValidRoomId(messageId)
+        && isSignedIn()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
     }
   }
 }

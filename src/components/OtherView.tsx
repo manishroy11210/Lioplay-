@@ -16,6 +16,12 @@ import type { UserExtras } from '../lib/shopCatalog';
 import type { GiftRecord, PublicFamily, PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { FamilyView } from './FamilyView';
 import { SocialExtrasView } from './SocialExtrasView';
+import {
+  ChurchRingsIcon,
+  FamilyShieldIcon,
+  MomentsSwirlIcon,
+  NearbyPinIcon,
+} from './CustomIcons';
 
 interface OtherViewProps {
   user: UserAccount | null;
@@ -59,6 +65,7 @@ interface OtherViewProps {
   onSelectRoom: (room: VoiceRoom) => void;
   onOpenFamilyRanking?: () => void;
   onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
+  onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onToast: (msg: string) => void;
   initialSection?: 'moments' | 'family' | 'church';
 }
@@ -130,6 +137,7 @@ export function OtherView({
   onSelectRoom,
   onOpenFamilyRanking,
   onOpenUserProfile,
+  onOpenDirectChat,
   onToast,
   initialSection = 'moments',
 }: OtherViewProps) {
@@ -218,46 +226,78 @@ export function OtherView({
 
   return (
     <div className="space-y-6 pb-24 md:pb-12 max-w-4xl mx-auto">
-      {/* Top 3 Section Tabs (Moments · Family · Church) */}
-      <section className="rounded-3xl bg-[#24191F] border border-white/10 p-2 sm:p-2.5 shadow-xl">
-        <div className="grid grid-cols-3 gap-2">
-          {/* 1. Moments */}
-          <button
-            onClick={() => setSection('moments')}
-            className={`min-h-[46px] sm:min-h-[50px] px-3 rounded-2xl flex items-center justify-center gap-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-              section === 'moments'
-                ? 'bg-gradient-to-r from-[#38BDF8] to-[#8B5CF6] text-white shadow-lg'
-                : 'bg-transparent text-[#C9C3D1] hover:text-[#F7F5F0] hover:bg-white/5'
-            }`}
-          >
-            <Camera className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
-            <span>Moments</span>
-          </button>
+      {/* Discover Top Bar: Moments Pill + Church / Family / Nearby Icon Tiles (Exact Screenshot Match) */}
+      <section className="space-y-3">
+        <button
+          type="button"
+          onClick={() => setSection('moments')}
+          className={`w-full rounded-2xl px-4 py-3 flex items-center justify-between gap-3 transition-all cursor-pointer border ${
+            section === 'moments'
+              ? 'bg-[#2E2028] border-[#38BDF8]/45 shadow-lg'
+              : 'bg-[#24191F] border-white/10 hover:bg-[#2C1F26]'
+          }`}
+        >
+          <span className="flex items-center gap-3 min-w-0">
+            <MomentsSwirlIcon className="w-8 h-8 shrink-0" />
+            <span className="text-base font-bold text-[#F7F5F0]">Moments</span>
+            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#FF4D4F] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+              {Math.min(99, allMoments.length)}
+            </span>
+          </span>
+          <span className="flex items-center gap-2 shrink-0">
+            {user?.photoURL && (
+              <span className="relative">
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover ring-1 ring-white/20"
+                />
+                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#FF4D4F] ring-2 ring-[#2E2028]" />
+              </span>
+            )}
+            <span className="text-[#A9A4B2] text-sm font-bold">›</span>
+          </span>
+        </button>
 
-          {/* 2. Family */}
+        <div className="grid grid-cols-3 gap-3">
+          {/* 1. church */}
           <button
-            onClick={() => setSection('family')}
-            className={`min-h-[46px] sm:min-h-[50px] px-3 rounded-2xl flex items-center justify-center gap-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-              section === 'family'
-                ? 'bg-gradient-to-r from-[#F59E0B] to-[#D97706] text-[#1B1103] shadow-lg'
-                : 'bg-transparent text-[#C9C3D1] hover:text-[#F7F5F0] hover:bg-white/5'
-            }`}
-          >
-            <Flag className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
-            <span>Family</span>
-          </button>
-
-          {/* 3. Church (Wedding & Celebration Hall) */}
-          <button
+            type="button"
             onClick={() => setSection('church')}
-            className={`min-h-[46px] sm:min-h-[50px] px-3 rounded-2xl flex items-center justify-center gap-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+            className={`rounded-2xl p-3.5 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer border ${
               section === 'church'
-                ? 'bg-gradient-to-r from-[#EC4899] to-[#BE185D] text-white shadow-lg'
-                : 'bg-transparent text-[#C9C3D1] hover:text-[#F7F5F0] hover:bg-white/5'
+                ? 'bg-[#361E2B] border-[#EC4899]/60 shadow-lg'
+                : 'bg-[#24191F] border-white/10 hover:bg-[#2E2028]'
             }`}
           >
-            <Church className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
-            <span>Church</span>
+            <ChurchRingsIcon className="w-12 h-12 shrink-0 drop-shadow-md" />
+            <span className="text-xs sm:text-sm font-semibold text-[#F7F5F0]">church</span>
+          </button>
+
+          {/* 2. family */}
+          <button
+            type="button"
+            onClick={() => setSection('family')}
+            className={`relative rounded-2xl p-3.5 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer border ${
+              section === 'family'
+                ? 'bg-[#35251A] border-[#F59E0B]/60 shadow-lg'
+                : 'bg-[#24191F] border-white/10 hover:bg-[#2E2028]'
+            }`}
+          >
+            <FamilyShieldIcon className="w-12 h-12 shrink-0 drop-shadow-md" />
+            <span className="text-xs sm:text-sm font-semibold text-[#F7F5F0]">family</span>
+            <span className="absolute bottom-3 right-3 w-2 h-2 rounded-full bg-[#FF4D4F]" />
+          </button>
+
+          {/* 3. nearby */}
+          <button
+            type="button"
+            onClick={onOpenRooms}
+            className="rounded-2xl p-3.5 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer border bg-[#24191F] border-white/10 hover:bg-[#1E2E2B] hover:border-[#34E5B5]/45"
+          >
+            <NearbyPinIcon className="w-12 h-12 shrink-0 drop-shadow-md" />
+            <span className="text-xs sm:text-sm font-semibold text-[#F7F5F0]">nearby</span>
           </button>
         </div>
       </section>
@@ -456,6 +496,7 @@ export function OtherView({
           onOpenWallet={onOpenWallet}
           onOpenRooms={onOpenRooms}
           onOpenFamilyRanking={onOpenFamilyRanking}
+          onOpenDirectChat={onOpenDirectChat}
           onToast={onToast}
         />
       )}

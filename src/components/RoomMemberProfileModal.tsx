@@ -6,6 +6,8 @@ import {
   Copy,
   Gift,
   LogOut,
+  MessageCircle,
+  MessageSquare,
   ShieldAlert,
   User,
   UserCheck,
@@ -50,6 +52,7 @@ interface RoomMemberProfileModalProps {
   onKickFromRoom?: () => void;
   onEnterRoom?: (room: VoiceRoom) => void;
   onOpenOwnMainProfile?: () => void;
+  onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onClose: () => void;
   onSendGift: (target: RoomMemberTarget) => void;
   onFlirt?: (target: RoomMemberTarget) => void;
@@ -74,6 +77,7 @@ export function RoomMemberProfileModal({
   onKickFromRoom,
   onEnterRoom,
   onOpenOwnMainProfile,
+  onOpenDirectChat,
   onClose,
   onSendGift,
   onToast,
@@ -319,25 +323,41 @@ export function RoomMemberProfileModal({
             )}
 
             {!isMe && (
-              <button
-                type="button"
-                disabled={adding || rel.state === 'friends' || rel.state === 'outgoing'}
-                onClick={handleAddFriend}
-                aria-label="Add friend"
-                className={`w-12 h-12 rounded-full flex items-center justify-center text-white shrink-0 shadow-md cursor-pointer disabled:opacity-75 ${
-                  rel.state === 'friends'
-                    ? 'bg-[#10B981]'
-                    : rel.state === 'outgoing'
-                      ? 'bg-[#94A3B8]'
-                      : 'bg-gradient-to-r from-[#2DD4BF] to-[#14B8A6]'
-                }`}
-              >
-                {rel.state === 'friends' || rel.state === 'outgoing' ? (
-                  <UserCheck className="w-5 h-5" />
-                ) : (
-                  <UserPlus className="w-5 h-5" />
+              <>
+                {rel.state === 'friends' && onOpenDirectChat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenDirectChat(target);
+                    }}
+                    aria-label="Send direct message"
+                    title="Send Message"
+                    className="w-12 h-12 rounded-full bg-gradient-to-r from-[#3B82F6] to-[#2563EB] text-white flex items-center justify-center shrink-0 shadow-md cursor-pointer hover:scale-105 transition-transform"
+                  >
+                    <MessageCircle className="w-5 h-5" />
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  disabled={adding || rel.state === 'friends' || rel.state === 'outgoing'}
+                  onClick={handleAddFriend}
+                  aria-label="Add friend"
+                  className={`w-12 h-12 rounded-full flex items-center justify-center text-white shrink-0 shadow-md cursor-pointer disabled:opacity-75 ${
+                    rel.state === 'friends'
+                      ? 'bg-[#10B981]'
+                      : rel.state === 'outgoing'
+                        ? 'bg-[#94A3B8]'
+                        : 'bg-gradient-to-r from-[#2DD4BF] to-[#14B8A6]'
+                  }`}
+                >
+                  {rel.state === 'friends' || rel.state === 'outgoing' ? (
+                    <UserCheck className="w-5 h-5" />
+                  ) : (
+                    <UserPlus className="w-5 h-5" />
+                  )}
+                </button>
+              </>
             )}
 
             <button
@@ -476,20 +496,33 @@ export function RoomMemberProfileModal({
 
           <button
             type="button"
-            disabled={isMe || adding || rel.state === 'friends' || rel.state === 'outgoing'}
-            onClick={handleAddFriend}
+            disabled={isMe || adding || rel.state === 'outgoing'}
+            onClick={() => {
+              if (rel.state === 'friends') {
+                if (onOpenDirectChat) {
+                  onClose();
+                  onOpenDirectChat(target);
+                } else {
+                  onToast?.(`You and ${name} are friends.`);
+                }
+              } else {
+                handleAddFriend();
+              }
+            }}
             className="flex flex-col items-center gap-1.5 cursor-pointer group disabled:opacity-75"
           >
             <span
               className={`w-14 h-14 rounded-full text-white flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform ${
                 rel.state === 'friends'
-                  ? 'bg-gradient-to-br from-[#34D399] to-[#059669] shadow-[#10B981]/30'
+                  ? 'bg-gradient-to-br from-[#3B82F6] to-[#2563EB] shadow-[#3B82F6]/30'
                   : rel.state === 'outgoing'
                     ? 'bg-gradient-to-br from-[#94A3B8] to-[#64748B]'
                     : 'bg-gradient-to-br from-[#4ADE80] to-[#10B981] shadow-[#10B981]/30'
               }`}
             >
-              {rel.state === 'friends' || rel.state === 'outgoing' ? (
+              {rel.state === 'friends' ? (
+                <MessageSquare className="w-6 h-6" />
+              ) : rel.state === 'outgoing' ? (
                 <UserCheck className="w-6 h-6" />
               ) : (
                 <UserPlus className="w-6 h-6" />
@@ -499,7 +532,7 @@ export function RoomMemberProfileModal({
               {isMe
                 ? 'You'
                 : rel.state === 'friends'
-                  ? 'Friends'
+                  ? 'Message'
                   : rel.state === 'outgoing'
                     ? 'Sent'
                     : adding

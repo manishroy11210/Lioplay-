@@ -2,11 +2,13 @@ import { useState } from 'react';
 import { X } from 'lucide-react';
 import { COVER_IMAGES } from '../lib/catalog';
 import { ROOM_CREATION_COST } from '../lib/firestoreService';
-import type { RoomCategory, RoomCoverKey } from '../types';
+import type { RoomCategory, RoomCoverKey, VoiceRoom } from '../types';
 import { LioCoinIcon } from './LioCoinIcon';
 
 interface CreateRoomModalProps {
   userCoins: number;
+  existingRoom?: VoiceRoom | null;
+  onOpenExistingRoom?: (room: VoiceRoom) => void;
   onClose: () => void;
   onOpenWallet?: () => void;
   onCreate: (input: {
@@ -24,7 +26,14 @@ const COVERS: Array<{ key: RoomCoverKey; label: string }> = [
   { key: 'courtyard', label: 'Diya Courtyard' },
 ];
 
-export function CreateRoomModal({ userCoins, onClose, onOpenWallet, onCreate }: CreateRoomModalProps) {
+export function CreateRoomModal({
+  userCoins,
+  existingRoom,
+  onOpenExistingRoom,
+  onClose,
+  onOpenWallet,
+  onCreate,
+}: CreateRoomModalProps) {
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<RoomCategory>('Music');
   const [description, setDescription] = useState('');
@@ -55,6 +64,61 @@ export function CreateRoomModal({ userCoins, onClose, onOpenWallet, onCreate }: 
       setSaving(false);
     }
   };
+
+  if (existingRoom) {
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={onClose}
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md bg-[#15131B] border border-[#F5B731]/30 rounded-3xl p-6 space-y-5 text-center"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xl font-semibold text-[#F7F5F0]">1 Room Limit</h2>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close modal"
+              className="min-h-[38px] min-w-[38px] rounded-xl bg-white/6 hover:bg-white/12 flex items-center justify-center text-[#A9A4B2] hover:text-[#F7F5F0] cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="rounded-2xl bg-[#F5B731]/10 border border-[#F5B731]/30 p-4 space-y-1.5">
+            <p className="text-sm font-bold text-[#FFE6A3]">
+              Aap sirf 1 hi room create kar sakte hain
+            </p>
+            <p className="text-xs text-[#C9C3D1]">
+              Aapka room <span className="text-white font-semibold">&ldquo;{existingRoom.title}&rdquo;</span> pehle se active hai.
+            </p>
+          </div>
+          <div className="flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[42px] px-4 rounded-xl text-sm text-[#A9A4B2] hover:text-[#F7F5F0] cursor-pointer"
+            >
+              Close
+            </button>
+            {onOpenExistingRoom && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenExistingRoom(existingRoom);
+                }}
+                className="min-h-[42px] px-5 rounded-xl bg-[#F5B731] hover:brightness-110 text-[#140E07] text-sm font-bold cursor-pointer"
+              >
+                Open My Room
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

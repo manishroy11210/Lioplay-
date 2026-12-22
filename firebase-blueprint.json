@@ -200,11 +200,32 @@
       "properties": {
         "configId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "forceReloadNonce": { "type": "number" },
-        "announcement": { "type": "string", "maxLength": 240 },
+        "announcement": { "type": "string", "maxLength": 500 },
         "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["configId", "forceReloadNonce", "updatedAt"]
+    },
+    "DirectMessage": {
+      "title": "Direct Message",
+      "description": "Private direct chat message between two friends with recall and delete capability.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "maxLength": 160, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "senderPhoto": { "type": "string", "maxLength": 400 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "isRecalled": { "type": "boolean" },
+        "recalledAt": { "type": "string", "format": "date-time" },
+        "deletedForUids": { "type": "array", "items": { "type": "string" }, "maxItems": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "conversationId", "fromUid", "toUid", "senderUid", "senderName", "text", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -251,6 +272,10 @@
     "/systemConfig/{configId}": {
       "schema": { "$ref": "#/entities/AppMeta" },
       "description": "Live update nonce and global broadcast config managed by admins."
+    },
+    "/directMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/DirectMessage" },
+      "description": "Direct private messages between friends with recall and deletion."
     }
   }
 }

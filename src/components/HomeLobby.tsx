@@ -16,15 +16,18 @@ import {
 import { COVER_IMAGES, getCharmTierInfo } from '../lib/catalog';
 import type { PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { LioCoinIcon } from './LioCoinIcon';
+import { FriendsDomeIcon, RankingDomeIcon, TasksDomeIcon } from './CustomIcons';
 
 interface HomeLobbyProps {
   user: UserAccount | null;
   rooms: VoiceRoom[];
   leaderboard: PublicProfile[];
+  liveRoomUsers?: Record<string, string[]>;
   onSignIn: () => void;
   onOpenRooms: () => void;
   onSelectRoom: (room: VoiceRoom) => void;
   onOpenCreateRoom: () => void;
+  myRoom?: VoiceRoom | null;
   onOpenCharm: () => void;
   onOpenWallet: () => void;
   onOpenRankings: () => void;
@@ -40,10 +43,12 @@ export function HomeLobby({
   user,
   rooms,
   leaderboard,
+  liveRoomUsers = {},
   onSignIn,
   onOpenRooms,
   onSelectRoom,
   onOpenCreateRoom,
+  myRoom = null,
   onOpenCharm,
   onOpenWallet,
   onOpenRankings,
@@ -70,49 +75,42 @@ export function HomeLobby({
 
   const tierInfo = getCharmTierInfo(user?.charmPoints || 0);
 
-  // Compute online friends list from active rooms and leaderboard members
+  // Strictly show ONLY users currently inside a live voice room (never offline users)
   const onlineFriends = useMemo(() => {
     const list: Array<{
       uid: string;
       displayName: string;
       photoURL?: string;
       charmLevel: number;
-      activeRoom?: VoiceRoom;
+      activeRoom: VoiceRoom;
     }> = [];
 
+    const profileMap = new Map(leaderboard.map((p) => [p.uid, p]));
+    const roomMap = new Map(rooms.filter((r) => r.status === 'active').map((r) => [r.roomId, r]));
     const seen = new Set<string>();
 
-    // 1. Room hosts currently hosting active rooms
-    for (const r of rooms) {
-      if (r.status === 'active' && !seen.has(r.hostUid) && r.hostUid !== user?.uid) {
-        seen.add(r.hostUid);
-        list.push({
-          uid: r.hostUid,
-          displayName: r.hostName,
-          photoURL: r.hostPhoto,
-          charmLevel: 1,
-          activeRoom: r,
-        });
-      }
-    }
+    for (const [roomId, uids] of Object.entries(liveRoomUsers)) {
+      const room = roomMap.get(roomId);
+      if (!room || !Array.isArray(uids)) continue;
 
-    // 2. Leaderboard profiles active on Lio Play
-    for (const p of leaderboard) {
-      if (!seen.has(p.uid) && p.uid !== user?.uid) {
-        seen.add(p.uid);
-        const hostRoom = rooms.find((r) => r.hostUid === p.uid && r.status === 'active');
+      for (const uid of uids) {
+        if (!uid || uid === user?.uid || seen.has(uid)) continue;
+        seen.add(uid);
+
+        const prof = profileMap.get(uid);
+        const isHost = room.hostUid === uid;
         list.push({
-          uid: p.uid,
-          displayName: p.displayName,
-          photoURL: p.photoURL,
-          charmLevel: p.charmLevel || 1,
-          activeRoom: hostRoom,
+          uid,
+          displayName: prof?.displayName || (isHost ? room.hostName : 'Member'),
+          photoURL: prof?.photoURL || (isHost ? room.hostPhoto : undefined),
+          charmLevel: prof?.charmLevel || 1,
+          activeRoom: room,
         });
       }
     }
 
     return list;
-  }, [rooms, leaderboard, user?.uid]);
+  }, [liveRoomUsers, rooms, leaderboard, user?.uid]);
 
   const filteredOnlineFriends = useMemo(() => {
     const q = friendSearch.trim().toLowerCase();
@@ -144,51 +142,52 @@ export function HomeLobby({
 
   return (
     <div className="space-y-4 pb-24 md:pb-12 max-w-4xl mx-auto">
-      {/* 3 Prominent Options: 1. Rank · 2. Task · 3. Online Friends */}
+      {/* 3 Prominent Options: 1. Ranking · 2. Tasks · 3. Friends (Exact Screenshot Match) */}
       <div className="grid grid-cols-3 gap-2.5 sm:gap-3.5">
-        {/* 1. Rank */}
+        {/* 1. Ranking */}
         <button
           onClick={onOpenRankings}
-          className="h-20 sm:h-22 rounded-2xl bg-gradient-to-br from-[#2D1B28] via-[#241520] to-[#170E15] hover:brightness-110 border border-[#F5B731]/30 p-2.5 sm:p-3 flex flex-col items-center justify-center text-center gap-1 transition-all cursor-pointer shadow-lg group"
+          className="rounded-2xl bg-gradient-to-br from-[#2D1B28] via-[#241520] to-[#170E15] hover:brightness-110 border border-[#C964FF]/30 py-3 px-2 flex flex-col items-center justify-center text-center gap-1.5 transition-all cursor-pointer shadow-lg group"
         >
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#FFD166] to-[#B7791F] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
-            <Trophy className="w-5 h-5 text-[#1B1209]" />
-          </div>
-          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Rank</span>
-          <span className="text-[10px] sm:text-xs font-semibold text-[#F5B731] tabular-nums">
+          <RankingDomeIcon className="w-13 h-13 sm:w-14 sm:h-14 drop-shadow-md group-hover:scale-105 transition-transform" />
+          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Ranking</span>
+          <span className="text-[10px] font-semibold text-[#E97BFF] tabular-nums leading-none">
             {myRank ? `No.${myRank}` : user ? `Lv.${tierInfo.current.level}` : 'Top 25'}
           </span>
         </button>
 
-        {/* 2. Task */}
+        {/* 2. Tasks */}
         <button
           onClick={onOpenTasks}
-          className="relative h-20 sm:h-22 rounded-2xl bg-gradient-to-br from-[#162A24] via-[#11211C] to-[#0A1713] hover:brightness-110 border border-[#34D399]/30 p-2.5 sm:p-3 flex flex-col items-center justify-center text-center gap-1 transition-all cursor-pointer shadow-lg group"
+          className="relative rounded-2xl bg-gradient-to-br from-[#162338] via-[#101B2C] to-[#0B1422] hover:brightness-110 border border-[#3B8CFF]/30 py-3 px-2 flex flex-col items-center justify-center text-center gap-1.5 transition-all cursor-pointer shadow-lg group"
         >
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#34D399] to-[#059669] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
-            <CalendarCheck className="w-5 h-5 text-[#0C1D15]" />
-          </div>
-          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Task</span>
-          <span className="text-[10px] sm:text-xs font-semibold text-[#34D399]">
+          <TasksDomeIcon
+            showDot={canClaimDaily}
+            className="w-13 h-13 sm:w-14 sm:h-14 drop-shadow-md group-hover:scale-105 transition-transform"
+          />
+          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Tasks</span>
+          <span className="text-[10px] font-semibold text-[#65D6FF] leading-none">
             {canClaimDaily ? 'Claim Free' : 'Daily Tasks'}
           </span>
-          {canClaimDaily && (
-            <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-[#F5B731] ring-2 ring-[#162A24] animate-pulse" />
-          )}
         </button>
 
-        {/* 3. Online Friends */}
+        {/* 3. Friends (Only shown when someone is inside a room) */}
         <button
           onClick={() => setOnlineFriendsOpen(true)}
-          className="h-20 sm:h-22 rounded-2xl bg-gradient-to-br from-[#142338] via-[#0E1A29] to-[#09111C] hover:brightness-110 border border-[#38BDF8]/30 p-2.5 sm:p-3 flex flex-col items-center justify-center text-center gap-1 transition-all cursor-pointer shadow-lg group"
+          className="rounded-2xl bg-gradient-to-br from-[#142A2C] via-[#0F2022] to-[#0A1618] hover:brightness-110 border border-[#2FD1C5]/30 py-3 px-2 flex flex-col items-center justify-center text-center gap-1.5 transition-all cursor-pointer shadow-lg group"
         >
-          <div className="relative w-9 h-9 rounded-xl bg-gradient-to-br from-[#38BDF8] to-[#0284C7] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
-            <Users className="w-5 h-5 text-[#081827]" />
-            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#22C55E] ring-2 ring-[#142338] animate-pulse" />
-          </div>
-          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Online Friends</span>
-          <span className="text-[10px] sm:text-xs font-semibold text-[#38BDF8] tabular-nums">
-            {onlineFriends.length > 0 ? `${onlineFriends.length} Online` : 'Active Lounge'}
+          <FriendsDomeIcon
+            photoURL={onlineFriends[0]?.photoURL}
+            name="Friends"
+            className="w-13 h-13 sm:w-14 sm:h-14 drop-shadow-md group-hover:scale-105 transition-transform"
+          />
+          <span className="text-xs sm:text-sm font-bold text-[#F7F5F0]">Friends</span>
+          <span
+            className={`text-[10px] font-semibold tabular-nums leading-none ${
+              onlineFriends.length > 0 ? 'text-[#35E59A]' : 'text-[#8C99A6]'
+            }`}
+          >
+            {onlineFriends.length > 0 ? `${onlineFriends.length} in Room` : 'None in Room'}
           </span>
         </button>
       </div>
@@ -295,13 +294,17 @@ export function HomeLobby({
       {/* Secondary 3-Card Row: Host Room / VIP Club / Quick Join */}
       <section className="grid grid-cols-3 gap-2.5 sm:gap-3.5">
         <button
-          onClick={() => (user ? onOpenCreateRoom() : onSignIn())}
+          onClick={() => (user ? (myRoom ? onSelectRoom(myRoom) : onOpenCreateRoom()) : onSignIn())}
           className="rounded-2xl bg-[#2A1F24] hover:bg-[#34272D] border border-white/10 p-3 sm:p-4 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
         >
           <span className="text-xs sm:text-sm font-semibold text-[#F7F5F0] leading-tight">
-            Host Room
+            {myRoom ? 'My Room' : 'Host Room'}
           </span>
-          <Plus className="w-5 h-5 text-[#F5B731] shrink-0 hidden sm:block" />
+          {myRoom ? (
+            <Radio className="w-5 h-5 text-[#F5B731] shrink-0 hidden sm:block" />
+          ) : (
+            <Plus className="w-5 h-5 text-[#F5B731] shrink-0 hidden sm:block" />
+          )}
         </button>
 
         <button
@@ -343,11 +346,15 @@ export function HomeLobby({
                 </div>
                 <div>
                   <h3 className="font-display text-lg sm:text-xl font-bold text-[#F7F5F0] flex items-center gap-2">
-                    Online Friends
-                    <span className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse" />
+                    Friends in Room
+                    {onlineFriends.length > 0 && (
+                      <span className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse" />
+                    )}
                   </h3>
                   <p className="text-xs text-[#A9A4B2] tabular-nums">
-                    {onlineFriends.length} friends &amp; members active right now
+                    {onlineFriends.length > 0
+                      ? `${onlineFriends.length} active inside voice rooms right now`
+                      : 'Koi friend abhi kisi room me nahi hai'}
                   </p>
                 </div>
               </div>
@@ -377,10 +384,12 @@ export function HomeLobby({
                 <div className="py-10 text-center space-y-2">
                   <Users className="w-8 h-8 text-[#6F6A7A] mx-auto" />
                   <p className="text-sm font-medium text-[#C9C3D1]">
-                    {friendSearch ? 'No matching friends found' : 'No other friends online right now'}
+                    {friendSearch
+                      ? 'No matching friends in rooms'
+                      : 'Abhi koi bhi kisi room me nahi hai'}
                   </p>
                   <p className="text-xs text-[#A9A4B2] max-w-xs mx-auto">
-                    Share your invite link with friends to hang out together in voice rooms!
+                    Jab koi friend kisi live room me hoga tabhi yahan show karega.
                   </p>
                 </div>
               ) : (

@@ -92,6 +92,11 @@ export function RoomsLobby({
   const [touchStartY, setTouchStartY] = useState<number | null>(null);
   const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
 
+  const myOwnedRoom = useMemo(
+    () => (user ? rooms.find((r) => r.hostUid === user.uid && r.status === 'active') || null : null),
+    [rooms, user],
+  );
+
   const isPinnedOwnerRoom = useCallback(
     (room: VoiceRoom) =>
       Boolean(room.isOwnerPinned || (isSuperAdmin && user && room.hostUid === user.uid)),
@@ -330,14 +335,37 @@ export function RoomsLobby({
             {searchOpen ? <X className="w-4 h-4" /> : <Search className="w-4 h-4" />}
           </button>
 
-          {/* Create Room Button */}
+          {/* Create Room / My Room Button (1 room limit per user) */}
           <button
-            onClick={() => (user ? onOpenCreate() : onSignIn())}
-            aria-label="Create voice room"
-            title="Create voice room (2,000 Coins)"
-            className="min-h-[38px] min-w-[38px] rounded-full bg-gradient-to-br from-[#2EC4B6] to-[#12897B] hover:brightness-110 flex items-center justify-center text-white shadow-lg cursor-pointer"
+            onClick={() => {
+              if (!user) {
+                onSignIn();
+              } else if (myOwnedRoom) {
+                onSelectRoom(myOwnedRoom);
+              } else {
+                onOpenCreate();
+              }
+            }}
+            aria-label={myOwnedRoom ? 'Open my room' : 'Create voice room'}
+            title={
+              myOwnedRoom
+                ? `Apna Room: ${myOwnedRoom.title} (1 room limit)`
+                : 'Create voice room (2,000 Coins)'
+            }
+            className={`min-h-[38px] min-w-[38px] rounded-full hover:brightness-110 flex items-center justify-center shadow-lg cursor-pointer ${
+              myOwnedRoom
+                ? 'bg-gradient-to-br from-[#F5B731] to-[#C88212] text-[#140E07] px-2.5 gap-1'
+                : 'bg-gradient-to-br from-[#2EC4B6] to-[#12897B] text-white'
+            }`}
           >
-            <Plus className="w-5 h-5" strokeWidth={2.5} />
+            {myOwnedRoom ? (
+              <>
+                <Radio className="w-4 h-4" strokeWidth={2.4} />
+                <span className="text-[11px] font-extrabold hidden sm:inline">My Room</span>
+              </>
+            ) : (
+              <Plus className="w-5 h-5" strokeWidth={2.5} />
+            )}
           </button>
         </div>
       </div>
@@ -440,19 +468,28 @@ export function RoomsLobby({
               </button>
             ) : user ? (
               <>
-                <button
-                  onClick={onOpenCreate}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer"
-                >
-                  Create Room (2,000 Coins)
-                </button>
-                {rooms.length === 0 && (
+                {myOwnedRoom ? (
+                  <button
+                    onClick={() => onSelectRoom(myOwnedRoom)}
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer"
+                  >
+                    Open My Room
+                  </button>
+                ) : (
+                  <button
+                    onClick={onOpenCreate}
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer"
+                  >
+                    Create Room (2,000 Coins)
+                  </button>
+                )}
+                {rooms.length === 0 && !myOwnedRoom && isSuperAdmin && (
                   <button
                     onClick={handleSeed}
                     disabled={seeding}
                     className="min-h-[44px] px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-[#F7F5F0] text-sm font-medium cursor-pointer disabled:opacity-50"
                   >
-                    {seeding ? 'Setting up...' : 'Load 3 Starter Rooms'}
+                    {seeding ? 'Setting up...' : 'Load Starter Room'}
                   </button>
                 )}
               </>

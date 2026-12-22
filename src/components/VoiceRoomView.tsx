@@ -163,6 +163,7 @@ interface VoiceRoomViewProps {
   onOpenTopUp: () => void;
   onOpenVip?: () => void;
   onOpenOwnMainProfile?: () => void;
+  onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onToast?: (message: string) => void;
 }
 
@@ -246,6 +247,7 @@ export function VoiceRoomView({
   onOpenTopUp,
   onOpenVip,
   onOpenOwnMainProfile,
+  onOpenDirectChat,
   onToast,
 }: VoiceRoomViewProps) {
   const [messages, setMessages] = useState<RoomMessage[]>([]);
@@ -5638,6 +5640,14 @@ export function VoiceRoomView({
               ? () => {
                   onMinimize?.();
                   onOpenOwnMainProfile();
+                }
+              : undefined
+          }
+          onOpenDirectChat={
+            onOpenDirectChat
+              ? (target) => {
+                  setProfileTarget(null);
+                  onOpenDirectChat(target);
                 }
               : undefined
           }
