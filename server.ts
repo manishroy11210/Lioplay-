@@ -1183,6 +1183,13 @@ async function startServer() {
         return;
       }
 
+      if (type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+        return;
+      }
+
       if (!activeRoomId || !activeClientId) return;
       const room = rooms.get(activeRoomId);
       if (!room) return;
@@ -1541,12 +1548,31 @@ async function startServer() {
         const tagLevel = tagId ? Math.max(1, Math.min(4, Math.floor(Number(msg.tagLevel) || 1))) : undefined;
         if (!giftName || !giftTypeId) return;
 
-        // Advance Relationship Advancement meter automatically when gifts are sent in that mode
+        // Advance Relationship Advancement meter & sync couple/BFF tags automatically when gifts are sent
         if (room.roomMode === 'auction' && room.auction?.subMode === 'relationship') {
+          const nextExp = (room.auction.relationshipExp || 0) + charmAwarded;
           room.auction = {
             ...room.auction,
-            relationshipExp: (room.auction.relationshipExp || 0) + charmAwarded,
+            relationshipExp: nextExp,
           };
+          const relTagId = room.auction.relationshipTagId || 'bestie';
+          const relLvl = nextExp >= 100000 ? 4 : nextExp >= 40000 ? 3 : nextExp >= 6000 ? 2 : 1;
+          if (room.auction.subjectUid) {
+            room.userTags.set(room.auction.subjectUid, {
+              tagId: relTagId,
+              level: relLvl,
+              partnerName: room.auction.partnerBName || sender.displayName,
+              exp: nextExp,
+            });
+          }
+          if (room.auction.partnerBUid) {
+            room.userTags.set(room.auction.partnerBUid, {
+              tagId: relTagId,
+              level: relLvl,
+              partnerName: room.auction.subjectName || sender.displayName,
+              exp: nextExp,
+            });
+          }
           room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         }
@@ -1744,8 +1770,12 @@ async function startServer() {
         }
 
         if (action === 'clear_subject') {
-          if (!isRoomModerator(room, sender.userId)) return;
           const slot = msg.slot === 'partnerB' ? 'partnerB' : 'subject';
+          const currentOccupant =
+            slot === 'partnerB' ? currentAuc.partnerBUid : currentAuc.subjectUid;
+          if (!isRoomModerator(room, sender.userId) && currentOccupant !== sender.userId) {
+            return;
+          }
           room.auction =
             slot === 'partnerB'
               ? { ...currentAuc, partnerBUid: null, partnerBName: null, partnerBPhoto: null }
@@ -1757,11 +1787,30 @@ async function startServer() {
 
         if (action === 'advance_gift') {
           const delta = Math.max(1, Math.min(100000, Math.floor(Number(msg.amount) || 0)));
+          const nextExp = (currentAuc.relationshipExp || 0) + delta;
           room.auction = {
             ...currentAuc,
             subMode: 'relationship',
-            relationshipExp: (currentAuc.relationshipExp || 0) + delta,
+            relationshipExp: nextExp,
           };
+          const relTagId = currentAuc.relationshipTagId || 'bestie';
+          const relLvl = nextExp >= 100000 ? 4 : nextExp >= 40000 ? 3 : nextExp >= 6000 ? 2 : 1;
+          if (currentAuc.subjectUid) {
+            room.userTags.set(currentAuc.subjectUid, {
+              tagId: relTagId,
+              level: relLvl,
+              partnerName: currentAuc.partnerBName || sender.displayName,
+              exp: nextExp,
+            });
+          }
+          if (currentAuc.partnerBUid) {
+            room.userTags.set(currentAuc.partnerBUid, {
+              tagId: relTagId,
+              level: relLvl,
+              partnerName: currentAuc.subjectName || sender.displayName,
+              exp: nextExp,
+            });
+          }
           room.liveStateAt = Date.now();
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           return;
@@ -1849,13 +1898,22 @@ async function startServer() {
           };
           room.auction = endedAuction;
           room.liveStateAt = Date.now();
-          if (endedAuction.highestBidderUid && endedAuction.relationshipTagId) {
+          if (endedAuction.highestBidderUid) {
+            const wonTagId = endedAuction.relationshipTagId || 'bestie';
             room.userTags.set(endedAuction.highestBidderUid, {
-              tagId: endedAuction.relationshipTagId,
+              tagId: wonTagId,
               level: 1,
               partnerName: endedAuction.subjectName || sender.displayName,
               exp: endedAuction.currentBid,
             });
+            if (endedAuction.subjectUid && endedAuction.subjectUid !== endedAuction.highestBidderUid) {
+              room.userTags.set(endedAuction.subjectUid, {
+                tagId: wonTagId,
+                level: 1,
+                partnerName: endedAuction.highestBidderName || sender.displayName,
+                exp: endedAuction.currentBid,
+              });
+            }
           }
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           broadcast(room, {

@@ -645,38 +645,67 @@ export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceR
   }
 }
 
+function mapRoomMessageDoc(d: { id: string; data: () => Record<string, unknown> }): RoomMessage {
+  const data = d.data();
+  return {
+    id: String(data.messageId || d.id),
+    senderUid: String(data.senderUid || ''),
+    senderName: String(data.senderName || 'Guest'),
+    senderFamilyTag:
+      typeof data.senderFamilyTag === 'string' ? data.senderFamilyTag : undefined,
+    senderFamilyLevel:
+      typeof data.senderFamilyLevel === 'number' ? data.senderFamilyLevel : undefined,
+    senderWeeklyTag:
+      typeof data.senderWeeklyTag === 'string' ? data.senderWeeklyTag : undefined,
+    senderVipLevel:
+      typeof data.senderVipLevel === 'number' ? data.senderVipLevel : undefined,
+    text: String(data.text || ''),
+    kind: (data.kind as RoomMessage['kind']) || 'chat',
+    createdAt: tsToMs(data.createdAt) || Date.now(),
+  };
+}
+
+export function createRoomMessageId(): string {
+  return makeSafeId('msg');
+}
+
 export async function fetchRoomMessages(roomId: string): Promise<RoomMessage[]> {
   try {
     const q = query(
       collection(db, 'rooms', roomId, 'messages'),
-      where('roomId', '==', roomId),
+      orderBy('createdAt', 'desc'),
       limit(60),
     );
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          id: String(data.messageId || d.id),
-          senderUid: String(data.senderUid || ''),
-          senderName: String(data.senderName || 'Guest'),
-          senderFamilyTag:
-            typeof data.senderFamilyTag === 'string' ? data.senderFamilyTag : undefined,
-          senderFamilyLevel:
-            typeof data.senderFamilyLevel === 'number' ? data.senderFamilyLevel : undefined,
-          senderWeeklyTag:
-            typeof data.senderWeeklyTag === 'string' ? data.senderWeeklyTag : undefined,
-          senderVipLevel:
-            typeof data.senderVipLevel === 'number' ? data.senderVipLevel : undefined,
-          text: String(data.text || ''),
-          kind: (data.kind as RoomMessage['kind']) || 'chat',
-          createdAt: tsToMs(data.createdAt) || Date.now(),
-        };
-      })
-      .sort((a, b) => a.createdAt - b.createdAt);
+    return snap.docs.map(mapRoomMessageDoc).sort((a, b) => a.createdAt - b.createdAt);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, `rooms/${roomId}/messages`);
   }
+}
+
+export function subscribeToRoomMessages(
+  roomId: string,
+  onMessages: (messages: RoomMessage[]) => void,
+): Unsubscribe {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return () => {};
+  const q = query(
+    collection(db, 'rooms', safeRoomId, 'messages'),
+    orderBy('createdAt', 'desc'),
+    limit(60),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map(mapRoomMessageDoc)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      onMessages(list);
+    },
+    (error) => {
+      console.warn('Room chat sync paused:', error.message);
+    },
+  );
 }
 
 export async function postRoomMessage(
@@ -685,8 +714,12 @@ export async function postRoomMessage(
   text: string,
   kind: RoomMessage['kind'] = 'chat',
   familyBadge?: { tag?: string; level?: number; weeklyTag?: string; vipLevel?: number },
+  customMessageId?: string,
 ): Promise<RoomMessage> {
-  const messageId = makeSafeId('msg');
+  const cleanCustom = customMessageId
+    ? customMessageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72)
+    : '';
+  const messageId = cleanCustom || makeSafeId('msg');
   const safeText = clampStr(text, 240);
   const msgPayload: Record<string, unknown> = {
     messageId,

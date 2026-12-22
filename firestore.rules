@@ -622,7 +622,7 @@ service cloud.firestore {
       match /messages/{messageId} {
         allow get: if isValidRoomId(roomId) && isValidRoomId(messageId)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
-        allow list: if isSignedIn() && resource.data.roomId == roomId;
+        allow list: if isSignedIn() && exists(/databases/$(database)/documents/rooms/$(roomId));
         allow create: if isValidRoomId(roomId)
           && isValidRoomId(messageId)
           && isSignedIn()

@@ -57,9 +57,9 @@ interface UseVoiceRoomSocketOptions {
 const TARGET_SAMPLE_RATE = 16000;
 const WORKLET_FRAME_SAMPLES = 1024; // 64ms @ 16kHz
 const SCRIPT_BUFFER_SIZE = 2048;
-const VOICE_HANGOVER_MS = 1200;
-const VOICE_RMS_THRESHOLD = 0.0007;
-const RELAY_OUTPUT_GAIN = 1.45;
+const VOICE_HANGOVER_MS = 1800;
+const VOICE_RMS_THRESHOLD = 0.00012;
+const RELAY_OUTPUT_GAIN = 1.55;
 const MAX_WS_BUFFERED_BYTES = 262144;
 
 const textDecoder = new TextDecoder();
@@ -283,6 +283,7 @@ export function useVoiceRoomSocket({
     photoURL: user?.photoURL,
   });
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const workletLoadedCtxRef = useRef<AudioContext | null>(null);
   const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const captureWorkletRef = useRef<AudioWorkletNode | null>(null);
   const captureProcessorRef = useRef<ScriptProcessorNode | null>(null);
@@ -365,14 +366,17 @@ export function useVoiceRoomSocket({
         ctx.onstatechange = () => {
           if (ctx.state === 'running') {
             setAudioBlocked(false);
-          } else if (isCtxPaused(ctx) && !speakerMutedRef.current) {
-            ctx.resume().then(() => {
-              if (ctx.state === 'running') setAudioBlocked(false);
-            }).catch(() => {});
+          } else if (isCtxPaused(ctx) && (!speakerMutedRef.current || micActiveRef.current)) {
+            ctx.resume()
+              .then(() => {
+                if (ctx.state === 'running') setAudioBlocked(false);
+              })
+              .catch(() => {});
           }
         };
 
         playbackCtxRef.current = ctx;
+        audioCtxRef.current = ctx;
         speakerCompressorRef.current = compressor;
         speakerGainRef.current = gain;
       } catch {
@@ -386,9 +390,12 @@ export function useVoiceRoomSocket({
     const pCtx = ensurePlaybackContext();
     if (pCtx) {
       if (isCtxPaused(pCtx)) {
-        pCtx.resume().then(() => {
-          if (pCtx.state === 'running') setAudioBlocked(false);
-        }).catch(() => {});
+        pCtx
+          .resume()
+          .then(() => {
+            if (pCtx.state === 'running') setAudioBlocked(false);
+          })
+          .catch(() => {});
       } else if (pCtx.state === 'running') {
         setAudioBlocked(false);
       }
@@ -399,7 +406,7 @@ export function useVoiceRoomSocket({
         );
       }
     }
-    if (isCtxPaused(audioCtxRef.current)) {
+    if (isCtxPaused(audioCtxRef.current) && audioCtxRef.current !== pCtx) {
       audioCtxRef.current!.resume().catch(() => {});
     }
   }, [ensurePlaybackContext]);
@@ -408,18 +415,18 @@ export function useVoiceRoomSocket({
     (pcmBuffer: ArrayBuffer, rms: number) => {
       if (!micActiveRef.current) return;
 
-      const normalized = Math.min(1, rms / 0.06);
+      const normalized = Math.min(1, rms / 0.05);
       setLocalVolume(normalized);
 
       const now = Date.now();
       if (rms > VOICE_RMS_THRESHOLD) {
         lastVoicePacketAtRef.current = now;
       }
-      if (rms > 0.006) {
+      if (rms > 0.003) {
         lastSpokeAtRef.current = now;
       }
 
-      const isNowSpeaking = now - lastSpokeAtRef.current < 360;
+      const isNowSpeaking = now - lastSpokeAtRef.current < 380;
       if (isNowSpeaking !== speakingRef.current && now - lastSpeakingSentAtRef.current > 100) {
         speakingRef.current = isNowSpeaking;
         lastSpeakingSentAtRef.current = now;
@@ -429,7 +436,6 @@ export function useVoiceRoomSocket({
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
-      if (participantsRef.current.length < 2) return;
       if (now - lastVoicePacketAtRef.current > VOICE_HANGOVER_MS) return;
 
       ws.send(pcmBuffer);
@@ -458,13 +464,19 @@ export function useVoiceRoomSocket({
       if (!ctx || !targetNode) return;
 
       if (isCtxPaused(ctx)) {
-        ctx.resume().then(() => {
-          if (ctx.state === 'running') setAudioBlocked(false);
-        }).catch(() => {
-          setAudioBlocked(true);
-        });
-        if (isCtxPaused(ctx)) {
-          setAudioBlocked(true);
+        ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === 'running') {
+              setAudioBlocked(false);
+            } else {
+              setAudioBlocked(true);
+            }
+          })
+          .catch(() => {
+            setAudioBlocked(true);
+          });
+        if (ctx.state !== 'running') {
           return;
         }
       }
@@ -496,12 +508,13 @@ export function useVoiceRoomSocket({
         const now = ctx.currentTime;
         let startAt = nextPlayTimeBySenderRef.current.get(senderClientId) ?? 0;
         let wasReset = false;
-        if (startAt < now + 0.004) {
-          startAt = now + 0.045;
+        if (startAt === 0 || startAt < now - 0.15) {
+          startAt = now + 0.09;
           wasReset = true;
-        } else if (startAt > now + 0.45) {
-          startAt = now + 0.08;
-          wasReset = true;
+        } else if (startAt < now + 0.005) {
+          startAt = now + 0.025;
+        } else if (startAt > now + 0.48) {
+          startAt = now + 0.11;
         }
 
         if (wasReset) {
@@ -562,11 +575,6 @@ export function useVoiceRoomSocket({
         // Ignore
       }
       captureSourceRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.onstatechange = null;
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
     }
     captureStartingRef.current = false;
   }, []);
@@ -663,11 +671,6 @@ export function useVoiceRoomSocket({
         if (isCtxPaused(captureCtx)) {
           await captureCtx.resume().catch(() => {});
         }
-        captureCtx.onstatechange = () => {
-          if (isCtxPaused(captureCtx) && micActiveRef.current) {
-            captureCtx.resume().catch(() => {});
-          }
-        };
 
         const source = captureCtx.createMediaStreamSource(stream);
         captureSourceRef.current = source;
@@ -680,9 +683,12 @@ export function useVoiceRoomSocket({
         if (typeof AudioWorkletNode !== 'undefined' && captureCtx.audioWorklet) {
           let workletUrl: string | null = null;
           try {
-            const blob = new Blob([PCM_CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
-            workletUrl = URL.createObjectURL(blob);
-            await captureCtx.audioWorklet.addModule(workletUrl);
+            if (workletLoadedCtxRef.current !== captureCtx) {
+              const blob = new Blob([PCM_CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
+              workletUrl = URL.createObjectURL(blob);
+              await captureCtx.audioWorklet.addModule(workletUrl);
+              workletLoadedCtxRef.current = captureCtx;
+            }
             if ((captureCtx.state as string) === 'closed') return;
 
             workletFramesReceivedRef.current = 0;
@@ -751,7 +757,7 @@ export function useVoiceRoomSocket({
 
     const run = async (): Promise<boolean> => {
       setMicError(null);
-      // Unlock audio playback & capture contexts synchronously inside the tap gesture
+      // Unlock shared audio playback & capture context synchronously inside the tap gesture
       unlockAudio();
 
       // Fast path: reuse existing live mic stream so OFF -> ON is instant & glitch-free
@@ -760,28 +766,20 @@ export function useVoiceRoomSocket({
       if (existingStream && existingTrack && existingTrack.readyState === 'live') {
         existingTrack.enabled = true;
         micActiveRef.current = true;
+        lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
         sendRaw({ type: 'seat:mute', muted: false });
 
-        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-          const AudioCtx = getAudioContextConstructor();
-          if (AudioCtx) {
-            try {
-              const ctx = new AudioCtx();
-              audioCtxRef.current = ctx;
-              await startCapturePipeline(ctx, existingStream);
-            } catch {
-              // Keep UI consistent
-            }
-          }
-        } else {
-          if (isCtxPaused(audioCtxRef.current)) {
-            await audioCtxRef.current.resume().catch(() => {});
+        const sharedCtx = ensurePlaybackContext();
+        if (sharedCtx) {
+          audioCtxRef.current = sharedCtx;
+          if (isCtxPaused(sharedCtx)) {
+            await sharedCtx.resume().catch(() => {});
           }
           if (!captureWorkletRef.current && !captureProcessorRef.current) {
-            await startCapturePipeline(audioCtxRef.current, existingStream);
+            await startCapturePipeline(sharedCtx, existingStream);
           }
         }
 
@@ -789,32 +787,21 @@ export function useVoiceRoomSocket({
         return true;
       }
 
-      // Fresh acquisition path (first time enabling mic, or after OS ended track / leaveSeat)
-      const AudioCtx = getAudioContextConstructor();
-      let captureCtx: AudioContext | null = null;
-      if (AudioCtx) {
-        try {
-          stopCapturePipeline();
-          captureCtx = new AudioCtx();
-          audioCtxRef.current = captureCtx;
-          if (isCtxPaused(captureCtx)) {
-            captureCtx.resume().catch(() => {});
-          }
-        } catch {
-          captureCtx = null;
-        }
-      }
-
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        if (captureCtx) {
-          captureCtx.close().catch(() => {});
-          audioCtxRef.current = null;
-        }
         setMicError('Microphone API unavailable in this browser.');
         return false;
       }
 
+      const captureCtx = ensurePlaybackContext();
+      if (captureCtx) {
+        audioCtxRef.current = captureCtx;
+        if (isCtxPaused(captureCtx)) {
+          captureCtx.resume().catch(() => {});
+        }
+      }
+
       try {
+        stopCapturePipeline();
         if (localStreamRef.current) {
           localStreamRef.current.getTracks().forEach((t) => {
             t.onended = null;
@@ -845,20 +832,19 @@ export function useVoiceRoomSocket({
 
         localStreamRef.current = stream;
         micActiveRef.current = true;
+        lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
         sendRaw({ type: 'seat:mute', muted: false });
 
-        // On iOS/Android, getUserMedia can interrupt AudioContexts — re-unlock immediately
+        // On iOS/Android, getUserMedia can interrupt the shared AudioContext — re-unlock immediately
         unlockAudio();
 
-        if ((!captureCtx || captureCtx.state === 'closed') && AudioCtx) {
-          captureCtx = new AudioCtx();
-          audioCtxRef.current = captureCtx;
-        }
-        if (captureCtx) {
-          await startCapturePipeline(captureCtx, stream);
+        const activeCtx = ensurePlaybackContext() || captureCtx;
+        if (activeCtx) {
+          audioCtxRef.current = activeCtx;
+          await startCapturePipeline(activeCtx, stream);
         }
 
         unlockAudio();
@@ -878,7 +864,15 @@ export function useVoiceRoomSocket({
     });
     micStartingPromiseRef.current = p;
     return p;
-  }, [applyLocalMuteState, releaseMic, sendRaw, startCapturePipeline, stopCapturePipeline, unlockAudio]);
+  }, [
+    applyLocalMuteState,
+    ensurePlaybackContext,
+    releaseMic,
+    sendRaw,
+    startCapturePipeline,
+    stopCapturePipeline,
+    unlockAudio,
+  ]);
 
   const toggleSpeaker = useCallback(() => {
     setSpeakerMuted((prev) => {
@@ -901,20 +895,23 @@ export function useVoiceRoomSocket({
     });
   }, [unlockAudio]);
 
-  // Keep playback & capture AudioContexts unlocked across taps and tab switches
+  // Keep shared AudioContext unlocked across taps, mount, and tab switches
   useEffect(() => {
     if (!roomId || !user) return;
+    unlockAudio();
     const handleGesture = () => unlockAudio();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') unlockAudio();
     };
     window.addEventListener('pointerdown', handleGesture, { passive: true });
     window.addEventListener('touchstart', handleGesture, { passive: true });
+    window.addEventListener('touchend', handleGesture, { passive: true });
     window.addEventListener('click', handleGesture, { passive: true });
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.removeEventListener('pointerdown', handleGesture);
       window.removeEventListener('touchstart', handleGesture);
+      window.removeEventListener('touchend', handleGesture);
       window.removeEventListener('click', handleGesture);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
@@ -932,6 +929,7 @@ export function useVoiceRoomSocket({
 
     let unmounted = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
@@ -1018,6 +1016,12 @@ export function useVoiceRoomSocket({
           lastMicUnmuteSentAtRef.current = Date.now();
           ws.send(JSON.stringify({ type: 'seat:mute', muted: false }));
         }
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 25000);
       };
 
       ws.onmessage = (event) => {
@@ -1039,6 +1043,7 @@ export function useVoiceRoomSocket({
           return;
         }
         const type = String(msg.type || '');
+        if (type === 'pong') return;
 
         if (type === 'room:init') {
           setRoomInitReceived(true);
@@ -1191,6 +1196,10 @@ export function useVoiceRoomSocket({
       };
 
       ws.onclose = () => {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
         if (unmounted) return;
         setConnected(false);
         nextPlayTimeBySenderRef.current.clear();
@@ -1207,11 +1216,14 @@ export function useVoiceRoomSocket({
     return () => {
       unmounted = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       releaseMic();
       if (playbackCtxRef.current) {
         playbackCtxRef.current.onstatechange = null;
         playbackCtxRef.current.close().catch(() => {});
         playbackCtxRef.current = null;
+        audioCtxRef.current = null;
+        workletLoadedCtxRef.current = null;
         speakerGainRef.current = null;
         speakerCompressorRef.current = null;
       }

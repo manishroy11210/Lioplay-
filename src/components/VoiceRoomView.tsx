@@ -63,8 +63,8 @@ import {
   ROOM_LEVEL_TIERS,
 } from '../lib/catalog';
 import {
+  createRoomMessageId,
   fetchRoomAdmins,
-  fetchRoomMessages,
   grantRoomAdmin,
   postRoomMessage,
   removeRoomPresence,
@@ -72,6 +72,7 @@ import {
   setRoomOwnerOnline,
   setRoomPresence,
   submitSupportTicket,
+  subscribeToRoomMessages,
   subscribeToRoomPresence,
   updateRoomDetails,
   updateRoomLiveSettings,
@@ -528,7 +529,12 @@ export function VoiceRoomView({
     setTimeout(() => setNotice((p) => (p === msg ? null : p)), 2800);
   };
 
+  const roomEnteredAtRef = useRef<number>(Date.now());
+  const awardedAuctionEndRef = useRef<number>(0);
+
   useEffect(() => {
+    roomEnteredAtRef.current = Date.now();
+    awardedAuctionEndRef.current = 0;
     setRoomCharmLocal(room.charmTotal);
     setCurrentTitle(room.title);
     setCurrentCoverKey(room.coverKey || 'lounge');
@@ -541,7 +547,7 @@ export function VoiceRoomView({
     setPresenceReadyFallback(false);
     const fallbackTimer = window.setTimeout(() => {
       setPresenceReadyFallback(true);
-    }, 2500);
+    }, 4500);
     return () => window.clearTimeout(fallbackTimer);
   }, [room.charmTotal, room.roomId, room.title, room.coverKey, user.uid]);
 
@@ -775,18 +781,19 @@ export function VoiceRoomView({
   useEffect(() => {
     let active = true;
     setMessages([]);
-    fetchRoomMessages(room.roomId)
-      .then((history) => {
-        if (!active || history.length === 0) return;
-        setMessages((prev) => {
-          const seen = new Set(prev.map((m) => m.id));
-          // Do not restore historical gift messages when re-entering a room
-          const nonGiftHistory = history.filter((m) => m.kind !== 'gift' && !seen.has(m.id));
-          const merged = [...nonGiftHistory, ...prev];
-          return merged.sort((a, b) => a.createdAt - b.createdAt);
-        });
-      })
-      .catch(() => {});
+    const unsubMessages = subscribeToRoomMessages(room.roomId, (cloudHistory) => {
+      if (!active || cloudHistory.length === 0) return;
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const incoming = cloudHistory.filter(
+          (m) =>
+            !seen.has(m.id) &&
+            (m.kind !== 'gift' || m.createdAt >= roomEnteredAtRef.current - 3000),
+        );
+        if (incoming.length === 0) return prev;
+        return [...prev, ...incoming].sort((a, b) => a.createdAt - b.createdAt);
+      });
+    });
     fetchRoomAdmins(room.roomId)
       .then((list) => {
         if (active) {
@@ -802,6 +809,7 @@ export function VoiceRoomView({
       });
     return () => {
       active = false;
+      unsubMessages();
       setRoomAdmins([]);
       setMessages([]);
       setGiftOverlays([]);
@@ -864,6 +872,7 @@ export function VoiceRoomView({
 
   const handleChatSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    unlockAudio();
     if (chatOff) {
       showNotice('Chat is currently turned off by the room owner.');
       return;
@@ -872,11 +881,26 @@ export function VoiceRoomView({
     if (!trimmed || sendingChat) return;
     setSendingChat(true);
     setChatText('');
+    const msgId = createRoomMessageId();
+    const optimistic: RoomMessage = {
+      id: msgId,
+      senderUid: user.uid,
+      senderName: user.displayName,
+      senderFamilyTag: myFamilyBadge?.tag,
+      senderFamilyLevel: myFamilyBadge?.level,
+      senderWeeklyTag: myFamilyBadge?.weeklyTag,
+      senderVipLevel: myFamilyBadge?.vipLevel,
+      text: trimmed,
+      kind: 'chat',
+      createdAt: Date.now(),
+    };
+    appendUniqueMessage(optimistic);
+    broadcastChat(optimistic);
+    completeRoomDailyTask('send_message');
     try {
-      const saved = await postRoomMessage(room.roomId, user, trimmed, 'chat', myFamilyBadge);
-      appendUniqueMessage(saved);
-      broadcastChat(saved);
-      completeRoomDailyTask('send_message');
+      await postRoomMessage(room.roomId, user, trimmed, 'chat', myFamilyBadge, msgId);
+    } catch {
+      showNotice('Sent live — message cloud backup paused.');
     } finally {
       setSendingChat(false);
     }
@@ -1008,7 +1032,6 @@ export function VoiceRoomView({
         broadcastGift(enrichedOverlay);
         if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
           void updateRoomLiveSettings(room.roomId, {
-            roomMode: 'auction',
             auctionState: {
               ...effectiveAuction,
               relationshipExp: (effectiveAuction.relationshipExp || 0) + res.charmAwarded,
@@ -1104,7 +1127,6 @@ export function VoiceRoomView({
         broadcastGift(enrichedOverlay);
         if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
           void updateRoomLiveSettings(room.roomId, {
-            roomMode: 'auction',
             auctionState: {
               ...effectiveAuction,
               relationshipExp: (effectiveAuction.relationshipExp || 0) + res.charmAwarded,
@@ -1387,14 +1409,17 @@ export function VoiceRoomView({
         };
       }
 
+      const includeModeUpdate =
+        canModerate && (params.action === 'set_submode' || params.action === 'start');
       void updateRoomLiveSettings(room.roomId, {
-        roomMode: nextMode,
+        ...(includeModeUpdate ? { roomMode: nextMode } : {}),
         auctionState: nextAuc,
         liveStateAt: Date.now(),
       });
     },
     [
       activeRoomMode,
+      canModerate,
       customAvatarUrl,
       effectiveAuction,
       room.roomId,
@@ -1404,6 +1429,72 @@ export function VoiceRoomView({
       user.uid,
     ],
   );
+
+  // Automatically unlock & persist BFF/Relationship Tag when an Auction closes
+  useEffect(() => {
+    if (!effectiveAuction || effectiveAuction.active || !effectiveAuction.endedAt) return;
+    if (effectiveAuction.endedAt <= awardedAuctionEndRef.current) return;
+    awardedAuctionEndRef.current = effectiveAuction.endedAt;
+
+    const winnerUid = effectiveAuction.highestBidderUid;
+    if (!winnerUid) return;
+    const wonTagId = effectiveAuction.relationshipTagId || 'bestie';
+    const tagMeta = getRelationshipTagMeta(wonTagId);
+    const expAward = Math.max(100, effectiveAuction.currentBid || 100);
+
+    if (winnerUid === user.uid) {
+      const partnerUid = effectiveAuction.subjectUid || room.hostUid;
+      const partnerName = effectiveAuction.subjectName || room.hostName || 'Owner';
+      const partnerPhoto = effectiveAuction.subjectPhoto || undefined;
+      const { updatedList, bond } = awardBffTagExp({
+        ownerUid: user.uid,
+        partnerUid,
+        partnerName,
+        partnerPhoto,
+        tagId: wonTagId,
+        expDelta: expAward,
+      });
+      setBffBonds(updatedList);
+      const lvl = getRelationshipTagLevelInfo(bond.exp);
+      awardRoomUserTag({
+        targetUid: partnerUid,
+        targetName: partnerName,
+        tagId: wonTagId,
+        level: lvl.level,
+        partnerName: user.displayName,
+        exp: bond.exp,
+      });
+      showNotice(`Auction Won! [${tagMeta.label} Lv.${lvl.level}] Tag unlocked!`);
+    } else if (effectiveAuction.subjectUid === user.uid) {
+      const partnerName = effectiveAuction.highestBidderName || 'Winner';
+      const { updatedList, bond } = awardBffTagExp({
+        ownerUid: user.uid,
+        partnerUid: winnerUid,
+        partnerName,
+        partnerPhoto: effectiveAuction.highestBidderPhoto || undefined,
+        tagId: wonTagId,
+        expDelta: expAward,
+      });
+      setBffBonds(updatedList);
+      const lvl = getRelationshipTagLevelInfo(bond.exp);
+      awardRoomUserTag({
+        targetUid: winnerUid,
+        targetName: partnerName,
+        tagId: wonTagId,
+        level: lvl.level,
+        partnerName: user.displayName,
+        exp: bond.exp,
+      });
+      showNotice(`Unlocked [${tagMeta.label} Lv.${lvl.level}] Tag with ${partnerName}!`);
+    }
+  }, [
+    awardRoomUserTag,
+    effectiveAuction,
+    room.hostName,
+    room.hostUid,
+    user.displayName,
+    user.uid,
+  ]);
   const badgeUidSet = useMemo(() => new Set(roomState.badgeUids || []), [roomState.badgeUids]);
   const roomBadgeLabel = useMemo(() => {
     const word = currentTitle.trim().split(/\s+/)[0] || 'Room';
@@ -2036,6 +2127,9 @@ export function VoiceRoomView({
               }
               if (!isLocked) {
                 claimSeat(seatNumber);
+                if (!micActive) {
+                  showNotice(`Joined Seat ${seatNumber} — tap Mic below to talk!`);
+                }
               } else {
                 showNotice(`Seat ${seatNumber} is locked.`);
               }
@@ -2333,7 +2427,11 @@ export function VoiceRoomView({
       </header>
 
       {/* UPPER VOICE STAGE: Auction Mode (Video-matched VIP Stage) or Standard 9-Seat Stage */}
-      <section className="relative z-10 shrink-0 flex flex-col items-center justify-start pt-1 sm:pt-2 px-3 sm:px-6">
+      <section
+        className={`relative z-10 shrink-0 flex flex-col items-center justify-start pt-1 sm:pt-2 px-3 sm:px-6 ${
+          activeRoomMode === 'auction' ? 'max-h-[58dvh] overflow-y-auto pb-1' : ''
+        }`}
+      >
         {isRoomMicsClosed && (
           <div className="absolute inset-0 z-30 mx-2.5 sm:mx-5 my-0.5 rounded-2xl bg-[#0B0F1A]/78 backdrop-blur-[6px] border border-white/12 px-4 py-5 flex flex-col items-center justify-center text-center shadow-2xl">
             <p className="text-[13.5px] sm:text-[14px] font-medium text-white/95 leading-snug max-w-[330px]">
@@ -2482,11 +2580,22 @@ export function VoiceRoomView({
                             <button
                               type="button"
                               onClick={() => {
-                                if (!canModerate) {
-                                  showNotice('Only Host or Admins can set the Auction Tag.');
+                                if (canModerate) {
+                                  setAuctionTagPickerOpen(true);
                                   return;
                                 }
-                                setAuctionTagPickerOpen(true);
+                                const chosenTag = auc?.relationshipTagId || 'bestie';
+                                const meta = getRelationshipTagMeta(chosenTag);
+                                if (auc?.active) {
+                                  showNotice(`Place a bid below to win the ${meta.label} Tag!`);
+                                  return;
+                                }
+                                if (auc?.subjectUid && auc.subjectUid !== user.uid) {
+                                  setRecipientUid(auc.subjectUid);
+                                }
+                                setSelectedGiftTag(chosenTag);
+                                setShowTagBar(true);
+                                setGiftDrawerOpen(true);
                               }}
                               className="flex flex-col items-center gap-0.5 cursor-pointer"
                             >
@@ -2507,13 +2616,14 @@ export function VoiceRoomView({
                                 )}
                               </div>
                               <span className="text-[9px] font-semibold text-[#E5DFEE] text-center leading-tight">
-                                {tagMeta ? tagMeta.label : 'No relationship set'}
+                                {tagMeta ? tagMeta.label : canModerate ? 'No tag set' : 'Take Tag'}
                               </span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => {
+                                unlockAudio();
                                 if (canModerate) {
                                   setAuctionSubjectPicker('subject');
                                 } else if (!auc?.subjectUid) {
@@ -2524,6 +2634,13 @@ export function VoiceRoomView({
                                     targetName: user.displayName,
                                     targetPhoto: customAvatarUrl || user.photoURL,
                                   });
+                                  showNotice('You sat on the Auction Spotlight seat!');
+                                } else if (auc.subjectUid === user.uid) {
+                                  handleAuctionAction({
+                                    action: 'clear_subject',
+                                    slot: 'subject',
+                                  });
+                                  showNotice('Stepped down from Auction Spotlight seat.');
                                 } else {
                                   setRecipientUid(auc.subjectUid);
                                   setGiftDrawerOpen(true);
@@ -2531,7 +2648,7 @@ export function VoiceRoomView({
                               }}
                               className="flex flex-col items-center gap-0.5 cursor-pointer"
                             >
-                              <div className="w-12 h-12 rounded-full bg-white/10 ring-2 ring-[#F5B731]/65 overflow-hidden flex items-center justify-center shadow-md">
+                              <div className="relative w-12 h-12 rounded-full bg-white/10 ring-2 ring-[#F5B731]/65 overflow-hidden flex items-center justify-center shadow-md">
                                 {auc?.subjectPhoto ? (
                                   <img
                                     src={auc.subjectPhoto}
@@ -2547,8 +2664,10 @@ export function VoiceRoomView({
                                   <Plus className="w-4 h-4 text-[#FFE6A3]" />
                                 )}
                               </div>
-                              <span className="text-[9px] font-bold text-[#FFE6A3] truncate max-w-[74px]">
-                                {auc?.subjectName || 'Empty'}
+                              <span className="text-[9px] font-bold text-[#FFE6A3] truncate max-w-[78px]">
+                                {auc?.subjectUid === user.uid
+                                  ? `${auc.subjectName || 'You'} · Leave`
+                                  : auc?.subjectName || 'Tap to Sit'}
                               </span>
                             </button>
 
@@ -2630,9 +2749,9 @@ export function VoiceRoomView({
                               <span className="text-[9px] text-[#C9C3D1] truncate">
                                 {auc?.highestBidderName
                                   ? `Won by ${auc.highestBidderName} (${auc.currentBid.toLocaleString()})`
-                                  : 'Set Tag, Seat & Price'}
+                                  : 'Sit on Spotlight or Claim Tag'}
                               </span>
-                              {canModerate && (
+                              {canModerate ? (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -2646,6 +2765,21 @@ export function VoiceRoomView({
                                 >
                                   Start Bid
                                 </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (auc?.subjectUid && auc.subjectUid !== user.uid) {
+                                      setRecipientUid(auc.subjectUid);
+                                    }
+                                    setSelectedGiftTag(auc?.relationshipTagId || 'bestie');
+                                    setShowTagBar(true);
+                                    setGiftDrawerOpen(true);
+                                  }}
+                                  className="px-2.5 py-0.5 rounded-md bg-gradient-to-r from-[#EC4899] to-[#8B5CF6] text-white text-[10px] font-bold cursor-pointer shrink-0"
+                                >
+                                  Get Tag
+                                </button>
                               )}
                             </div>
                           )}
@@ -2657,9 +2791,10 @@ export function VoiceRoomView({
                             <button
                               type="button"
                               onClick={() => {
+                                unlockAudio();
                                 if (canModerate) {
                                   setAuctionSubjectPicker('subject');
-                                } else {
+                                } else if (!auc?.subjectUid) {
                                   handleAuctionAction({
                                     action: 'set_subject',
                                     slot: 'subject',
@@ -2667,6 +2802,18 @@ export function VoiceRoomView({
                                     targetName: user.displayName,
                                     targetPhoto: customAvatarUrl || user.photoURL,
                                   });
+                                  showNotice('You sat on Partner 1 seat!');
+                                } else if (auc.subjectUid === user.uid) {
+                                  handleAuctionAction({
+                                    action: 'clear_subject',
+                                    slot: 'subject',
+                                  });
+                                  showNotice('Stepped down from Partner 1 seat.');
+                                } else {
+                                  setRecipientUid(auc.subjectUid);
+                                  setSelectedGiftTag(auc.relationshipTagId || 'bestie');
+                                  setShowTagBar(true);
+                                  setGiftDrawerOpen(true);
                                 }
                               }}
                               className="flex flex-col items-center gap-0.5 cursor-pointer"
@@ -2687,8 +2834,10 @@ export function VoiceRoomView({
                                   <Plus className="w-4 h-4 text-white/75" />
                                 )}
                               </div>
-                              <span className="text-[9px] font-semibold text-[#F7F5F0] truncate max-w-[68px]">
-                                {auc?.subjectName || 'Empty'}
+                              <span className="text-[9px] font-semibold text-[#F7F5F0] truncate max-w-[74px]">
+                                {auc?.subjectUid === user.uid
+                                  ? `${auc.subjectName || 'You'} · Leave`
+                                  : auc?.subjectName || 'Tap to Sit'}
                               </span>
                             </button>
 
@@ -2698,6 +2847,13 @@ export function VoiceRoomView({
                                 if (canModerate) {
                                   setAuctionTagPickerOpen(true);
                                 } else {
+                                  if (auc?.subjectUid && auc.subjectUid !== user.uid) {
+                                    setRecipientUid(auc.subjectUid);
+                                  } else if (auc?.partnerBUid && auc.partnerBUid !== user.uid) {
+                                    setRecipientUid(auc.partnerBUid);
+                                  }
+                                  setSelectedGiftTag(auc?.relationshipTagId || 'bestie');
+                                  setShowTagBar(true);
                                   setGiftDrawerOpen(true);
                                 }
                               }}
@@ -2708,16 +2864,17 @@ export function VoiceRoomView({
                                 className="w-5 h-5"
                               />
                               <span className="text-[8px] font-bold text-[#FDE68A]">
-                                {tagMeta ? tagMeta.label : 'Set Tag'}
+                                {tagMeta ? tagMeta.label : canModerate ? 'Set Tag' : 'Take Tag'}
                               </span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => {
+                                unlockAudio();
                                 if (canModerate) {
                                   setAuctionSubjectPicker('partnerB');
-                                } else {
+                                } else if (!auc?.partnerBUid) {
                                   handleAuctionAction({
                                     action: 'set_subject',
                                     slot: 'partnerB',
@@ -2725,6 +2882,18 @@ export function VoiceRoomView({
                                     targetName: user.displayName,
                                     targetPhoto: customAvatarUrl || user.photoURL,
                                   });
+                                  showNotice('You sat on Partner 2 seat!');
+                                } else if (auc.partnerBUid === user.uid) {
+                                  handleAuctionAction({
+                                    action: 'clear_subject',
+                                    slot: 'partnerB',
+                                  });
+                                  showNotice('Stepped down from Partner 2 seat.');
+                                } else {
+                                  setRecipientUid(auc.partnerBUid);
+                                  setSelectedGiftTag(auc.relationshipTagId || 'bestie');
+                                  setShowTagBar(true);
+                                  setGiftDrawerOpen(true);
                                 }
                               }}
                               className="flex flex-col items-center gap-0.5 cursor-pointer"
@@ -2745,8 +2914,10 @@ export function VoiceRoomView({
                                   <Plus className="w-4 h-4 text-white/75" />
                                 )}
                               </div>
-                              <span className="text-[9px] font-semibold text-[#F7F5F0] truncate max-w-[68px]">
-                                {auc?.partnerBName || 'Empty'}
+                              <span className="text-[9px] font-semibold text-[#F7F5F0] truncate max-w-[74px]">
+                                {auc?.partnerBUid === user.uid
+                                  ? `${auc.partnerBName || 'You'} · Leave`
+                                  : auc?.partnerBName || 'Tap to Sit'}
                               </span>
                             </button>
                           </div>
@@ -2778,12 +2949,13 @@ export function VoiceRoomView({
                                   setRecipientUid(auc.partnerBUid);
                                 }
                                 setSelectedGiftTag(auc?.relationshipTagId || 'bestie');
+                                setShowTagBar(true);
                                 setGiftDrawerOpen(true);
                               }}
                               className="px-2.5 py-0.5 rounded-full bg-gradient-to-r from-[#EC4899] to-[#8B5CF6] text-white text-[9px] font-bold flex items-center gap-1 cursor-pointer"
                             >
                               <Gift className="w-2.5 h-2.5" />
-                              <span>Gift to Advance</span>
+                              <span>Gift for Tag</span>
                             </button>
                           </div>
                         </div>
@@ -2851,6 +3023,9 @@ export function VoiceRoomView({
                             }
                             if (!ownerSideSeatLocked) {
                               claimSeat(10);
+                              if (!micActive) {
+                                showNotice('Joined Owner Side Seat — tap Mic below to talk!');
+                              }
                             } else {
                               showNotice('Owner side seat is locked.');
                             }
@@ -3381,7 +3556,7 @@ export function VoiceRoomView({
                   claimSeat(0);
                   startMic();
                 } else {
-                  const freeIdx = Array.from({ length: 8 }).findIndex(
+                  const freeIdx = Array.from({ length: 9 }).findIndex(
                     (_, i) =>
                       !mergedSeats.some((s) => s.seatIndex === i + 1) &&
                       !roomState.lockedSeats.includes(i + 1),
@@ -3390,7 +3565,7 @@ export function VoiceRoomView({
                     claimSeat(freeIdx + 1);
                     startMic();
                   } else {
-                    showNotice('All 8 seats are currently full or locked.');
+                    showNotice('All stage seats are currently full or locked.');
                   }
                 }
               } else {
@@ -6108,10 +6283,24 @@ export function VoiceRoomView({
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                handleAuctionAction({
+                  action: 'set_subject',
+                  slot: auctionSubjectPicker,
+                  targetUid: user.uid,
+                  targetName: user.displayName,
+                  targetPhoto: customAvatarUrl || user.photoURL,
+                });
+                setAuctionSubjectPicker(null);
+              }}
+              className="w-full min-h-[38px] rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#EC4899] text-xs font-bold text-white cursor-pointer"
+            >
+              Sit Myself on This Seat
+            </button>
             <div className="space-y-1.5 max-h-56 overflow-y-auto">
-              {Array.from(
-                new Map(roomState.participants.map((p) => [p.userId, p])).values(),
-              ).map((member) => (
+              {mergedParticipants.map((member) => (
                 <button
                   key={member.userId}
                   type="button"
@@ -6250,12 +6439,24 @@ export function VoiceRoomView({
           }}
           onFlirt={(member) => {
             const text = `👋 Hey @${member.displayName}! Say hi!`;
-            postRoomMessage(room.roomId, user, text, 'chat', myFamilyBadge)
-              .then((saved) => {
-                appendUniqueMessage(saved);
-                broadcastChat(saved);
-              })
-              .catch(() => {});
+            const flirtId = createRoomMessageId();
+            const optimisticFlirt: RoomMessage = {
+              id: flirtId,
+              senderUid: user.uid,
+              senderName: user.displayName,
+              senderFamilyTag: myFamilyBadge?.tag,
+              senderFamilyLevel: myFamilyBadge?.level,
+              senderWeeklyTag: myFamilyBadge?.weeklyTag,
+              senderVipLevel: myFamilyBadge?.vipLevel,
+              text,
+              kind: 'chat',
+              createdAt: Date.now(),
+            };
+            appendUniqueMessage(optimisticFlirt);
+            broadcastChat(optimisticFlirt);
+            void postRoomMessage(room.roomId, user, text, 'chat', myFamilyBadge, flirtId).catch(
+              () => {},
+            );
             showNotice(`Sent a friendly flirt to ${member.displayName}!`);
           }}
           onToast={showNotice}
