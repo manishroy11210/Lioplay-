@@ -218,6 +218,9 @@ function parsePublicProfileDoc(id: string, data: Record<string, unknown>): Publi
     celebrityDates: Array.isArray(data.celebrityDates)
       ? data.celebrityDates.filter((d): d is string => typeof d === 'string')
       : undefined,
+    vipCelebrityDates: Array.isArray(data.vipCelebrityDates)
+      ? data.vipCelebrityDates.filter((d): d is string => typeof d === 'string')
+      : undefined,
     giftsSentCount: Number(data.giftsSentCount || 0),
     giftsReceivedCount: Number(data.giftsReceivedCount || 0),
     bio: typeof data.bio === 'string' ? data.bio : '',
@@ -229,6 +232,11 @@ function parsePublicProfileDoc(id: string, data: Record<string, unknown>): Publi
       typeof data.familyWeeklyTag === 'string' && data.familyWeeklyTag ? data.familyWeeklyTag : undefined,
     vipActive: Boolean(data.vipActive),
     vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    vipGrowth: typeof data.vipGrowth === 'number' ? Math.max(0, data.vipGrowth) : 0,
+    vipGrowthDateKey: typeof data.vipGrowthDateKey === 'string' ? data.vipGrowthDateKey : undefined,
+    dailyVipGrowth: typeof data.dailyVipGrowth === 'number' ? Math.max(0, data.dailyVipGrowth) : 0,
+    yesterdayVipGrowth:
+      typeof data.yesterdayVipGrowth === 'number' ? Math.max(0, data.yesterdayVipGrowth) : 0,
   };
 }
 

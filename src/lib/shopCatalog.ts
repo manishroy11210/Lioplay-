@@ -1,3 +1,5 @@
+import { buildDailyVipGrowthRollover } from './dateKeys';
+
 export type ShopCategory = 'relationship' | 'decorations' | 'voiceroom' | 'items' | 'currency';
 
 export interface ShopItem {
@@ -491,6 +493,9 @@ export interface UserExtras {
   vipActive: boolean;
   vipExpiresAt: number | null;
   vipGrowth: number;
+  vipGrowthDateKey?: string;
+  dailyVipGrowth?: number;
+  yesterdayVipGrowth?: number;
   vipSpendRemainder: number;
   language: 'English' | 'Hinglish';
   soundEnabled: boolean;
@@ -513,6 +518,9 @@ const DEFAULT_EXTRAS: UserExtras = {
   vipActive: false,
   vipExpiresAt: null,
   vipGrowth: 0,
+  vipGrowthDateKey: undefined,
+  dailyVipGrowth: 0,
+  yesterdayVipGrowth: 0,
   vipSpendRemainder: 0,
   language: 'English',
   soundEnabled: true,
@@ -539,7 +547,10 @@ export function loadUserExtras(uid: string): UserExtras {
       inventoryItems: Array.isArray(parsed.inventoryItems) ? parsed.inventoryItems : [],
       vipActive: Boolean(parsed.vipActive && (!parsed.vipExpiresAt || parsed.vipExpiresAt > Date.now())),
       vipExpiresAt: parsed.vipExpiresAt ?? null,
-      vipGrowth: Number(parsed.vipGrowth || 0),
+      vipGrowth: Math.max(0, Number(parsed.vipGrowth || 0)),
+      vipGrowthDateKey: typeof parsed.vipGrowthDateKey === 'string' ? parsed.vipGrowthDateKey : undefined,
+      dailyVipGrowth: Math.max(0, Number(parsed.dailyVipGrowth || 0)),
+      yesterdayVipGrowth: Math.max(0, Number(parsed.yesterdayVipGrowth || 0)),
       vipSpendRemainder: Math.max(0, Math.floor(Number(parsed.vipSpendRemainder || 0))),
       language: parsed.language === 'Hinglish' ? 'Hinglish' : 'English',
       soundEnabled: parsed.soundEnabled !== false,
@@ -549,6 +560,24 @@ export function loadUserExtras(uid: string): UserExtras {
   } catch {
     return DEFAULT_EXTRAS;
   }
+}
+
+export function addVipGrowthToExtras(
+  prev: UserExtras,
+  growthDelta: number,
+  nextRemainder?: number,
+): UserExtras {
+  const safeDelta = Math.max(0, Math.floor(growthDelta));
+  const rollover = buildDailyVipGrowthRollover(prev, safeDelta);
+  return {
+    ...prev,
+    vipGrowth: Math.max(0, Number(prev.vipGrowth || 0)) + safeDelta,
+    vipGrowthDateKey: rollover.vipGrowthDateKey,
+    dailyVipGrowth: rollover.dailyVipGrowth,
+    yesterdayVipGrowth: rollover.yesterdayVipGrowth,
+    vipSpendRemainder:
+      typeof nextRemainder === 'number' ? nextRemainder : prev.vipSpendRemainder,
+  };
 }
 
 export function saveUserExtras(uid: string, extras: UserExtras): void {

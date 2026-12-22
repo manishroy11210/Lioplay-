@@ -1226,6 +1226,7 @@ async function startServer() {
         if (room.hostUid) {
           const isRoomOwner = sender.userId === room.hostUid;
           if (!isRoomOwner && seatIndex === 0) return;
+          if (isRoomOwner && seatIndex !== 0) return;
         }
         if (room.lockedSeats.has(seatIndex)) return;
         const alreadyOccupied = room.seats.find((s) => s.seatIndex === seatIndex && s.userId !== sender.userId);

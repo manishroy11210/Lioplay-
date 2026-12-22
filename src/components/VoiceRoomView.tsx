@@ -94,6 +94,8 @@ import {
 import { playGiftChime, playLuxuryGiftSound } from '../lib/sound';
 import chestBlueOpenImg from '../assets/images/chest_blue_open_1797841360029.jpg';
 import {
+  getEffectiveYesterdayCharm,
+  getEffectiveYesterdayVipGrowth,
   getWeeklyActivenessTier,
   parseRoomGiftMessage,
 } from '../lib/dateKeys';
@@ -295,9 +297,19 @@ export function VoiceRoomView({
 
   const celebrityUidSet = useMemo(() => {
     const top = [...leaderboard]
+      .filter((p) => (p.charmPoints || 0) > 0)
       .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0))
       .slice(0, 12);
-    return new Set(top.map((p) => p.uid));
+    const set = new Set(top.map((p) => p.uid));
+    const yTopCharm = [...leaderboard]
+      .filter((p) => getEffectiveYesterdayCharm(p) > 0)
+      .sort((a, b) => getEffectiveYesterdayCharm(b) - getEffectiveYesterdayCharm(a))[0];
+    if (yTopCharm) set.add(yTopCharm.uid);
+    const yTopVip = [...leaderboard]
+      .filter((p) => getEffectiveYesterdayVipGrowth(p) > 0)
+      .sort((a, b) => getEffectiveYesterdayVipGrowth(b) - getEffectiveYesterdayVipGrowth(a))[0];
+    if (yTopVip) set.add(yTopVip.uid);
+    return set;
   }, [leaderboard]);
 
   const myFamilyBadge = useMemo(() => {
@@ -2120,7 +2132,7 @@ export function VoiceRoomView({
                 });
                 return;
               }
-              if (isLocked && (isHost || isRoomAdmin)) {
+              if (isHost || (isLocked && isRoomAdmin)) {
                 setSelectedSeatIndex(seatNumber);
                 setLiftUpPickerOpen(false);
                 return;
@@ -4927,7 +4939,7 @@ export function VoiceRoomView({
                     Lift Up
                   </button>
 
-                  {!selectedSeatOccupant && !selectedSeatLocked && (
+                  {!isHost && !selectedSeatOccupant && !selectedSeatLocked && (
                     <button
                       type="button"
                       onClick={() => {

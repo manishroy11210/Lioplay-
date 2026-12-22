@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Crown,
   Gift,
   Pin,
   Radio,
@@ -21,6 +22,7 @@ import {
 import {
   adminAdjustPlayer,
   adminDeleteFamily,
+  adminRemoveAllRoomsAndResetCharm,
   adminUpdateFamily,
   adminUpdateRoom,
   fetchAllAdmins,
@@ -82,6 +84,9 @@ export function AdminPanel({
   const [levelInput, setLevelInput] = useState('');
   const [giftsSentInput, setGiftsSentInput] = useState('');
   const [giftsReceivedInput, setGiftsReceivedInput] = useState('');
+  const [vipActiveInput, setVipActiveInput] = useState(false);
+  const [vipLevelInput, setVipLevelInput] = useState('1');
+  const [vipDaysInput, setVipDaysInput] = useState('30');
   const [reasonInput, setReasonInput] = useState('Admin reward bonus');
 
   // Room Ranking / Charm Edit Modal
@@ -164,7 +169,7 @@ export function AdminPanel({
     [rooms],
   );
 
-  const openAdjustModal = (p: UserAccount) => {
+  const openAdjustModal = (p: UserAccount & { vipActive?: boolean; vipLevel?: number }) => {
     setAdjustTarget(p);
     setAdjustMode('delta');
     setCoinInput('500');
@@ -172,6 +177,9 @@ export function AdminPanel({
     setLevelInput('');
     setGiftsSentInput(String(p.giftsSentCount ?? 0));
     setGiftsReceivedInput(String(p.giftsReceivedCount ?? 0));
+    setVipActiveInput(Boolean(p.vipActive));
+    setVipLevelInput(String(p.vipLevel || 1));
+    setVipDaysInput('30');
     setReasonInput('Owner control adjustment');
   };
 
@@ -230,6 +238,9 @@ export function AdminPanel({
         exactCharmLevel: parsedLevel,
         exactGiftsSent: parsedSent,
         exactGiftsReceived: parsedRecv,
+        vipActive: vipActiveInput,
+        vipLevel: Math.max(1, Math.min(12, Math.floor(Number(vipLevelInput) || 1))),
+        vipDays: Number(vipDaysInput) || 0,
         reason: reasonInput.trim() || 'Admin adjustment',
       });
       setPlayers((prev) =>
@@ -242,12 +253,14 @@ export function AdminPanel({
                 charmLevel: res.newLevel,
                 giftsSentCount: res.newGiftsSent,
                 giftsReceivedCount: res.newGiftsReceived,
+                vipActive: res.vipActive,
+                vipLevel: res.vipLevel,
               }
             : p,
         ),
       );
       setAdjustTarget(null);
-      flash(`Updated ${adjustTarget.displayName}'s Coins, Charm & Rank stats!`);
+      flash(`Updated ${adjustTarget.displayName}'s stats & VIP status!`);
       onDataChanged();
     } catch {
       setError('Could not adjust player stats.');
@@ -331,6 +344,21 @@ export function AdminPanel({
       onDataChanged();
     } catch {
       setError('Could not delete family.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResetAllRoomsAndCharm = async () => {
+    if (!window.confirm('Kya aap sabhi users ke rooms close aur sabhi users ka charm, points 0 karna chahte hain?')) return;
+    setBusyId('reset_all');
+    try {
+      const res = await adminRemoveAllRoomsAndResetCharm();
+      flash(`Success! Closed ${res.roomsClosed} rooms & reset charm/points for ${res.profilesReset} users.`);
+      loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset rooms and charm.');
     } finally {
       setBusyId(null);
     }
@@ -805,43 +833,66 @@ export function AdminPanel({
 
       {/* LIVE SYNC & AUTO UPDATE SECTION */}
       {section === 'system' && (
-        <section className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4">
-          <div className="space-y-1">
-            <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
-              <Rocket className="w-4 h-4 text-[#F5B731]" />
-              Push Live Update to Other Phones
-            </h2>
-            <p className="text-xs text-[#A9A4B2] leading-relaxed">
-              Coins, Rankings aur Points real-time me sabhi phones par bina reload ke update hote hain. Agar koi purana phone ya version hold kar raha ho, toh neeche button dabakar turant sabhi connected phones ko auto-refresh/update signal bhej sakte hain.
-            </p>
+        <section className="space-y-6">
+          <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4 border border-[#F45B69]/35">
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-[#F45B69] flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-[#F45B69]" />
+                Remove All Rooms &amp; Reset All Charm to 0
+              </h2>
+              <p className="text-xs text-[#A9A4B2] leading-relaxed">
+                Sabhi users ke rooms close kar do aur sabhi users ka charm, daily/yesterday charm, aur VIP growth points 0 kar do (aapka aur sabka).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetAllRoomsAndCharm}
+              disabled={busyId === 'reset_all'}
+              className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-[#F45B69] to-[#DC2626] text-white text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
+            >
+              <Trash2 className="w-4 h-4" />
+              {busyId === 'reset_all' ? 'Resetting All...' : '🗑️ Remove All Rooms & Reset All Charm to 0'}
+            </button>
           </div>
 
-          <form onSubmit={handlePushLiveUpdate} className="space-y-3 max-w-lg">
+          <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4">
             <div className="space-y-1">
-              <label className="text-xs text-[#C9C3D1]" htmlFor="live-announce">
-                Optional Live Notice (Sabhi users ko dikhega)
-              </label>
-              <input
-                id="live-announce"
-                value={announcementInput}
-                onChange={(e) => setAnnouncementInput(e.target.value)}
-                maxLength={240}
-                placeholder="e.g., New Lio Play update live hai!"
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#140E12] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-              />
+              <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
+                <Rocket className="w-4 h-4 text-[#F5B731]" />
+                Push Live Update to Other Phones
+              </h2>
+              <p className="text-xs text-[#A9A4B2] leading-relaxed">
+                Coins, Rankings aur Points real-time me sabhi phones par bina reload ke update hote hain. Agar koi purana phone ya version hold kar raha ho, toh neeche button dabakar turant sabhi connected phones ko auto-refresh/update signal bhej sakte hain.
+              </p>
             </div>
 
-            <button
-              type="submit"
-              disabled={busyId === 'push_update'}
-              className="min-h-[44px] px-5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <Rocket className="w-4 h-4" />
-              {busyId === 'push_update'
-                ? 'Syncing...'
-                : 'Push Live Update to All Phones'}
-            </button>
-          </form>
+            <form onSubmit={handlePushLiveUpdate} className="space-y-3 max-w-lg">
+              <div className="space-y-1">
+                <label className="text-xs text-[#C9C3D1]" htmlFor="live-announce">
+                  Optional Live Notice (Sabhi users ko dikhega)
+                </label>
+                <input
+                  id="live-announce"
+                  value={announcementInput}
+                  onChange={(e) => setAnnouncementInput(e.target.value)}
+                  maxLength={240}
+                  placeholder="e.g., New Lio Play update live hai!"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#140E12] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busyId === 'push_update'}
+                className="min-h-[44px] px-5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Rocket className="w-4 h-4" />
+                {busyId === 'push_update'
+                  ? 'Syncing...'
+                  : 'Push Live Update to All Phones'}
+              </button>
+            </form>
+          </div>
         </section>
       )}
 
@@ -1124,6 +1175,82 @@ export function AdminPanel({
                   className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
                 />
               </div>
+            </div>
+
+            {/* VIP Status & Level Control Section */}
+            <div className="rounded-2xl bg-[#1C1218] border border-[#F5B731]/30 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#F5B731] flex items-center gap-1.5">
+                  <Crown className="w-4 h-4 text-[#F5B731]" />
+                  VIP Status &amp; Level Control
+                </span>
+                <label className="relative inline-flex items-center cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={vipActiveInput}
+                    onChange={(e) => setVipActiveInput(e.target.checked)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-9 h-5 bg-[#33252E] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#F5B731]"></div>
+                  <span className="ml-2 text-xs font-bold text-[#F7F5F0]">
+                    {vipActiveInput ? 'VIP Active' : 'No VIP'}
+                  </span>
+                </label>
+              </div>
+
+              {vipActiveInput && (
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-lvl">
+                      VIP Level (1 - 12)
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setVipLevelInput(String(Math.max(1, Number(vipLevelInput || 1) - 1)))}
+                        className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
+                      >
+                        -
+                      </button>
+                      <input
+                        id="adj-vip-lvl"
+                        type="number"
+                        min={1}
+                        max={12}
+                        value={vipLevelInput}
+                        onChange={(e) => setVipLevelInput(e.target.value)}
+                        className="w-full h-10 text-center rounded-xl bg-[#140E12] text-sm font-bold text-[#F5B731] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setVipLevelInput(String(Math.min(12, Number(vipLevelInput || 1) + 1)))}
+                        className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-days">
+                      Duration (Days / Lifetime)
+                    </label>
+                    <select
+                      id="adj-vip-days"
+                      value={vipDaysInput}
+                      onChange={(e) => setVipDaysInput(e.target.value)}
+                      className="w-full h-10 px-3 rounded-xl bg-[#140E12] text-xs font-bold text-[#F7F5F0] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                    >
+                      <option value="0">♾️ Lifetime / Permanent</option>
+                      <option value="7">7 Days</option>
+                      <option value="15">15 Days</option>
+                      <option value="30">30 Days (1 Month)</option>
+                      <option value="90">90 Days (3 Months)</option>
+                      <option value="365">365 Days (1 Year)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-1">

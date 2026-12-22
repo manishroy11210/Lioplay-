@@ -150,6 +150,7 @@ export function RoomMemberProfileModal({
   remoteFamilies = [],
   leaderboard = [],
   publicProfile,
+  isCelebrity = false,
   isOwner = false,
   liveRoom,
   initialFullView = false,
@@ -595,6 +596,12 @@ export function RoomMemberProfileModal({
                       <CharmLevelPill charmPoints={charmPoints} size="xs" />
                       {resolvedProfile?.vipActive && (resolvedProfile?.vipLevel || 0) >= 1 && (
                         <VipBadge level={resolvedProfile.vipLevel!} size="sm" />
+                      )}
+                      {isCelebrity && (
+                        <span className="inline-flex items-center gap-1 h-[22px] px-2 rounded-md bg-gradient-to-r from-[#FDE68A] via-[#F59E0B] to-[#D97706] text-[#3B1E02] text-[10.5px] font-extrabold shadow-xs">
+                          <Crown className="w-3 h-3" />
+                          <span>Celebrity</span>
+                        </span>
                       )}
                       {inFamily && (
                         <FamilyTagBadge

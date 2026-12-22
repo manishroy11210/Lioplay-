@@ -73,6 +73,10 @@ export interface PublicProfile {
   familyRole?: string;
   vipActive?: boolean;
   vipLevel?: number;
+  vipGrowth?: number;
+  vipGrowthDateKey?: string;
+  dailyVipGrowth?: number;
+  yesterdayVipGrowth?: number;
   gender?: string;
   region?: string;
   partnerName?: string;
@@ -83,6 +87,7 @@ export interface PublicProfile {
   giftWallSummary?: string;
   guardsSummary?: string;
   celebrityDates?: string[];
+  vipCelebrityDates?: string[];
   banned?: boolean;
   updatedAt?: number;
 }

@@ -75,6 +75,70 @@ export function getEffectiveYesterdayCharm(profile: {
   return 0;
 }
 
+export function getEffectiveDailyVipGrowth(profile: {
+  vipGrowthDateKey?: string;
+  dailyVipGrowth?: number;
+}): number {
+  const today = getTodayDateKey();
+  if (profile.vipGrowthDateKey === today) {
+    return Math.max(0, Number(profile.dailyVipGrowth || 0));
+  }
+  return 0;
+}
+
+export function getEffectiveYesterdayVipGrowth(profile: {
+  vipGrowthDateKey?: string;
+  dailyVipGrowth?: number;
+  yesterdayVipGrowth?: number;
+}): number {
+  const today = getTodayDateKey();
+  const yesterday = getYesterdayDateKey();
+  if (profile.vipGrowthDateKey === today) {
+    return Math.max(0, Number(profile.yesterdayVipGrowth || 0));
+  }
+  if (profile.vipGrowthDateKey === yesterday) {
+    return Math.max(0, Number(profile.dailyVipGrowth || 0));
+  }
+  return 0;
+}
+
+export function buildDailyVipGrowthRollover(
+  source: {
+    vipGrowthDateKey?: string;
+    dailyVipGrowth?: number;
+    yesterdayVipGrowth?: number;
+  },
+  growthDelta: number,
+): {
+  vipGrowthDateKey: string;
+  dailyVipGrowth: number;
+  yesterdayVipGrowth: number;
+} {
+  const today = getTodayDateKey();
+  const yesterday = getYesterdayDateKey();
+  const prevDate = source.vipGrowthDateKey || '';
+  const prevDaily = Math.max(0, Number(source.dailyVipGrowth || 0));
+  const prevYest = Math.max(0, Number(source.yesterdayVipGrowth || 0));
+  const delta = Math.max(0, Math.floor(growthDelta));
+
+  let nextDaily = delta;
+  let nextYest = 0;
+
+  if (prevDate === today) {
+    nextDaily = prevDaily + delta;
+    nextYest = prevYest;
+  } else if (prevDate === yesterday) {
+    nextDaily = delta;
+    nextYest = prevDaily;
+  }
+
+  return {
+    vipGrowthDateKey: today,
+    dailyVipGrowth: Math.min(1000000000, nextDaily),
+    yesterdayVipGrowth: Math.min(1000000000, nextYest),
+  };
+}
+
 export interface WeeklyTierInfo {
   id: 'starter' | 'active' | 'elite' | 'royal' | 'mythic';
   label: string;

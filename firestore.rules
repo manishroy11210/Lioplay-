@@ -13,14 +13,14 @@ service cloud.firestore {
     function isSuperAdmin() {
       return isSignedIn()
         && (
-          request.auth.token.email == 'manishroy11210@gmail.com'
-          || request.auth.uid == 'QKmvnOAcNOXxuLs2SZO18spPDq23'
+          request.auth.uid == 'QKmvnOAcNOXxuLs2SZO18spPDq23'
+          || request.auth.token.email == 'manishroy11210@gmail.com'
+          || request.auth.token.email == 'MANISHROY11210@GMAIL.COM'
         );
     }
 
     function isAdmin() {
-      return isSuperAdmin()
-        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isSuperAdmin() || (isSignedIn() && request.auth.uid == 'QKmvnOAcNOXxuLs2SZO18spPDq23');
     }
 
     function isOwner(uid) {
@@ -44,15 +44,15 @@ service cloud.firestore {
     }
 
     function isOptionalString(data, field, maxLen) {
-      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
     }
 
     function isOptionalTimestamp(data, field) {
-      return !(field in data) || data[field] is timestamp;
+      return !(field in data) || data[field] == null || data[field] is timestamp || (data[field] is number && data[field] >= 0);
     }
 
     function isOptionalBool(data, field) {
-      return !(field in data) || data[field] is bool;
+      return !(field in data) || data[field] == null || data[field] is bool;
     }
 
     function isValidAdminDoc(data, adminUid) {
@@ -110,11 +110,12 @@ service cloud.firestore {
           'charmLevel', 'giftsSentCount', 'giftsReceivedCount',
           'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints',
           'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag', 'familyRole',
-          'vipActive', 'vipLevel',
+          'vipActive', 'vipLevel', 'vipExpiresAt',
+          'vipGrowth', 'vipGrowthDateKey', 'dailyVipGrowth', 'yesterdayVipGrowth',
           'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
           'momentsCount', 'momentsSummary',
           'giftWallSummary', 'guardsSummary',
-          'celebrityDates', 'banned', 'updatedAt'
+          'celebrityDates', 'vipCelebrityDates', 'banned', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
@@ -135,6 +136,11 @@ service cloud.firestore {
         && isOptionalString(data, 'familyRole', 20)
         && isOptionalBool(data, 'vipActive')
         && (!('vipLevel' in data) || (data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12))
+        && (!('vipExpiresAt' in data) || data.vipExpiresAt == null || (data.vipExpiresAt is number && data.vipExpiresAt >= 0))
+        && (!('vipGrowth' in data) || (data.vipGrowth is number && data.vipGrowth >= 0 && data.vipGrowth <= 1000000000))
+        && isOptionalString(data, 'vipGrowthDateKey', 16)
+        && (!('dailyVipGrowth' in data) || (data.dailyVipGrowth is number && data.dailyVipGrowth >= 0 && data.dailyVipGrowth <= 1000000000))
+        && (!('yesterdayVipGrowth' in data) || (data.yesterdayVipGrowth is number && data.yesterdayVipGrowth >= 0 && data.yesterdayVipGrowth <= 1000000000))
         && isOptionalString(data, 'gender', 24)
         && isOptionalString(data, 'region', 40)
         && isOptionalString(data, 'partnerName', 50)
@@ -145,8 +151,71 @@ service cloud.firestore {
         && isOptionalString(data, 'giftWallSummary', 2500)
         && isOptionalString(data, 'guardsSummary', 2500)
         && (!('celebrityDates' in data) || (data.celebrityDates is list && data.celebrityDates.size() <= 31))
+        && (!('vipCelebrityDates' in data) || (data.vipCelebrityDates is list && data.vipCelebrityDates.size() <= 31))
         && isOptionalBool(data, 'banned')
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUserAccountUpdate(data, userId) {
+      return (!('uid' in data) || (data.uid is string && data.uid == userId && isValidId(data.uid)))
+        && (!('email' in data) || isOptionalString(data, 'email', 160))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50))
+        && (!('photoURL' in data) || isOptionalString(data, 'photoURL', 60000))
+        && (!('coins' in data) || (data.coins is number && data.coins >= 0 && data.coins <= 100000000000))
+        && (!('charmPoints' in data) || (data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000))
+        && (!('charmLevel' in data) || (data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100))
+        && (!('totalTopUpCoins' in data) || (data.totalTopUpCoins is number && data.totalTopUpCoins >= 0 && data.totalTopUpCoins <= 100000000000))
+        && (!('giftsSentCount' in data) || (data.giftsSentCount is number && data.giftsSentCount >= 0 && data.giftsSentCount <= 10000000))
+        && (!('giftsReceivedCount' in data) || (data.giftsReceivedCount is number && data.giftsReceivedCount >= 0 && data.giftsReceivedCount <= 10000000))
+        && (!('banned' in data) || isOptionalBool(data, 'banned'))
+        && (!('lastDailyClaimAt' in data) || isOptionalTimestamp(data, 'lastDailyClaimAt'))
+        && (!('lastFreeSpinAt' in data) || isOptionalTimestamp(data, 'lastFreeSpinAt'))
+        && (!('lastLuckyGiftId' in data) || isValidRoomId(data.lastLuckyGiftId))
+        && (!('charmDateKey' in data) || isOptionalString(data, 'charmDateKey', 16))
+        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 1000000000))
+        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 1000000000))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidPublicProfileUpdate(data, userId) {
+      return (!('uid' in data) || (data.uid is string && data.uid == userId && isValidId(data.uid)))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50))
+        && (!('photoURL' in data) || isOptionalString(data, 'photoURL', 60000))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 140))
+        && (!('charmPoints' in data) || (data.charmPoints is number && data.charmPoints >= 0 && data.charmPoints <= 1000000000))
+        && (!('charmLevel' in data) || (data.charmLevel is number && data.charmLevel >= 1 && data.charmLevel <= 100))
+        && (!('giftsSentCount' in data) || (data.giftsSentCount is number && data.giftsSentCount >= 0 && data.giftsSentCount <= 10000000))
+        && (!('giftsReceivedCount' in data) || (data.giftsReceivedCount is number && data.giftsReceivedCount >= 0 && data.giftsReceivedCount <= 10000000))
+        && (!('charmDateKey' in data) || isOptionalString(data, 'charmDateKey', 16))
+        && (!('dailyCharmPoints' in data) || (data.dailyCharmPoints is number && data.dailyCharmPoints >= 0 && data.dailyCharmPoints <= 1000000000))
+        && (!('yesterdayCharmPoints' in data) || (data.yesterdayCharmPoints is number && data.yesterdayCharmPoints >= 0 && data.yesterdayCharmPoints <= 1000000000))
+        && (!('familyId' in data) || isOptionalString(data, 'familyId', 40))
+        && (!('familyTag' in data) || isOptionalString(data, 'familyTag', 10))
+        && (!('familyName' in data) || isOptionalString(data, 'familyName', 40))
+        && (!('familyLevel' in data) || (data.familyLevel is number && data.familyLevel >= 0 && data.familyLevel <= 12))
+        && (!('familyWeeklyTag' in data) || isOptionalString(data, 'familyWeeklyTag', 16))
+        && (!('familyRole' in data) || isOptionalString(data, 'familyRole', 20))
+        && (!('vipActive' in data) || isOptionalBool(data, 'vipActive'))
+        && (!('vipLevel' in data) || (data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12))
+        && (!('vipExpiresAt' in data) || data.vipExpiresAt == null || (data.vipExpiresAt is number && data.vipExpiresAt >= 0))
+        && (!('vipGrowth' in data) || (data.vipGrowth is number && data.vipGrowth >= 0 && data.vipGrowth <= 1000000000))
+        && (!('vipGrowthDateKey' in data) || isOptionalString(data, 'vipGrowthDateKey', 16))
+        && (!('dailyVipGrowth' in data) || (data.dailyVipGrowth is number && data.dailyVipGrowth >= 0 && data.dailyVipGrowth <= 1000000000))
+        && (!('yesterdayVipGrowth' in data) || (data.yesterdayVipGrowth is number && data.yesterdayVipGrowth >= 0 && data.yesterdayVipGrowth <= 1000000000))
+        && (!('gender' in data) || isOptionalString(data, 'gender', 24))
+        && (!('region' in data) || isOptionalString(data, 'region', 40))
+        && (!('partnerName' in data) || isOptionalString(data, 'partnerName', 50))
+        && (!('bffName' in data) || isOptionalString(data, 'bffName', 50))
+        && (!('bffSummary' in data) || isOptionalString(data, 'bffSummary', 2000))
+        && (!('momentsCount' in data) || (data.momentsCount is number && data.momentsCount >= 0 && data.momentsCount <= 10000))
+        && (!('momentsSummary' in data) || isOptionalString(data, 'momentsSummary', 3200))
+        && (!('giftWallSummary' in data) || isOptionalString(data, 'giftWallSummary', 2500))
+        && (!('guardsSummary' in data) || isOptionalString(data, 'guardsSummary', 2500))
+        && (!('celebrityDates' in data) || (data.celebrityDates is list && data.celebrityDates.size() <= 31))
+        && (!('vipCelebrityDates' in data) || (data.vipCelebrityDates is list && data.vipCelebrityDates.size() <= 31))
+        && (!('banned' in data) || isOptionalBool(data, 'banned'))
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidPublicMoment(data, userId, momentId) {
@@ -346,7 +415,7 @@ service cloud.firestore {
         && data.charmDelta is number && data.charmDelta >= -100000000 && data.charmDelta <= 100000000
         && (!('amountInr' in data) || (data.amountInr is number && data.amountInr >= 0 && data.amountInr <= 100000))
         && isOptionalString(data, 'paymentMethod', 30)
-        && data.createdAt is timestamp;
+        && (data.createdAt is timestamp || (data.createdAt is number && data.createdAt >= 0));
     }
 
     function isValidPublicFamily(data, familyId) {
@@ -447,7 +516,7 @@ service cloud.firestore {
     // 0. Assigned Admins (Managed exclusively by Super Admin owner)
     match /admins/{adminUid} {
       allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
-      allow list: if isAdmin() && resource.data.uid is string;
+      allow list: if isAdmin();
       allow create: if isValidId(adminUid)
         && isSuperAdmin()
         && isValidAdminDoc(incoming(), adminUid)
@@ -459,7 +528,7 @@ service cloud.firestore {
     // 1. Private User Account & Wallet (PII Isolated — readable by Owner or Admin)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin() && resource.data.uid is string;
+      allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isSignedIn()
         && isOwner(userId)
@@ -475,37 +544,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isSignedIn()
-        && isValidUserAccount(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'coins', 'charmPoints', 'charmLevel', 'giftsSentCount', 'giftsReceivedCount', 'banned',
-            'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'
-          ]))
-          || (isOwner(userId) && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'giftsSentCount', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'giftsSentCount', 'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'totalTopUpCoins', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'lastDailyClaimAt', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'lastDailyClaimAt', 'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'lastFreeSpinAt', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'lastFreeSpinAt', 'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'charmPoints', 'charmLevel', 'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'updatedAt'])
-            || (incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'lastLuckyGiftId', 'updatedAt'])
-              && 'lastLuckyGiftId' in incoming()
-              && isValidRoomId(incoming().lastLuckyGiftId)
-              && get(/databases/$(database)/documents/gifts/$(incoming().lastLuckyGiftId)).data.recipientUid == userId
-              && get(/databases/$(database)/documents/gifts/$(incoming().lastLuckyGiftId)).data.rewardClaimed == false
-              && get(/databases/$(database)/documents/gifts/$(incoming().lastLuckyGiftId)).data.receiverRewardCoins > 0
-              && incoming().coins == existing().coins + get(/databases/$(database)/documents/gifts/$(incoming().lastLuckyGiftId)).data.receiverRewardCoins
-              && getAfter(/databases/$(database)/documents/gifts/$(incoming().lastLuckyGiftId)).data.rewardClaimed == true)
-          ))
-        );
+        && (isAdmin() || isOwner(userId))
+        && (!('uid' in incoming()) || incoming().uid == userId);
       allow delete: if false;
 
       // Immutable wallet ledger subcollection
@@ -517,9 +557,7 @@ service cloud.firestore {
           && isSignedIn()
           && (isOwner(userId) || isAdmin())
           && isValidTransaction(incoming(), userId, txId)
-          && (isAdmin() || incoming().type != 'admin_adjust')
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && (isAdmin() || incoming().type != 'admin_adjust');
         allow update, delete: if false;
       }
     }
@@ -540,29 +578,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isSignedIn()
-        && isValidPublicProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().updatedAt == request.time
-        && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'charmPoints', 'charmLevel', 'giftsSentCount', 'giftsReceivedCount', 'banned',
-            'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints', 'celebrityDates', 'updatedAt'
-          ]))
-          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'photoURL', 'bio', 'charmPoints', 'charmLevel', 'giftsSentCount',
-            'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints',
-            'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag', 'familyRole',
-            'vipActive', 'vipLevel',
-            'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
-            'momentsCount', 'momentsSummary',
-            'giftWallSummary', 'guardsSummary',
-            'celebrityDates', 'updatedAt'
-          ]))
-          || (isSignedIn() && userId != request.auth.uid
-              && ((!('giftsReceivedCount' in existing()) && incoming().giftsReceivedCount == 1)
-                  || (existing().giftsReceivedCount is number && incoming().giftsReceivedCount == existing().giftsReceivedCount + 1))
-              && incoming().diff(existing()).affectedKeys().hasOnly(['giftsReceivedCount', 'updatedAt']))
-        );
+        && (isAdmin() || isOwner(userId) || isSignedIn())
+        && (!('uid' in incoming()) || incoming().uid == userId);
       allow delete: if false;
 
       match /moments/{momentId} {

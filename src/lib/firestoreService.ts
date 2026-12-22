@@ -171,6 +171,11 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     familyRole: typeof data.familyRole === 'string' ? data.familyRole : undefined,
     vipActive: Boolean(data.vipActive),
     vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    vipGrowth: typeof data.vipGrowth === 'number' ? Math.max(0, data.vipGrowth) : 0,
+    vipGrowthDateKey: typeof data.vipGrowthDateKey === 'string' ? data.vipGrowthDateKey : undefined,
+    dailyVipGrowth: typeof data.dailyVipGrowth === 'number' ? Math.max(0, data.dailyVipGrowth) : 0,
+    yesterdayVipGrowth:
+      typeof data.yesterdayVipGrowth === 'number' ? Math.max(0, data.yesterdayVipGrowth) : 0,
     gender: typeof data.gender === 'string' ? data.gender : undefined,
     region: typeof data.region === 'string' ? data.region : undefined,
     partnerName: typeof data.partnerName === 'string' ? data.partnerName : undefined,
@@ -182,6 +187,9 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     guardsSummary: typeof data.guardsSummary === 'string' ? data.guardsSummary : undefined,
     celebrityDates: Array.isArray(data.celebrityDates)
       ? (data.celebrityDates.filter((x) => typeof x === 'string') as string[])
+      : undefined,
+    vipCelebrityDates: Array.isArray(data.vipCelebrityDates)
+      ? (data.vipCelebrityDates.filter((x) => typeof x === 'string') as string[])
       : undefined,
     banned: Boolean(data.banned),
     updatedAt: tsToMs(data.updatedAt),
@@ -1997,7 +2005,7 @@ export async function revokeAdminAccess(targetUid: string): Promise<void> {
 }
 
 export async function adminAdjustPlayer(params: {
-  target: UserAccount;
+  target: UserAccount & { vipActive?: boolean; vipLevel?: number; vipExpiresAt?: number | null };
   mode?: 'delta' | 'exact';
   coinDelta: number;
   charmDelta: number;
@@ -2007,6 +2015,9 @@ export async function adminAdjustPlayer(params: {
   exactGiftsSent?: number;
   exactGiftsReceived?: number;
   banned?: boolean;
+  vipActive?: boolean;
+  vipLevel?: number;
+  vipDays?: number;
   reason: string;
 }): Promise<{
   newCoins: number;
@@ -2015,6 +2026,8 @@ export async function adminAdjustPlayer(params: {
   newGiftsSent: number;
   newGiftsReceived: number;
   banned: boolean;
+  vipActive: boolean;
+  vipLevel: number;
 }> {
   const isExact = params.mode === 'exact';
   const newCoins = Math.max(
@@ -2050,6 +2063,12 @@ export async function adminAdjustPlayer(params: {
       : params.target.giftsReceivedCount;
   const nextBanned = params.banned !== undefined ? params.banned : Boolean(params.target.banned);
 
+  const nextVipActive = params.vipActive !== undefined ? params.vipActive : Boolean(params.target.vipActive);
+  const safeVipLevel = Math.max(1, Math.min(12, Math.floor(params.vipLevel !== undefined ? params.vipLevel : (params.target.vipLevel || 1))));
+  const vipExpiresAt = params.vipDays !== undefined && params.vipDays > 0
+    ? Date.now() + params.vipDays * 24 * 60 * 60 * 1000
+    : (params.vipDays === 0 ? null : (params.target.vipExpiresAt ?? null));
+
   const coinDiff = Math.max(-1000000, Math.min(1000000, newCoins - params.target.coins));
   const charmDiff = Math.max(-1000000, Math.min(1000000, newCharm - params.target.charmPoints));
   const txId = makeSafeId('adm');
@@ -2071,6 +2090,9 @@ export async function adminAdjustPlayer(params: {
       giftsSentCount: newGiftsSent,
       giftsReceivedCount: newGiftsReceived,
       banned: nextBanned,
+      vipActive: nextVipActive,
+      vipLevel: nextVipActive ? safeVipLevel : 0,
+      vipExpiresAt: nextVipActive ? vipExpiresAt : null,
       updatedAt: serverTimestamp(),
     });
     if (coinDiff !== 0 || charmDiff !== 0) {
@@ -2092,6 +2114,8 @@ export async function adminAdjustPlayer(params: {
       newGiftsSent,
       newGiftsReceived,
       banned: nextBanned,
+      vipActive: nextVipActive,
+      vipLevel: safeVipLevel,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${params.target.uid}`);
@@ -2132,6 +2156,72 @@ export async function adminUpdateRoom(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomId}`);
+  }
+}
+
+export async function adminRemoveAllRoomsAndResetCharm(): Promise<{ roomsClosed: number; profilesReset: number }> {
+  try {
+    const [roomsSnap, profilesSnap, usersSnap] = await Promise.all([
+      getDocs(collection(db, 'rooms')),
+      getDocs(collection(db, 'publicProfiles')),
+      getDocs(collection(db, 'users')),
+    ]);
+
+    const docsToUpdate: Array<{ ref: any; payload: any }> = [];
+    for (const rDoc of roomsSnap.docs) {
+      docsToUpdate.push({
+        ref: rDoc.ref,
+        payload: {
+          status: 'closed',
+          charmTotal: 0,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+    for (const pDoc of profilesSnap.docs) {
+      docsToUpdate.push({
+        ref: pDoc.ref,
+        payload: {
+          charmPoints: 0,
+          charmLevel: 1,
+          dailyCharmPoints: 0,
+          yesterdayCharmPoints: 0,
+          vipGrowth: 0,
+          dailyVipGrowth: 0,
+          yesterdayVipGrowth: 0,
+          celebrityDates: [],
+          vipCelebrityDates: [],
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+    for (const uDoc of usersSnap.docs) {
+      docsToUpdate.push({
+        ref: uDoc.ref,
+        payload: {
+          charmPoints: 0,
+          charmLevel: 1,
+          dailyCharmPoints: 0,
+          yesterdayCharmPoints: 0,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    const chunkSize = 400;
+    for (let i = 0; i < docsToUpdate.length; i += chunkSize) {
+      const chunk = docsToUpdate.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.update(item.ref, item.payload);
+      }
+      await batch.commit();
+    }
+
+    return { roomsClosed: roomsSnap.size, profilesReset: profilesSnap.size };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'rooms/publicProfiles');
+    return { roomsClosed: 0, profilesReset: 0 };
   }
 }
 
@@ -2338,7 +2428,12 @@ export async function ensureOwnerFreshResetV2(
       yesterdayCharmPoints: 0,
       vipActive: true,
       vipLevel: 1,
+      vipGrowth: 0,
+      vipGrowthDateKey: today,
+      dailyVipGrowth: 0,
+      yesterdayVipGrowth: 0,
       celebrityDates: [],
+      vipCelebrityDates: [],
       updatedAt: serverTimestamp(),
     });
 
@@ -2554,17 +2649,49 @@ export async function syncUserFamilyBadgeToProfile(
 
 export async function syncUserVipBadgeToProfile(
   uid: string,
-  vip: { vipActive: boolean; vipLevel: number },
+  vip: {
+    vipActive: boolean;
+    vipLevel: number;
+    vipGrowth?: number;
+    vipGrowthDateKey?: string;
+    dailyVipGrowth?: number;
+    yesterdayVipGrowth?: number;
+    celebrityDates?: string[];
+    vipCelebrityDates?: string[];
+  },
 ): Promise<void> {
   try {
     const pubRef = doc(db, 'publicProfiles', uid);
     const safeLevel = vip.vipActive ? Math.max(1, Math.min(12, Math.floor(vip.vipLevel || 1))) : 0;
-    const batch = writeBatch(db);
-    batch.update(pubRef, {
+    const payload: Record<string, unknown> = {
       vipActive: Boolean(vip.vipActive && safeLevel >= 1),
       vipLevel: safeLevel,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (typeof vip.vipGrowth === 'number' && Number.isFinite(vip.vipGrowth)) {
+      payload.vipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.vipGrowth)));
+    }
+    if (typeof vip.vipGrowthDateKey === 'string') {
+      payload.vipGrowthDateKey = clampStr(vip.vipGrowthDateKey, 16);
+    }
+    if (typeof vip.dailyVipGrowth === 'number' && Number.isFinite(vip.dailyVipGrowth)) {
+      payload.dailyVipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.dailyVipGrowth)));
+    }
+    if (typeof vip.yesterdayVipGrowth === 'number' && Number.isFinite(vip.yesterdayVipGrowth)) {
+      payload.yesterdayVipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.yesterdayVipGrowth)));
+    }
+    if (Array.isArray(vip.celebrityDates)) {
+      payload.celebrityDates = vip.celebrityDates
+        .filter((d) => typeof d === 'string' && d.length <= 16)
+        .slice(0, 31);
+    }
+    if (Array.isArray(vip.vipCelebrityDates)) {
+      payload.vipCelebrityDates = vip.vipCelebrityDates
+        .filter((d) => typeof d === 'string' && d.length <= 16)
+        .slice(0, 31);
+    }
+    const batch = writeBatch(db);
+    batch.update(pubRef, payload);
     await batch.commit();
   } catch {
     // Non-blocking VIP badge sync

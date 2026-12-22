@@ -47,7 +47,13 @@ import { VisitorsView } from './components/VisitorsView';
 import { VoiceRoomView } from './components/VoiceRoomView';
 import { WalletTopUpView } from './components/WalletTopUpView';
 import { auth, testConnection } from './lib/firebase';
-import { getCurrentWeekKey, getWeeklyActivenessTier } from './lib/dateKeys';
+import {
+  getCurrentWeekKey,
+  getEffectiveDailyVipGrowth,
+  getEffectiveYesterdayVipGrowth,
+  getTodayDateKey,
+  getWeeklyActivenessTier,
+} from './lib/dateKeys';
 import {
   checkIsAdminUser,
   claimDailyCheckIn,
@@ -61,6 +67,7 @@ import {
   ensureUserAccount,
   fetchActiveRooms,
   fetchCharmLeaderboard,
+  fetchPublicProfileByUid,
   fetchUserGiftsReceived,
   fetchUserGiftsSent,
   fetchUserTransactions,
@@ -91,6 +98,7 @@ import {
 } from './lib/firestoreService';
 import { getCharmLevel } from './lib/catalog';
 import {
+  addVipGrowthToExtras,
   calculateVipGrowthFromSpend,
   getFrameRingClass,
   getVipLevel,
@@ -470,6 +478,9 @@ function LioPlayApp() {
               vipActive: true,
               vipExpiresAt: Date.now() + 365 * 86400000,
               vipGrowth: 0,
+              vipGrowthDateKey: getTodayDateKey(),
+              dailyVipGrowth: 0,
+              yesterdayVipGrowth: 0,
               vipSpendRemainder: 0,
             };
             saveUserExtras(fbUser.uid, nextExtras);
@@ -477,15 +488,41 @@ function LioPlayApp() {
               prev.map((r) => (r.hostUid === fbUser.uid ? { ...r, charmTotal: 0 } : r)),
             );
             showToast('Fresh ID Ready: Charm 0 · VIP 1 · Room Lv.1!');
-          } else if (
-            !role.isSuperAdmin &&
-            nextExtras.vipActive &&
-            nextExtras.vipExpiresAt &&
-            nextExtras.vipExpiresAt < Date.now()
-          ) {
-            nextExtras = { ...nextExtras, vipActive: false };
-            saveUserExtras(fbUser.uid, nextExtras);
-            syncUserVipBadgeToProfile(fbUser.uid, { vipActive: false, vipLevel: 0 }).catch(() => {});
+          } else {
+            const remotePub = await fetchPublicProfileByUid(fbUser.uid);
+            if (remotePub) {
+              const remoteGrowth = Math.max(0, Number(remotePub.vipGrowth || 0));
+              const localGrowth = Math.max(0, Number(nextExtras.vipGrowth || 0));
+              const remoteDaily = getEffectiveDailyVipGrowth(remotePub);
+              const localDaily = getEffectiveDailyVipGrowth(nextExtras);
+              const remoteYest = getEffectiveYesterdayVipGrowth(remotePub);
+              const localYest = getEffectiveYesterdayVipGrowth(nextExtras);
+              if (
+                remoteGrowth > localGrowth ||
+                remoteDaily > localDaily ||
+                remoteYest > localYest ||
+                (!nextExtras.vipGrowthDateKey && remotePub.vipGrowthDateKey)
+              ) {
+                nextExtras = {
+                  ...nextExtras,
+                  vipGrowth: Math.max(localGrowth, remoteGrowth),
+                  vipGrowthDateKey: getTodayDateKey(),
+                  dailyVipGrowth: Math.max(localDaily, remoteDaily),
+                  yesterdayVipGrowth: Math.max(localYest, remoteYest),
+                };
+                saveUserExtras(fbUser.uid, nextExtras);
+              }
+            }
+            if (
+              !role.isSuperAdmin &&
+              nextExtras.vipActive &&
+              nextExtras.vipExpiresAt &&
+              nextExtras.vipExpiresAt < Date.now()
+            ) {
+              nextExtras = { ...nextExtras, vipActive: false };
+              saveUserExtras(fbUser.uid, nextExtras);
+              syncUserVipBadgeToProfile(fbUser.uid, { vipActive: false, vipLevel: 0 }).catch(() => {});
+            }
           }
           // Keep custom uploaded avatar or explicit removal synced with Firestore (never revert to Gmail photo)
           const remotePhoto = finalAccount.photoURL;
@@ -743,14 +780,25 @@ function LioPlayApp() {
     social.family.weeklyActiveness,
   ]);
 
-  // Publish current user's VIP level badge to publicProfiles so all multiplayer users see it
+  // Publish current user's VIP level & daily/yesterday growth points to publicProfiles so all multiplayer users see it
   useEffect(() => {
     if (!user?.uid) return;
     syncUserVipBadgeToProfile(user.uid, {
       vipActive: Boolean(extras.vipActive),
       vipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : 0,
+      vipGrowth: Math.max(0, Number(extras.vipGrowth || 0)),
+      vipGrowthDateKey: getTodayDateKey(),
+      dailyVipGrowth: getEffectiveDailyVipGrowth(extras),
+      yesterdayVipGrowth: getEffectiveYesterdayVipGrowth(extras),
     }).catch(() => {});
-  }, [user?.uid, extras.vipActive, extras.vipGrowth]);
+  }, [
+    user?.uid,
+    extras.vipActive,
+    extras.vipGrowth,
+    extras.vipGrowthDateKey,
+    extras.dailyVipGrowth,
+    extras.yesterdayVipGrowth,
+  ]);
 
   // Publish current user's public showcase (Gender, Region, BFF, Moments, Gift Wall & Guards)
   // so other users tapping their profile see complete real data across devices.
@@ -1220,13 +1268,8 @@ function LioPlayApp() {
     const nextVipGrowth = extras.vipGrowth + growthEarned;
     const nextVipLevel = extras.vipActive ? getVipLevel(nextVipGrowth) : 0;
     if (coinsSpent > 0) {
-      handleUpdateExtras((prev) => ({
-        ...prev,
-        vipGrowth: prev.vipGrowth + growthEarned,
-        vipSpendRemainder: nextRemainder,
-      }));
+      handleUpdateExtras((prev) => addVipGrowthToExtras(prev, growthEarned, nextRemainder));
       if (growthEarned > 0 && extras.vipActive && user) {
-        syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLevel });
         if (nextVipLevel > activeVipLevel) {
           showToast(`VIP Level Up! V${nextVipLevel} badge & entry unlocked!`);
         } else {
@@ -1492,19 +1535,20 @@ function LioPlayApp() {
     const prevVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
     const nextVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth + totalGrowthAdd) : 0;
 
-    handleUpdateExtras((prev) => ({
-      ...prev,
-      ownedItemIds: prev.ownedItemIds.includes(item.id)
-        ? prev.ownedItemIds
-        : [...prev.ownedItemIds, item.id],
-      vipGrowth: prev.vipGrowth + totalGrowthAdd,
-      vipSpendRemainder: shopNextRem,
-      equippedFrameId: item.category === 'decorations' ? item.id : prev.equippedFrameId,
-      equippedRingId: item.category === 'relationship' ? item.id : prev.equippedRingId,
-      equippedEffectId: item.category === 'voiceroom' ? item.id : prev.equippedEffectId,
-    }));
-    if (totalGrowthAdd > 0 && extras.vipActive) {
-      syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
+    handleUpdateExtras((prev) => {
+      const updated = addVipGrowthToExtras(prev, totalGrowthAdd, shopNextRem);
+      return {
+        ...updated,
+        ownedItemIds: prev.ownedItemIds.includes(item.id)
+          ? prev.ownedItemIds
+          : [...prev.ownedItemIds, item.id],
+        equippedFrameId: item.category === 'decorations' ? item.id : prev.equippedFrameId,
+        equippedRingId: item.category === 'relationship' ? item.id : prev.equippedRingId,
+        equippedEffectId: item.category === 'voiceroom' ? item.id : prev.equippedEffectId,
+      };
+    });
+    if (totalGrowthAdd > 0) {
+      loadLeaderboard();
     }
     showToast(
       totalGrowthAdd > 0
@@ -1527,15 +1571,7 @@ function LioPlayApp() {
       extras.vipSpendRemainder || 0,
     );
     if (price > 0) {
-      const nextVipLvl = extras.vipActive ? getVipLevel(extras.vipGrowth + growthEarned) : 0;
-      handleUpdateExtras((prev) => ({
-        ...prev,
-        vipGrowth: prev.vipGrowth + growthEarned,
-        vipSpendRemainder: nextRemainder,
-      }));
-      if (growthEarned > 0 && extras.vipActive) {
-        syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
-      }
+      handleUpdateExtras((prev) => addVipGrowthToExtras(prev, growthEarned, nextRemainder));
     }
     loadLeaderboard();
   };
@@ -1612,16 +1648,15 @@ function LioPlayApp() {
       extras.vipActive && extras.vipExpiresAt
         ? Math.max(Date.now(), extras.vipExpiresAt)
         : Date.now();
-    const nextGrowth = extras.vipGrowth + plan.growthBonus;
-    const nextVipLevel = getVipLevel(nextGrowth);
-    handleUpdateExtras((prev) => ({
-      ...prev,
-      vipActive: true,
-      vipExpiresAt: baseTime + plan.durationDays * 24 * 60 * 60 * 1000,
-      vipGrowth: nextGrowth,
-    }));
+    handleUpdateExtras((prev) => {
+      const withGrowth = addVipGrowthToExtras(prev, plan.growthBonus);
+      return {
+        ...withGrowth,
+        vipActive: true,
+        vipExpiresAt: baseTime + plan.durationDays * 24 * 60 * 60 * 1000,
+      };
+    });
     if (user) {
-      syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLevel });
       loadLeaderboard();
     }
   };
@@ -2046,13 +2081,8 @@ function LioPlayApp() {
                 ? getVipLevel(extras.vipGrowth + growthEarned)
                 : 0;
               if (coinsSpent > 0) {
-                handleUpdateExtras((prev) => ({
-                  ...prev,
-                  vipGrowth: prev.vipGrowth + growthEarned,
-                  vipSpendRemainder: nextRemainder,
-                }));
+                handleUpdateExtras((prev) => addVipGrowthToExtras(prev, growthEarned, nextRemainder));
                 if (growthEarned > 0 && extras.vipActive) {
-                  syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
                   if (nextVipLvl > prevVipLvl) {
                     showToast(`VIP Level Up! V${nextVipLvl} badge & entry unlocked!`);
                   }
@@ -2287,13 +2317,8 @@ function LioPlayApp() {
                 ? getVipLevel(extras.vipGrowth + growthEarned)
                 : 0;
               if (coinsSpent > 0) {
-                handleUpdateExtras((prev) => ({
-                  ...prev,
-                  vipGrowth: prev.vipGrowth + growthEarned,
-                  vipSpendRemainder: nextRemainder,
-                }));
+                handleUpdateExtras((prev) => addVipGrowthToExtras(prev, growthEarned, nextRemainder));
                 if (growthEarned > 0 && extras.vipActive) {
-                  syncUserVipBadgeToProfile(user.uid, { vipActive: true, vipLevel: nextVipLvl });
                   if (nextVipLvl > prevVipLvl) {
                     showToast(`VIP Level Up! V${nextVipLvl} badge & entry unlocked!`);
                   }

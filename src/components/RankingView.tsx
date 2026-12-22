@@ -19,10 +19,13 @@ import type { PublicFamily, PublicProfile, UserAccount, VoiceRoom } from '../typ
 import {
   formatShortDayMonth,
   getEffectiveDailyCharm,
+  getEffectiveDailyVipGrowth,
   getEffectiveYesterdayCharm,
+  getEffectiveYesterdayVipGrowth,
   getWeeklyActivenessTier,
   getYesterdayDateKey,
 } from '../lib/dateKeys';
+import { syncUserVipBadgeToProfile } from '../lib/firestoreService';
 import { getCharmLevel } from '../lib/catalog';
 import { CharmTierIcon } from './CharmBadge';
 import { FamilyTagBadge } from './FamilyTagBadge';
@@ -677,9 +680,9 @@ function PodiumRibbonCard({
                   <p className="text-[12px] sm:text-[13px] font-extrabold text-white tabular-nums tracking-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]">
                     {entry.scoreValue.toLocaleString()}
                   </p>
-                  {category === 'popularity' && (
+                  {(category === 'popularity' || category === 'vip') && (
                     <span className="text-[9px] font-semibold text-white/85 tracking-wide">
-                      Charm
+                      {category === 'vip' ? 'Growth' : 'Charm'}
                     </span>
                   )}
                 </div>
@@ -772,16 +775,81 @@ export function RankingView({
     return withYesterday[0] || null;
   }, [leaderboard]);
 
+  const yesterdayTop1Vip = useMemo(() => {
+    const merged = new Map<
+      string,
+      { uid: string; yesterdayGrowth: number; totalGrowth: number }
+    >();
+    if (user) {
+      const remoteSelf = leaderboard.find((p) => p.uid === user.uid);
+      merged.set(user.uid, {
+        uid: user.uid,
+        yesterdayGrowth: Math.max(
+          getEffectiveYesterdayVipGrowth(extras),
+          remoteSelf ? getEffectiveYesterdayVipGrowth(remoteSelf) : 0,
+        ),
+        totalGrowth: Math.max(
+          Math.max(0, Number(extras.vipGrowth || 0)),
+          Math.max(0, Number(remoteSelf?.vipGrowth || 0)),
+        ),
+      });
+    }
+    for (const p of leaderboard) {
+      if (merged.has(p.uid)) continue;
+      merged.set(p.uid, {
+        uid: p.uid,
+        yesterdayGrowth: getEffectiveYesterdayVipGrowth(p),
+        totalGrowth: Math.max(0, Number(p.vipGrowth || 0)),
+      });
+    }
+    const sorted = Array.from(merged.values())
+      .filter((c) => c.yesterdayGrowth > 0)
+      .sort((a, b) => b.yesterdayGrowth - a.yesterdayGrowth || b.totalGrowth - a.totalGrowth);
+    return sorted[0] || null;
+  }, [leaderboard, user, extras]);
+
+  useEffect(() => {
+    if (!user) return;
+    const yesterdayKey = getYesterdayDateKey();
+    const selfProfile = leaderboard.find((p) => p.uid === user.uid);
+    const shouldAddCharmCeleb =
+      yesterdayTop1Global?.uid === user.uid &&
+      !(selfProfile?.celebrityDates || []).includes(yesterdayKey);
+    const shouldAddVipCeleb =
+      yesterdayTop1Vip?.uid === user.uid &&
+      !(selfProfile?.vipCelebrityDates || []).includes(yesterdayKey);
+
+    if (!shouldAddCharmCeleb && !shouldAddVipCeleb) return;
+
+    const nextCharmDates = shouldAddCharmCeleb
+      ? [yesterdayKey, ...(selfProfile?.celebrityDates || [])].slice(0, 31)
+      : undefined;
+    const nextVipDates = shouldAddVipCeleb
+      ? [yesterdayKey, ...(selfProfile?.vipCelebrityDates || [])].slice(0, 31)
+      : undefined;
+
+    syncUserVipBadgeToProfile(user.uid, {
+      vipActive: Boolean(extras.vipActive),
+      vipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : 0,
+      celebrityDates: nextCharmDates,
+      vipCelebrityDates: nextVipDates,
+    }).catch(() => {});
+  }, [user, leaderboard, yesterdayTop1Global, yesterdayTop1Vip, extras.vipActive, extras.vipGrowth]);
+
   const topCelebrityUidSet = useMemo(() => {
     const top = [...leaderboard]
+      .filter((p) => (p.charmPoints || 0) > 0)
       .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0))
       .slice(0, 12);
     const set = new Set(top.map((p) => p.uid));
     if (yesterdayTop1Global) {
       set.add(yesterdayTop1Global.uid);
     }
+    if (yesterdayTop1Vip) {
+      set.add(yesterdayTop1Vip.uid);
+    }
     return set;
-  }, [leaderboard, yesterdayTop1Global]);
+  }, [leaderboard, yesterdayTop1Global, yesterdayTop1Vip]);
 
   const rows: RankRow[] = useMemo(() => {
     if (category === 'popularity') {
@@ -877,37 +945,163 @@ export function RankingView({
     }
 
     if (category === 'vip') {
-      const vipRows: RankRow[] = [];
+      interface VipCandidate {
+        uid: string;
+        name: string;
+        photoURL?: string;
+        familyTag?: string;
+        vipActive: boolean;
+        vipLevel: number;
+        totalGrowth: number;
+        todayGrowth: number;
+        yesterdayGrowth: number;
+        vipCelebrityDates?: string[];
+      }
+
+      const candidates: VipCandidate[] = [];
       const seenUids = new Set<string>();
-      if (user && extras.vipActive) {
-        const lvl = getVipLevel(extras.vipGrowth);
+
+      if (user) {
+        const remoteSelf = leaderboard.find((p) => p.uid === user.uid);
+        const totalGrowth = Math.max(
+          Math.max(0, Number(extras.vipGrowth || 0)),
+          Math.max(0, Number(remoteSelf?.vipGrowth || 0)),
+        );
+        const todayGrowth = Math.max(
+          getEffectiveDailyVipGrowth(extras),
+          remoteSelf ? getEffectiveDailyVipGrowth(remoteSelf) : 0,
+        );
+        const yesterdayGrowth = Math.max(
+          getEffectiveYesterdayVipGrowth(extras),
+          remoteSelf ? getEffectiveYesterdayVipGrowth(remoteSelf) : 0,
+        );
+        const vipActive = Boolean(extras.vipActive || remoteSelf?.vipActive);
+        const vipLevel = vipActive ? Math.max(1, getVipLevel(totalGrowth)) : 0;
+
         seenUids.add(user.uid);
-        vipRows.push({
-          id: user.uid,
+        candidates.push({
+          uid: user.uid,
           name: user.displayName,
-          badgeText: `V${lvl}`,
-          vipLevel: lvl,
-          scoreValue: extras.vipGrowth,
-          photoURL: extras.customAvatarUrl || user.photoURL,
-          familyTag: social.family.joined ? social.family.tag : undefined,
+          photoURL: extras.customAvatarUrl || user.photoURL || remoteSelf?.photoURL,
+          familyTag: social.family.joined ? social.family.tag : remoteSelf?.familyTag,
+          vipActive,
+          vipLevel,
+          totalGrowth,
+          todayGrowth,
+          yesterdayGrowth,
+          vipCelebrityDates: remoteSelf?.vipCelebrityDates,
         });
       }
+
       for (const p of leaderboard) {
         if (seenUids.has(p.uid)) continue;
-        if (p.vipActive && (p.vipLevel || 0) >= 1) {
-          seenUids.add(p.uid);
-          vipRows.push({
-            id: p.uid,
-            name: p.displayName,
-            badgeText: `V${p.vipLevel}`,
-            vipLevel: p.vipLevel,
-            scoreValue: p.charmPoints || 0,
-            photoURL: p.photoURL,
-            familyTag: p.familyTag,
+        seenUids.add(p.uid);
+        const totalGrowth = Math.max(0, Number(p.vipGrowth || 0));
+        const todayGrowth = getEffectiveDailyVipGrowth(p);
+        const yesterdayGrowth = getEffectiveYesterdayVipGrowth(p);
+        const vipActive = Boolean(p.vipActive);
+        const vipLevel = vipActive
+          ? Math.max(1, p.vipLevel || getVipLevel(totalGrowth))
+          : 0;
+        candidates.push({
+          uid: p.uid,
+          name: p.displayName,
+          photoURL: p.photoURL,
+          familyTag: p.familyTag,
+          vipActive,
+          vipLevel,
+          totalGrowth,
+          todayGrowth,
+          yesterdayGrowth,
+          vipCelebrityDates: p.vipCelebrityDates,
+        });
+      }
+
+      if (activePeriod === 'Celebrity') {
+        const yesterdayKey = getYesterdayDateKey();
+        const celebRows: RankRow[] = [];
+        const addedCeleb = new Set<string>();
+
+        const yesterdayEarners = candidates
+          .filter((c) => c.yesterdayGrowth > 0)
+          .sort(
+            (a, b) =>
+              b.yesterdayGrowth - a.yesterdayGrowth ||
+              b.totalGrowth - a.totalGrowth ||
+              b.vipLevel - a.vipLevel,
+          );
+
+        for (const c of yesterdayEarners) {
+          if (addedCeleb.has(c.uid)) continue;
+          addedCeleb.add(c.uid);
+          celebRows.push({
+            id: c.uid,
+            name: c.name,
+            badgeText: c.vipLevel >= 1 ? `V${c.vipLevel}` : undefined,
+            vipLevel: c.vipLevel >= 1 ? c.vipLevel : undefined,
+            scoreValue: c.yesterdayGrowth,
+            photoURL: c.photoURL,
+            familyTag: c.familyTag,
+            isCelebrity: true,
+            celebrityDateLabel: formatShortDayMonth(yesterdayKey),
           });
         }
+
+        const pastVipCelebs = candidates
+          .filter(
+            (c) =>
+              !addedCeleb.has(c.uid) &&
+              (c.vipCelebrityDates?.length || 0) > 0 &&
+              c.totalGrowth > 0,
+          )
+          .sort((a, b) => b.totalGrowth - a.totalGrowth || b.vipLevel - a.vipLevel);
+
+        for (const c of pastVipCelebs) {
+          addedCeleb.add(c.uid);
+          celebRows.push({
+            id: c.uid,
+            name: c.name,
+            badgeText: c.vipLevel >= 1 ? `V${c.vipLevel}` : undefined,
+            vipLevel: c.vipLevel >= 1 ? c.vipLevel : undefined,
+            scoreValue: c.totalGrowth,
+            photoURL: c.photoURL,
+            familyTag: c.familyTag,
+            isCelebrity: true,
+            celebrityDateLabel: c.vipCelebrityDates?.[0]
+              ? formatShortDayMonth(c.vipCelebrityDates[0])
+              : formatShortDayMonth(yesterdayKey),
+          });
+        }
+
+        return celebRows;
       }
-      return vipRows.sort((a, b) => (b.vipLevel || 0) - (a.vipLevel || 0) || b.scoreValue - a.scoreValue);
+
+      const getVipPeriodScore = (c: VipCandidate) => {
+        if (activePeriod === 'Today') return c.todayGrowth;
+        if (activePeriod === 'Yesterday') return c.yesterdayGrowth;
+        return c.totalGrowth;
+      };
+
+      // Strictly exclude any user with 0 growth points for the active VIP period
+      return candidates
+        .map((c) => ({ candidate: c, score: getVipPeriodScore(c) }))
+        .filter(({ score }) => score > 0)
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            b.candidate.totalGrowth - a.candidate.totalGrowth ||
+            b.candidate.vipLevel - a.candidate.vipLevel,
+        )
+        .map(({ candidate: c, score }) => ({
+          id: c.uid,
+          name: c.name,
+          badgeText: c.vipLevel >= 1 ? `V${c.vipLevel}` : undefined,
+          vipLevel: c.vipLevel >= 1 ? c.vipLevel : undefined,
+          scoreValue: score,
+          photoURL: c.photoURL,
+          familyTag: c.familyTag,
+          isCelebrity: topCelebrityUidSet.has(c.uid),
+        }));
     }
 
     if (category === 'couple') {
@@ -1137,23 +1331,33 @@ export function RankingView({
           </div>
         )}
 
-        {category === 'popularity' && activePeriod === 'Celebrity' ? (
-          /* EXACT WEPLAY CELEBRITY GRID (Screenshot Match: < This Month > + 3-col golden curved square frames + date) */
+        {(category === 'popularity' || category === 'vip') && activePeriod === 'Celebrity' ? (
+          /* EXACT WEPLAY CELEBRITY GRID (Screenshot Match: < This Month > + 3-col golden curved square frames + name & date) */
           <section className="px-3 sm:px-5 pt-2 pb-10">
             {/* Centered < This Month > Banner */}
             <div className="flex items-center justify-center gap-2.5 my-3">
               <span className="h-[1px] flex-1 max-w-[80px] bg-gradient-to-r from-transparent to-[#FDE68A]/70" />
-              <div className="px-4 py-1 rounded-full bg-gradient-to-b from-[#6B21A8]/90 to-[#3B0764]/95 border border-[#FDE68A]/65 shadow-[0_0_16px_rgba(253,230,138,0.28)] flex items-center gap-2.5">
+              <div
+                className={`px-4 py-1 rounded-full border border-[#FDE68A]/65 shadow-[0_0_16px_rgba(253,230,138,0.28)] flex items-center gap-2.5 ${
+                  category === 'vip'
+                    ? 'bg-gradient-to-b from-[#78350F]/95 to-[#451A03]/95'
+                    : 'bg-gradient-to-b from-[#6B21A8]/90 to-[#3B0764]/95'
+                }`}
+              >
                 <span className="text-[#FDE68A]/85 text-xs font-bold">‹</span>
-                <span className="text-[13px] font-extrabold text-white tracking-wide">This Month</span>
+                <span className="text-[13px] font-extrabold text-white tracking-wide">
+                  {category === 'vip' ? 'VIP Celebrity' : 'This Month'}
+                </span>
                 <span className="text-[#FDE68A]/85 text-xs font-bold">›</span>
               </div>
               <span className="h-[1px] flex-1 max-w-[80px] bg-gradient-to-l from-transparent to-[#FDE68A]/70" />
             </div>
 
             {rows.length === 0 ? (
-              <div className="py-16 text-center text-white/70 text-sm">
-                No celebrities ranked yet. Send gifts to shine on the Hall of Fame!
+              <div className="py-16 text-center text-white/75 text-sm px-4">
+                {category === 'vip'
+                  ? 'No VIP celebrities ranked from yesterday yet. Earn VIP Growth points to shine on Celebrity!'
+                  : 'No celebrities ranked yet. Send gifts to shine on the Hall of Fame!'}
               </div>
             ) : (
               <div className="grid grid-cols-3 gap-x-3 gap-y-5 pt-2">
@@ -1184,6 +1388,7 @@ export function RankingView({
                             <img
                               src={item.photoURL}
                               alt={item.name}
+                              referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -1219,10 +1424,13 @@ export function RankingView({
                           </svg>
                         </div>
                       </div>
-                      <p className={`mt-2 text-[12px] font-extrabold truncate w-full ${nameColor}`}>
+                      <p className={`mt-2 text-[12.5px] font-extrabold truncate w-full ${nameColor}`}>
                         {item.name}
                       </p>
-                      <p className="text-[11px] font-semibold text-white/75 tabular-nums leading-tight mt-0.5">
+                      <p className="text-[10.5px] font-bold text-[#FDE68A]/90 tabular-nums leading-tight mt-0.5">
+                        {item.scoreValue.toLocaleString()} {theme.unitLabel}
+                      </p>
+                      <p className="text-[10.5px] font-semibold text-white/70 tabular-nums leading-tight mt-0.5">
                         {item.celebrityDateLabel || formatShortDayMonth(-idx)}
                       </p>
                     </button>
@@ -1311,7 +1519,11 @@ export function RankingView({
                     </h2>
                 <p className="text-xs text-white/65 max-w-xs mx-auto leading-relaxed">
                   {category === 'vip'
-                    ? 'Activate VIP Membership to appear on the Royal VIP Ranking.'
+                    ? activePeriod === 'Today'
+                      ? 'Only users who grow VIP points today appear here. Send gifts or boost VIP to enter!'
+                      : activePeriod === 'Yesterday'
+                        ? 'No users recorded VIP growth points yesterday.'
+                        : 'Grow VIP points (via gifts, shop, or VIP plans) to appear on the Royal VIP Ranking.'
                     : category === 'couple'
                       ? 'Link a Partner to claim your spot on the Couple Ranking.'
                       : category === 'bff'

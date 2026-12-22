@@ -950,7 +950,11 @@ export function useVoiceRoomSocket({
           }
         }
       } else if (desiredSeat !== null) {
-        const isForbiddenOwnerSeat = Boolean(hostUid && desiredSeat === 0 && user.uid !== hostUid);
+        const isForbiddenOwnerSeat = Boolean(
+          hostUid &&
+            ((desiredSeat === 0 && user.uid !== hostUid) ||
+              (desiredSeat !== 0 && user.uid === hostUid)),
+        );
         const isLocked = (nextState.lockedSeats || []).includes(desiredSeat);
         const takenByOther = nextSeats.some(
           (s) => s.seatIndex === desiredSeat && s.userId !== user.uid,
@@ -1062,7 +1066,11 @@ export function useVoiceRoomSocket({
                 sendRaw({ type: 'seat:mute', muted: false });
               }
             } else if (desiredSeat !== null) {
-              const isForbiddenOwnerSeat = Boolean(hostUid && desiredSeat === 0 && user.uid !== hostUid);
+              const isForbiddenOwnerSeat = Boolean(
+                hostUid &&
+                  ((desiredSeat === 0 && user.uid !== hostUid) ||
+                    (desiredSeat !== 0 && user.uid === hostUid)),
+              );
               const isLocked = (nextState.lockedSeats || []).includes(desiredSeat);
               const takenByOther = nextState.seats.some(
                 (s) => s.seatIndex === desiredSeat && s.userId !== user.uid,
@@ -1270,6 +1278,7 @@ export function useVoiceRoomSocket({
     (seatIndex: number) => {
       if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= 11) return;
       if (hostUid && seatIndex === 0 && user.uid !== hostUid) return;
+      if (hostUid && seatIndex !== 0 && user.uid === hostUid) return;
       unlockAudio();
       lastSeatIndexRef.current = seatIndex;
       setRoomState((prev) => {
