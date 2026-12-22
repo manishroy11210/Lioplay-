@@ -919,7 +919,7 @@ async function startServer() {
       }
       if (departing) {
         const stillConnected = Array.from(room.participants.values()).some(
-          (p) => p.userId === departing.userId,
+          (p) => p.userId === departing.userId && p.ws.readyState === WebSocket.OPEN,
         );
         if (!stillConnected) {
           room.seats = room.seats.filter((s) => s.userId !== departing.userId);
@@ -1028,6 +1028,13 @@ async function startServer() {
 
         activeClientId = clientId;
         activeRoomId = roomId;
+
+        // Prune any stale/closed participants before adding the new socket
+        for (const [cid, p] of Array.from(room.participants.entries())) {
+          if (p.ws.readyState !== WebSocket.OPEN) {
+            room.participants.delete(cid);
+          }
+        }
 
         const vipLevel = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || 0)));
 
@@ -1164,7 +1171,17 @@ async function startServer() {
         }
         if (room.lockedSeats.has(seatIndex)) return;
         const alreadyOccupied = room.seats.find((s) => s.seatIndex === seatIndex && s.userId !== sender.userId);
-        if (alreadyOccupied) return;
+        if (alreadyOccupied) {
+          const occupantStillOpen = Array.from(room.participants.values()).some(
+            (p) => p.userId === alreadyOccupied.userId && p.ws.readyState === WebSocket.OPEN,
+          );
+          if (occupantStillOpen) {
+            ws.send(JSON.stringify({ type: 'room:state', state: serializeRoom(room) }));
+            return;
+          }
+          // Evict ghost seat held by a disconnected socket
+          room.seats = room.seats.filter((s) => s.seatIndex !== seatIndex);
+        }
 
         room.seats = room.seats.filter((s) => s.userId !== sender.userId);
         room.seats.push({

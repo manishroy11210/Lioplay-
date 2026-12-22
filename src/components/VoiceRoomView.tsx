@@ -317,6 +317,9 @@ export function VoiceRoomView({
   const [emoteOff, setEmoteOff] = useState(false);
   const [ownerSeatExited, setOwnerSeatExited] = useState(false);
   const [cloudPresence, setCloudPresence] = useState<RoomPresence[]>([]);
+  const [cloudPresenceLoaded, setCloudPresenceLoaded] = useState(false);
+  const [adminsLoaded, setAdminsLoaded] = useState(false);
+  const [presenceReadyFallback, setPresenceReadyFallback] = useState(false);
 
   // Room Badge State
   const [hasRoomBadge, setHasRoomBadge] = useState<boolean>(() =>
@@ -511,6 +514,14 @@ export function VoiceRoomView({
     setRoomProfilePhoto(loadRoomProfilePhoto(room.roomId));
     setHasRoomBadge(loadJoinedRoomBadges(user.uid).includes(room.roomId));
     setOwnerSeatExited(false);
+    setCloudPresence([]);
+    setCloudPresenceLoaded(false);
+    setAdminsLoaded(false);
+    setPresenceReadyFallback(false);
+    const fallbackTimer = window.setTimeout(() => {
+      setPresenceReadyFallback(true);
+    }, 2500);
+    return () => window.clearTimeout(fallbackTimer);
   }, [room.charmTotal, room.roomId, room.title, room.coverKey, user.uid]);
 
   const handleUploadRoomProfilePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -629,6 +640,7 @@ export function VoiceRoomView({
 
   const {
     connected,
+    roomInitReceived,
     roomState,
     micActive,
     speakerMuted,
@@ -739,9 +751,13 @@ export function VoiceRoomView({
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setAdminsLoaded(true);
+      });
     return () => {
       active = false;
+      setRoomAdmins([]);
       setMessages([]);
       setGiftOverlays([]);
       setLuxuryGiftOverlay(null);
@@ -1292,6 +1308,7 @@ export function VoiceRoomView({
   useEffect(() => {
     const unsub = subscribeToRoomPresence(room.roomId, (list) => {
       setCloudPresence(list);
+      setCloudPresenceLoaded(true);
     });
     return () => {
       unsub();
@@ -1306,7 +1323,7 @@ export function VoiceRoomView({
       : -1;
   const myPresenceMuted = myWsSeat ? myWsSeat.muted : !micActive;
 
-  // Publish my own live presence + ownerOnline flag on join, seat/mute changes & 45s heartbeat
+  // Publish my own live presence + ownerOnline flag on join, seat/mute changes & 25s heartbeat
   useEffect(() => {
     const publishPresence = () => {
       void setRoomPresence({
@@ -1325,7 +1342,7 @@ export function VoiceRoomView({
     };
 
     publishPresence();
-    const timer = window.setInterval(publishPresence, 45000);
+    const timer = window.setInterval(publishPresence, 25000);
     return () => window.clearInterval(timer);
   }, [
     room.roomId,
@@ -1358,9 +1375,9 @@ export function VoiceRoomView({
     };
   }, [room.roomId, user.uid, isHost]);
 
-  // Merge WebSocket live state with fresh Firestore presence (< 120s old)
+  // Merge WebSocket live state with fresh Firestore presence (allow clock skew up to 3 min; normal exits delete doc immediately)
   const freshCloudPresence = useMemo(() => {
-    const cutoff = Date.now() - 120_000;
+    const cutoff = Date.now() - 180_000;
     return cloudPresence.filter((p) => p.uid === user.uid || p.lastActiveAt >= cutoff);
   }, [cloudPresence, user.uid]);
 
@@ -1431,8 +1448,11 @@ export function VoiceRoomView({
     });
     const usedSeats = new Set(list.map((s) => s.seatIndex));
     const seatedUsers = new Set(list.map((s) => s.userId));
+    // Users already connected to this room's WebSocket have authoritative seat state in roomState.seats
+    const wsConnectedUids = new Set(roomState.participants.map((p) => p.userId));
 
     for (const p of freshCloudPresence) {
+      if (p.uid === user.uid || wsConnectedUids.has(p.uid)) continue;
       if (p.seatIndex < 0 || p.seatIndex > 10) continue;
       if (seatedUsers.has(p.uid)) continue;
       if (usedSeats.has(p.seatIndex)) continue;
@@ -1452,16 +1472,54 @@ export function VoiceRoomView({
 
     list.sort((a, b) => a.seatIndex - b.seatIndex);
     return list;
-  }, [roomState.seats, freshCloudPresence, profileMap]);
+  }, [roomState.seats, roomState.participants, freshCloudPresence, profileMap, user.uid]);
 
   // Host seat is index 0. Side seat beside owner is index 10. Stage seats are indices 1 to 9.
+  const liveRoomDoc = useMemo(
+    () => allRooms.find((r) => r.roomId === room.roomId) || room,
+    [allRooms, room],
+  );
   const hostSeat = mergedSeats.find((s) => s.seatIndex === 0);
   const ownerPresence = mergedParticipants.find((p) => p.userId === room.hostUid);
-  const ownerIsOnlineHere = Boolean(
-    hostSeat ||
-      ownerPresence ||
-      (room.ownerOnline && Date.now() - (room.lastLiveAt || 0) < 120_000),
-  );
+  const ownerIsOnlineHere =
+    isHost ||
+    Boolean(
+      hostSeat ||
+        ownerPresence ||
+        (liveRoomDoc.ownerOnline &&
+          (!liveRoomDoc.lastLiveAt || Math.abs(Date.now() - liveRoomDoc.lastLiveAt) < 10 * 60_000)),
+    );
+  const adminPresentInRoom =
+    isRoomAdmin ||
+    mergedParticipants.some((p) => activeAdminUids.has(p.userId)) ||
+    mergedSeats.some((s) => activeAdminUids.has(s.userId));
+  const presenceReady =
+    (adminsLoaded && (cloudPresenceLoaded || roomInitReceived)) || presenceReadyFallback;
+  const isRoomMicsClosed =
+    presenceReady && !ownerIsOnlineHere && !adminPresentInRoom;
+
+  useEffect(() => {
+    if (!isRoomMicsClosed) return;
+    if (micActive) stopMic();
+    if (mySeat) leaveSeat();
+  }, [isRoomMicsClosed, micActive, mySeat, stopMic, leaveSeat]);
+
+  const recommendedRooms = useMemo(() => {
+    const now = Date.now();
+    return allRooms
+      .filter((r) => r.status === 'active' && r.roomId !== room.roomId)
+      .sort((a, b) => {
+        const aOnline = liveRoomUsers[a.roomId]?.length || 0;
+        const bOnline = liveRoomUsers[b.roomId]?.length || 0;
+        if (bOnline !== aOnline) return bOnline - aOnline;
+        const aOwnerLive = a.ownerOnline && now - (a.lastLiveAt || 0) < 75_000 ? 1 : 0;
+        const bOwnerLive = b.ownerOnline && now - (b.lastLiveAt || 0) < 75_000 ? 1 : 0;
+        if (bOwnerLive !== aOwnerLive) return bOwnerLive - aOwnerLive;
+        return (b.charmTotal || 0) - (a.charmTotal || 0);
+      })
+      .slice(0, 3);
+  }, [allRooms, room.roomId, liveRoomUsers]);
+
   const ownerSideSeat = mergedSeats.find((s) => s.seatIndex === 10);
   const ownerSideSeatLocked = roomState.lockedSeats.includes(10);
   const isHostMine = hostSeat?.userId === user.uid;
@@ -1544,7 +1602,7 @@ export function VoiceRoomView({
 
   const selectedSeatOccupant =
     selectedSeatIndex !== null
-      ? roomState.seats.find((s) => s.seatIndex === selectedSeatIndex) || null
+      ? mergedSeats.find((s) => s.seatIndex === selectedSeatIndex) || null
       : null;
   const selectedSeatLocked =
     selectedSeatIndex !== null ? roomState.lockedSeats.includes(selectedSeatIndex) : false;
@@ -2035,6 +2093,74 @@ export function VoiceRoomView({
 
       {/* UPPER VOICE STAGE: Auction Mode (Video-matched VIP Stage) or Standard 9-Seat Stage */}
       <section className="relative z-10 shrink-0 flex flex-col items-center justify-start pt-1 sm:pt-2 px-3 sm:px-6">
+        {isRoomMicsClosed && (
+          <div className="absolute inset-0 z-30 mx-2.5 sm:mx-5 my-0.5 rounded-2xl bg-[#0B0F1A]/78 backdrop-blur-[6px] border border-white/12 px-4 py-5 flex flex-col items-center justify-center text-center shadow-2xl">
+            <p className="text-[13.5px] sm:text-[14px] font-medium text-white/95 leading-snug max-w-[330px]">
+              The room owner and admin / Co-owner have exited from the room. Mics are temporarily unavailable.
+            </p>
+            <p className="mt-1.5 text-[13px] font-medium text-white/90">
+              Here are some recommended rooms
+            </p>
+
+            {recommendedRooms.length > 0 ? (
+              <div className="mt-6 grid grid-cols-3 gap-3 sm:gap-5 w-full max-w-[340px]">
+                {recommendedRooms.map((rec) => {
+                  const recPhoto =
+                    loadRoomProfilePhoto(rec.roomId) ||
+                    COVER_IMAGES[rec.coverKey] ||
+                    COVER_IMAGES.lounge;
+                  const liveCount = liveRoomUsers[rec.roomId]?.length || 0;
+                  const recLevel = getRoomLevelInfo(rec.charmTotal || 0).current.level;
+                  return (
+                    <button
+                      key={rec.roomId}
+                      type="button"
+                      onClick={() => onSelectRoom?.(rec)}
+                      className="flex flex-col items-center group cursor-pointer active:scale-95 transition-transform min-w-0"
+                    >
+                      <div className="w-16 h-16 sm:w-[70px] sm:h-[70px] rounded-full ring-2 ring-white/85 overflow-hidden shadow-lg bg-[#172848] group-hover:ring-[#F5B731] transition-colors">
+                        <img
+                          src={recPhoto}
+                          alt={rec.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <p className="mt-2 w-full text-[12px] font-semibold text-white truncate">
+                        {rec.title}
+                      </p>
+                      <div className="mt-0.5 flex items-center justify-center gap-1 text-[11px] text-white/85 tabular-nums">
+                        {liveCount > 0 ? (
+                          <>
+                            <span>{liveCount} online</span>
+                            <span
+                              className="inline-flex items-end gap-[1.5px] h-2.5"
+                              aria-hidden="true"
+                            >
+                              <span className="w-[2px] h-1.5 bg-white/90 rounded-full" />
+                              <span className="w-[2px] h-2.5 bg-white/90 rounded-full" />
+                              <span className="w-[2px] h-2 bg-white/90 rounded-full" />
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-white/75">Lv.{recLevel}</span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleExitRoom}
+                className="mt-5 px-5 py-2 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-xs font-bold text-white cursor-pointer transition-colors"
+              >
+                Leave Room
+              </button>
+            )}
+          </div>
+        )}
         {activeRoomMode === 'auction' ? (
           (() => {
             const auc = roomState.auction;
@@ -3003,6 +3129,10 @@ export function VoiceRoomView({
           {/* 2. Mic Toggle */}
           <button
             onClick={() => {
+              if (isRoomMicsClosed) {
+                showNotice('Mics are temporarily unavailable while Owner and Admins are away.');
+                return;
+              }
               if (!mySeat) {
                 if (isHost) {
                   setOwnerSeatExited(false);
@@ -3011,7 +3141,7 @@ export function VoiceRoomView({
                 } else {
                   const freeIdx = Array.from({ length: 8 }).findIndex(
                     (_, i) =>
-                      !roomState.seats.some((s) => s.seatIndex === i + 1) &&
+                      !mergedSeats.some((s) => s.seatIndex === i + 1) &&
                       !roomState.lockedSeats.includes(i + 1),
                   );
                   if (freeIdx >= 0) {
@@ -3027,11 +3157,19 @@ export function VoiceRoomView({
               }
             }}
             aria-label={micActive ? 'Mute microphone' : 'Unmute microphone'}
-            title={micActive ? 'Mute Mic' : 'Turn On Mic'}
+            title={
+              isRoomMicsClosed
+                ? 'Mics unavailable while Owner and Admins are away'
+                : micActive
+                  ? 'Mute Mic'
+                  : 'Turn On Mic'
+            }
             className={`w-10 h-10 rounded-full border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-              micActive
-                ? 'bg-[#22C55E] border-[#4ADE80] text-[#052E16]'
-                : 'bg-[#102032]/78 border-white/12 hover:bg-[#172C45] text-white'
+              isRoomMicsClosed
+                ? 'bg-[#102032]/50 border-white/8 text-white/45'
+                : micActive
+                  ? 'bg-[#22C55E] border-[#4ADE80] text-[#052E16]'
+                  : 'bg-[#102032]/78 border-white/12 hover:bg-[#172C45] text-white'
             }`}
           >
             {micActive ? <Mic className="w-[18px] h-[18px]" /> : <MicOff className="w-[18px] h-[18px]" />}

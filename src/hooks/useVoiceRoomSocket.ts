@@ -208,6 +208,7 @@ export function useVoiceRoomSocket({
   onModerationAudit,
 }: UseVoiceRoomSocketOptions) {
   const [connected, setConnected] = useState(false);
+  const [roomInitReceived, setRoomInitReceived] = useState(false);
   const [roomState, setRoomState] = useState<RoomLiveState>(() =>
     buildInitialRoomState(roomId, hostUid, user),
   );
@@ -777,6 +778,7 @@ export function useVoiceRoomSocket({
   useEffect(() => {
     if (!roomId || !user) return;
     const initialState = buildInitialRoomState(roomId, hostUid, user);
+    setRoomInitReceived(false);
     setRoomState(initialState);
     seatsRef.current = initialState.seats;
     participantsRef.current = [];
@@ -788,16 +790,41 @@ export function useVoiceRoomSocket({
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
     const applyRoomState = (nextState: RoomLiveState) => {
-      const nextSeats = nextState.seats || [];
+      let nextSeats = [...(nextState.seats || [])];
+      const serverUserSeat = nextSeats.find((s) => s.userId === user.uid);
+      const desiredSeat = lastSeatIndexRef.current;
+
+      if (serverUserSeat) {
+        lastSeatIndexRef.current = serverUserSeat.seatIndex;
+      } else if (desiredSeat !== null) {
+        const isForbiddenOwnerSeat = Boolean(hostUid && desiredSeat === 0 && user.uid !== hostUid);
+        const isLocked = (nextState.lockedSeats || []).includes(desiredSeat);
+        const takenByOther = nextSeats.some(
+          (s) => s.seatIndex === desiredSeat && s.userId !== user.uid,
+        );
+        if (isForbiddenOwnerSeat || isLocked || takenByOther) {
+          lastSeatIndexRef.current = null;
+        } else {
+          nextSeats = [
+            ...nextSeats,
+            {
+              seatIndex: desiredSeat,
+              userId: user.uid,
+              displayName: userProfileRef.current.displayName,
+              photoURL: userProfileRef.current.photoURL,
+              muted: !micActiveRef.current,
+              speaking: false,
+              locked: false,
+            },
+          ].sort((a, b) => a.seatIndex - b.seatIndex);
+        }
+      }
+
       seatsRef.current = nextSeats;
       if (Array.isArray(nextState.participants)) {
         participantsRef.current = nextState.participants;
       }
-      const mySeat = nextSeats.find((s) => s.userId === user.uid);
-      if (mySeat) {
-        lastSeatIndexRef.current = mySeat.seatIndex;
-      }
-      setRoomState(nextState);
+      setRoomState({ ...nextState, seats: nextSeats });
     };
 
     const connect = () => {
@@ -854,21 +881,27 @@ export function useVoiceRoomSocket({
         const type = String(msg.type || '');
 
         if (type === 'room:init') {
+          setRoomInitReceived(true);
           if (msg.state) {
             const nextState = msg.state as RoomLiveState;
+            const serverUserSeat = nextState.seats.find((s) => s.userId === user.uid);
+            const desiredSeat = lastSeatIndexRef.current;
             applyRoomState(nextState);
-            // Restore seat/unmute automatically after a transient WebSocket reconnect
-            if (micActiveRef.current) {
-              const myServerSeat = nextState.seats.find((s) => s.userId === user.uid);
-              if (myServerSeat) {
-                if (myServerSeat.muted) {
-                  sendRaw({ type: 'seat:mute', muted: false });
-                }
-              } else if (lastSeatIndexRef.current !== null) {
+            if (serverUserSeat) {
+              if (micActiveRef.current && serverUserSeat.muted) {
+                sendRaw({ type: 'seat:mute', muted: false });
+              }
+            } else if (desiredSeat !== null) {
+              const isForbiddenOwnerSeat = Boolean(hostUid && desiredSeat === 0 && user.uid !== hostUid);
+              const isLocked = (nextState.lockedSeats || []).includes(desiredSeat);
+              const takenByOther = nextState.seats.some(
+                (s) => s.seatIndex === desiredSeat && s.userId !== user.uid,
+              );
+              if (!isForbiddenOwnerSeat && !isLocked && !takenByOther) {
                 sendRaw({
                   type: 'seat:claim',
-                  seatIndex: lastSeatIndexRef.current,
-                  muted: false,
+                  seatIndex: desiredSeat,
+                  muted: !micActiveRef.current,
                 });
               }
             }
@@ -1053,17 +1086,46 @@ export function useVoiceRoomSocket({
 
   const claimSeat = useCallback(
     (seatIndex: number) => {
+      if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= 11) return;
+      if (hostUid && seatIndex === 0 && user.uid !== hostUid) return;
       lastSeatIndexRef.current = seatIndex;
+      setRoomState((prev) => {
+        if (prev.lockedSeats.includes(seatIndex)) return prev;
+        if (prev.seats.some((s) => s.seatIndex === seatIndex && s.userId !== user.uid)) {
+          return prev;
+        }
+        const nextSeats = [
+          ...prev.seats.filter((s) => s.userId !== user.uid),
+          {
+            seatIndex,
+            userId: user.uid,
+            displayName: userProfileRef.current.displayName,
+            photoURL: userProfileRef.current.photoURL,
+            muted: !micActiveRef.current,
+            speaking: false,
+            locked: false,
+          },
+        ].sort((a, b) => a.seatIndex - b.seatIndex);
+        seatsRef.current = nextSeats;
+        return { ...prev, seats: nextSeats };
+      });
       sendRaw({ type: 'seat:claim', seatIndex, muted: !micActiveRef.current });
     },
-    [sendRaw],
+    [hostUid, sendRaw, user],
   );
 
   const leaveSeat = useCallback(() => {
     lastSeatIndexRef.current = null;
+    if (user) {
+      setRoomState((prev) => {
+        const nextSeats = prev.seats.filter((s) => s.userId !== user.uid);
+        seatsRef.current = nextSeats;
+        return { ...prev, seats: nextSeats };
+      });
+    }
     releaseMic();
     sendRaw({ type: 'seat:leave' });
-  }, [releaseMic, sendRaw]);
+  }, [releaseMic, sendRaw, user]);
 
   const toggleSeatLock = useCallback(
     (seatIndex: number) => {
@@ -1243,6 +1305,7 @@ export function useVoiceRoomSocket({
 
   return {
     connected,
+    roomInitReceived,
     roomState,
     micActive,
     speakerMuted,
