@@ -72,7 +72,7 @@ import {
   FamilyShopModal,
   FamilyStealModal,
 } from './FamilyModals';
-import { getWeeklyActivenessTier } from '../lib/dateKeys';
+import { getWeeklyActivenessTier, WEEKLY_ACTIVENESS_TIERS } from '../lib/dateKeys';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftComboButton } from './GiftComboButton';
 import { GiftIcon } from './GiftIcon';
@@ -3087,19 +3087,127 @@ export function FamilyView({
         {/* TAB 3: MEMBERS (Matches Screenshot #7) */}
         {subTab === 'members' && (
           <div className="p-3.5 max-w-xl mx-auto space-y-3 pb-24">
-            {/* Family Title Gold Banner */}
-            <div className="rounded-2xl bg-gradient-to-r from-[#1E1B4B] via-[#312E81] to-[#1E1B4B] p-3.5 text-center border border-[#F5B731]/50 shadow">
-              <p className="text-[11px] font-bold text-[#FDE68A] mb-2">Family Title</p>
-              <div className="grid grid-cols-5 gap-1.5">
-                {FAMILY_TITLE_OPTIONS.map((item) => (
-                  <div key={item.title} className="flex flex-col items-center gap-1 bg-[#1E1B4B]/80 p-2 rounded-xl border border-[#F5B731]/30">
-                    <span className="text-base">{item.emoji}</span>
-                    <span className="text-[10px] font-bold text-[#FDE68A] truncate max-w-full">
-                      {item.title}
-                    </span>
-                    <span className="text-[9px] text-[#A5B4FC]">{formatShortNum(item.minWeeklyActiveness)}+ Wk</span>
-                  </div>
-                ))}
+            {/* Family Titles & Weekly Tags Banner */}
+            <div className="rounded-2xl bg-gradient-to-r from-[#17143A] via-[#2A2368] to-[#17143A] p-3.5 sm:p-4 text-center border border-[#F5B731]/40 shadow-lg space-y-3.5">
+              {/* Header with Current Status */}
+              <div className="flex items-center justify-between flex-wrap gap-2 pb-2.5 border-b border-white/10 text-left">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-extrabold text-[#FDE68A] flex items-center gap-1.5">
+                    <span>👑</span> Family Titles &amp; Weekly Tags
+                  </h3>
+                  <p className="text-[10px] text-[#A5B4FC]">
+                    Weekly tags room chat, mic &amp; ranking me dikhte hain
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 bg-[#0F0D24]/80 px-2.5 py-1 rounded-xl border border-[#F5B731]/30">
+                  <span className="text-[10px] font-bold text-[#CBD5E1]">Weekly Activeness:</span>
+                  <span className="text-xs font-extrabold text-[#FDE68A] tabular-nums">
+                    {weeklyAct.toLocaleString()}
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[9px] font-black uppercase tracking-wider shadow-xs ml-1`}
+                  >
+                    {weeklyTier.tag}
+                  </span>
+                </div>
+              </div>
+
+              {/* 1. All Weekly Tags Showcase */}
+              <div className="space-y-1.5 text-left">
+                <div className="flex items-center justify-between text-[11px] font-extrabold text-[#FDE68A]">
+                  <span className="flex items-center gap-1">
+                    <span>🏷️</span> All Weekly Tags
+                  </span>
+                  <span className="text-[10px] text-[#A5B4FC]">
+                    Current Badge: <b className="text-white">{weeklyTier.tag}</b> (+{weeklyTier.bonusCharm} Charm)
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {WEEKLY_ACTIVENESS_TIERS.map((tier) => {
+                    const isUnlocked = weeklyAct >= tier.minActiveness;
+                    const isCurrent = weeklyTier.id === tier.id;
+                    return (
+                      <div
+                        key={tier.id}
+                        className={`flex flex-col items-center justify-between p-2 rounded-xl text-center transition-all ${
+                          isCurrent
+                            ? 'bg-[#312E81] ring-2 ring-[#F5B731] shadow-[0_0_12px_rgba(245,183,49,0.35)]'
+                            : isUnlocked
+                              ? 'bg-[#1E1B4B]/90 border border-[#F5B731]/30'
+                              : 'bg-[#12102E]/60 border border-white/5 opacity-60'
+                        }`}
+                      >
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black tracking-wider shadow-xs mb-1`}
+                        >
+                          {tier.tag}
+                        </span>
+                        <span className="text-[10px] font-bold text-[#FDE68A] leading-tight">
+                          {formatShortNum(tier.minActiveness)}+
+                        </span>
+                        <span className="text-[8.5px] text-[#A5B4FC] font-semibold leading-none mt-0.5">
+                          {tier.bonusCharm > 0 ? `+${tier.bonusCharm}` : 'Base'}
+                        </span>
+                        <span className="text-[8px] font-extrabold mt-1">
+                          {isCurrent ? (
+                            <span className="text-[#34D399]">★ Active</span>
+                          ) : isUnlocked ? (
+                            <span className="text-[#86EFAC]">✓ Ready</span>
+                          ) : (
+                            <span className="text-[#94A3B8]">🔒 {formatShortNum(tier.minActiveness)}</span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2. Custom Family Titles Showcase */}
+              <div className="space-y-1.5 text-left pt-1">
+                <div className="flex items-center justify-between text-[11px] font-extrabold text-[#FDE68A]">
+                  <span className="flex items-center gap-1">
+                    <span>🎖️</span> Family Titles (Leader Selectable)
+                  </span>
+                  <span className="text-[10px] text-[#A5B4FC]">
+                    Active Title: <b className="text-white">{family.familyTitle || 'Royal King'}</b>
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {FAMILY_TITLE_OPTIONS.map((item) => {
+                    const isUnlocked = weeklyAct >= item.minWeeklyActiveness;
+                    const isSelected = (family.familyTitle || 'Royal King') === item.title;
+                    return (
+                      <div
+                        key={item.title}
+                        className={`flex flex-col items-center justify-between p-2 rounded-xl text-center transition-all ${
+                          isSelected
+                            ? 'bg-[#312E81] ring-2 ring-[#38BDF8] shadow-[0_0_12px_rgba(56,189,248,0.35)]'
+                            : isUnlocked
+                              ? 'bg-[#1E1B4B]/80 border border-[#F5B731]/30'
+                              : 'bg-[#12102E]/60 border border-white/5 opacity-60'
+                        }`}
+                      >
+                        <span className="text-base">{item.emoji}</span>
+                        <span className="text-[9.5px] font-bold text-[#FDE68A] truncate max-w-full leading-tight mt-0.5">
+                          {item.title}
+                        </span>
+                        <span className="text-[8.5px] text-[#A5B4FC] mt-0.5">
+                          {formatShortNum(item.minWeeklyActiveness)}+ Wk
+                        </span>
+                        <span className="text-[8px] font-extrabold mt-1">
+                          {isSelected ? (
+                            <span className="text-[#38BDF8]">★ Current</span>
+                          ) : isUnlocked ? (
+                            <span className="text-[#86EFAC]">✓ Unlocked</span>
+                          ) : (
+                            <span className="text-[#94A3B8]">🔒 Locked</span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -3671,30 +3779,138 @@ export function FamilyView({
               </div>
             )}
             {editField === 'title' && (
-              <div className="grid grid-cols-1 gap-2">
-                {FAMILY_TITLE_OPTIONS.map((item) => (
-                  <button
-                    key={item.title}
-                    type="button"
-                    onClick={() => {
-                      if (!isLeader) {
-                        onToast('Only the Family Leader can change family titles.');
-                        return;
-                      }
-                      updateFamily(() => ({ familyTitle: item.title }));
-                      setEditField(null);
-                      onToast(`Family Title set to ${item.title}`);
-                    }}
-                    className={`py-2.5 px-3 rounded-xl text-xs font-extrabold flex items-center justify-between cursor-pointer ${
-                      family.familyTitle === item.title
-                        ? 'bg-[#1E293B] text-[#FDE047]'
-                        : 'bg-[#F5F6FA] text-[#374151]'
-                    }`}
-                  >
-                    <span>{item.emoji} {item.title}</span>
-                    <span className="text-[10px] opacity-75">{item.minWeeklyActiveness.toLocaleString()} Activeness Req</span>
-                  </button>
-                ))}
+              <div className="space-y-3.5 max-h-[70vh] overflow-y-auto pr-0.5">
+                {/* Current Weekly Status */}
+                <div className="rounded-xl bg-[#1E1B4B] p-3 text-white border border-[#F5B731]/40 flex items-center justify-between">
+                  <div>
+                    <p className="text-[10px] text-[#A5B4FC] font-semibold">Current Family Activeness</p>
+                    <p className="text-base font-extrabold text-[#FDE68A] tabular-nums">
+                      {weeklyAct.toLocaleString()} pts
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[10px] text-[#A5B4FC] font-semibold">Active Weekly Tag</p>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[10px] font-black uppercase tracking-wider shadow-xs mt-0.5`}
+                    >
+                      {weeklyTier.tag}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Section 1: All Weekly Tags with required weekly activeness */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#1E1E2E]">
+                    <span>🏷️ All Weekly Tags</span>
+                    <span className="text-[10px] text-[#6B7280]">Awarded by Weekly Activeness</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {WEEKLY_ACTIVENESS_TIERS.map((tier) => {
+                      const isUnlocked = weeklyAct >= tier.minActiveness;
+                      const isCurrent = weeklyTier.id === tier.id;
+                      return (
+                        <div
+                          key={tier.id}
+                          className={`p-2.5 rounded-xl border flex items-center justify-between transition-all ${
+                            isCurrent
+                              ? 'bg-[#EEF2FF] border-[#6366F1] ring-1 ring-[#6366F1]'
+                              : isUnlocked
+                                ? 'bg-[#F0FDF4] border-[#86EFAC]'
+                                : 'bg-[#F9FAFB] border-[#E5E7EB] opacity-75'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[10px] font-black tracking-wider shadow-xs`}
+                            >
+                              {tier.tag}
+                            </span>
+                            <div>
+                              <p className="text-xs font-bold text-[#1E1E2E] leading-tight">
+                                {tier.label}
+                              </p>
+                              <p className="text-[10px] text-[#6B7280] font-semibold">
+                                {tier.minActiveness.toLocaleString()} Activeness Required
+                              </p>
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-xs font-extrabold text-[#D97706] block">
+                              {tier.bonusCharm > 0 ? `+${tier.bonusCharm} Charm` : 'Base Tier'}
+                            </span>
+                            <span className="text-[10px] font-bold">
+                              {isCurrent ? (
+                                <span className="text-[#4F46E5]">★ Current Active</span>
+                              ) : isUnlocked ? (
+                                <span className="text-[#16A34A]">✓ Unlocked</span>
+                              ) : (
+                                <span className="text-[#9CA3AF]">🔒 Need {formatShortNum(tier.minActiveness)}</span>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Section 2: Selectable Family Titles */}
+                <div className="space-y-1.5 pt-1 border-t border-[#EEF0F4]">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#1E1E2E]">
+                    <span>👑 Select Family Title</span>
+                    <span className="text-[10px] text-[#6B7280]">Leader customizable</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    {FAMILY_TITLE_OPTIONS.map((item) => {
+                      const isUnlocked = weeklyAct >= item.minWeeklyActiveness;
+                      const isSelected = (family.familyTitle || 'Royal King') === item.title;
+                      return (
+                        <button
+                          key={item.title}
+                          type="button"
+                          onClick={() => {
+                            if (!isLeader) {
+                              onToast('Only the Family Leader can change family titles.');
+                              return;
+                            }
+                            updateFamily(() => ({ familyTitle: item.title }));
+                            setEditField(null);
+                            onToast(`Family Title set to ${item.title}`);
+                          }}
+                          className={`py-2.5 px-3 rounded-xl text-xs font-extrabold flex items-center justify-between cursor-pointer border transition-all ${
+                            isSelected
+                              ? 'bg-[#1E293B] text-[#FDE047] border-[#FDE047]'
+                              : isUnlocked
+                                ? 'bg-white hover:bg-[#F5F6FA] text-[#1E1E2E] border-[#E5E7EB]'
+                                : 'bg-[#F9FAFB] text-[#6B7280] border-[#E5E7EB]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="text-base">{item.emoji}</span>
+                            <span className="text-xs font-extrabold">{item.title}</span>
+                            {isSelected && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#FDE047]/20 text-[#FDE047] text-[9px] font-bold">
+                                Current
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] opacity-80 block">
+                              {item.minWeeklyActiveness.toLocaleString()} Activeness
+                            </span>
+                            <span className="text-[9px] font-bold">
+                              {isUnlocked ? (
+                                <span className="text-[#16A34A]">✓ Available</span>
+                              ) : (
+                                <span className="text-[#EF4444]">🔒 Need {formatShortNum(item.minWeeklyActiveness)}</span>
+                              )}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
 
