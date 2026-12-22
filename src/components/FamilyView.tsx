@@ -1778,6 +1778,9 @@ export function FamilyView({
         <RoomMemberProfileModal
           target={memberProfileTarget}
           currentUser={user}
+          rooms={rooms}
+          remoteFamilies={remoteFamilies}
+          leaderboard={leaderboard}
           publicProfile={leaderboard.find((p) => p.uid === memberProfileTarget.uid)}
           isOwner={Boolean(appOwnerUids?.has(memberProfileTarget.uid))}
           liveRoom={resolveMemberLiveRoom(memberProfileTarget.uid)}

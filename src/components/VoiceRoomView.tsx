@@ -5602,6 +5602,8 @@ export function VoiceRoomView({
           target={profileTarget}
           currentUser={user}
           room={room}
+          rooms={allRooms}
+          leaderboard={leaderboard}
           publicProfile={leaderboard.find((p) => p.uid === profileTarget.uid)}
           isCelebrity={celebrityUidSet.has(profileTarget.uid)}
           isOwner={isOwnerBadgeUser(profileTarget.uid)}

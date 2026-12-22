@@ -32,6 +32,7 @@ import { InventoryView } from './components/InventoryView';
 import { LioCoinIcon } from './components/LioCoinIcon';
 import { LoginWelcomeScreen } from './components/LoginWelcomeScreen';
 import { MeProfileView } from './components/MeProfileView';
+import { MultiplayerHub, type MultiplayerHubTab } from './components/MultiplayerHub';
 import { OtherView } from './components/OtherView';
 import { ProfileCardModal } from './components/ProfileCardModal';
 import { RankingView } from './components/RankingView';
@@ -83,13 +84,17 @@ import {
   subscribeToUserAccount,
   syncFamilyToFirestore,
   syncUserFamilyBadgeToProfile,
+  syncUserMomentToFirestore,
+  syncUserProfileShowcaseToFirestore,
   syncUserVipBadgeToProfile,
   updateUserProfileInfo,
 } from './lib/firestoreService';
+import { getCharmLevel } from './lib/catalog';
 import {
   calculateVipGrowthFromSpend,
   getFrameRingClass,
   getVipLevel,
+  loadUserBffBonds,
   loadUserExtras,
   saveUserExtras,
   type ShopCategory,
@@ -159,6 +164,9 @@ function LioPlayApp() {
     photoURL?: string;
     shortId?: string;
   } | null>(null);
+  const [multiplayerHubOpen, setMultiplayerHubOpen] = useState(false);
+  const [multiplayerHubTab, setMultiplayerHubTab] = useState<MultiplayerHubTab>('chat');
+  const [lobbyOnlineCount, setLobbyOnlineCount] = useState(0);
   const [extras, setExtras] = useState<UserExtras>(() => loadUserExtras('guest'));
   const [social, setSocial] = useState<SocialStoreData>(() => createDefaultSocialStore());
   const [shopInitialCategory, setShopInitialCategory] = useState<ShopCategory>('relationship');
@@ -176,6 +184,8 @@ function LioPlayApp() {
   const lastLocalFamilyMutationRef = useRef(0);
   const lastBannerSeenRef = useRef<string>('');
   const claimingGiftIdsRef = useRef<Set<string>>(new Set());
+  const lastShowcaseHashRef = useRef<string>('');
+  const syncedMomentIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -664,7 +674,7 @@ function LioPlayApp() {
     };
   }, [user?.uid, showToast]);
 
-  // Publish current user's Family tag & weekly tier badge to publicProfiles so other players see it everywhere
+  // Publish current user's Family tag, role & weekly tier badge to publicProfiles so other players see it everywhere
   useEffect(() => {
     if (!user?.uid) return;
     syncUserFamilyBadgeToProfile(user.uid, social.family).catch(() => {});
@@ -675,6 +685,7 @@ function LioPlayApp() {
     social.family.tag,
     social.family.name,
     social.family.level,
+    social.family.role,
     social.family.weeklyActiveness,
   ]);
 
@@ -686,6 +697,122 @@ function LioPlayApp() {
       vipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : 0,
     }).catch(() => {});
   }, [user?.uid, extras.vipActive, extras.vipGrowth]);
+
+  // Publish current user's public showcase (Gender, Region, BFF, Moments, Gift Wall & Guards)
+  // so other users tapping their profile see complete real data across devices.
+  useEffect(() => {
+    if (!user?.uid) return;
+    const timer = window.setTimeout(() => {
+      const bffBonds = loadUserBffBonds(user.uid);
+      const compactBff = bffBonds.slice(0, 6).map((b, idx) => ({
+        id: b.id,
+        name: (b.partnerName || 'BFF').slice(0, 30),
+        photo: typeof b.partnerPhoto === 'string' && b.partnerPhoto.length <= 250 ? b.partnerPhoto : '',
+        level: Math.max(1, Math.floor((b.exp || 0) / 1000) + 1),
+        theme: b.tagId === 'bro' || b.tagId === 'guardian' || idx === 1 ? 'blue' : 'pink',
+        art: idx % 3 === 2 ? 'plane' : 'room',
+      }));
+      const bffSummary = JSON.stringify(compactBff);
+
+      const compactMoments = social.moments.slice(0, 8).map((m) => ({
+        id: m.id,
+        text: (m.text || '').slice(0, 140),
+        mood: (m.mood || 'Vibing').slice(0, 20),
+        likes: Number(m.likes || 0),
+        createdAt: Number(m.createdAt || Date.now()),
+        mediaUrl: typeof m.mediaUrl === 'string' && m.mediaUrl.length <= 250 ? m.mediaUrl : undefined,
+      }));
+      const momentsSummary = JSON.stringify(compactMoments);
+
+      // Aggregate real received gifts into Gift Wall + Top Guards summaries
+      const byId: Record<string, number> = {};
+      let giftTotal = 0;
+      const guardMap = new Map<
+        string,
+        { uid: string; name: string; photoURL: string; charmGifted: number; giftCount: number }
+      >();
+      const profileMap = new Map(leaderboard.map((p) => [p.uid, p]));
+      for (const g of giftsReceived) {
+        const qty = Number(g.quantity || 1);
+        giftTotal += qty;
+        byId[g.giftTypeId] = (byId[g.giftTypeId] || 0) + qty;
+        const sUid = g.senderUid || 'unknown';
+        const gain = Number(g.charmAwarded || g.coinCost || 0);
+        const prof = profileMap.get(sUid);
+        const prev = guardMap.get(sUid);
+        if (prev) {
+          prev.charmGifted += gain;
+          prev.giftCount += qty;
+        } else {
+          guardMap.set(sUid, {
+            uid: sUid,
+            name: (prof?.displayName || g.senderName || 'Supporter').slice(0, 30),
+            photoURL: typeof prof?.photoURL === 'string' && prof.photoURL.length <= 260 ? prof.photoURL : '',
+            charmGifted: gain,
+            giftCount: qty,
+          });
+        }
+      }
+      const charmLvl = getCharmLevel(user.charmPoints || 0);
+      const giftWallSummary = JSON.stringify({
+        total: giftTotal,
+        star: Math.max(Object.keys(byId).length, Math.floor(charmLvl + giftTotal)),
+        byId,
+      });
+      const guardsSummary = JSON.stringify(
+        Array.from(guardMap.values())
+          .sort((a, b) => b.charmGifted - a.charmGifted)
+          .slice(0, 6),
+      );
+
+      const payload = {
+        gender: social.profileMeta.gender || 'Prefer not to say',
+        region: social.profileMeta.region || 'India',
+        partnerName: social.partnerName || '',
+        bffName: social.bffName || '',
+        bffSummary,
+        momentsCount: social.moments.length,
+        momentsSummary,
+        giftWallSummary,
+        guardsSummary,
+      };
+      const hash = JSON.stringify(payload);
+      if (hash !== lastShowcaseHashRef.current) {
+        lastShowcaseHashRef.current = hash;
+        syncUserProfileShowcaseToFirestore(user.uid, payload).catch(() => {});
+      }
+
+      // Sync recent moments (including compressed gallery photos) to public subcollection
+      for (const m of social.moments.slice(0, 8)) {
+        if (!syncedMomentIdsRef.current.has(m.id)) {
+          syncedMomentIdsRef.current.add(m.id);
+          syncUserMomentToFirestore(user.uid, {
+            id: m.id,
+            authorName: m.authorName || user.displayName,
+            authorPhoto: m.authorPhoto || user.photoURL,
+            text: m.text,
+            mood: m.mood,
+            mediaUrl: m.mediaUrl,
+            likes: m.likes,
+            createdAt: m.createdAt,
+          }).catch(() => {});
+        }
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    user?.uid,
+    user?.displayName,
+    user?.photoURL,
+    user?.charmPoints,
+    social.profileMeta.gender,
+    social.profileMeta.region,
+    social.partnerName,
+    social.bffName,
+    social.moments,
+    giftsReceived,
+    leaderboard,
+  ]);
 
   // Automatic build/server version detection so other phones auto-refresh when updates are pushed
   useEffect(() => {
@@ -920,6 +1047,38 @@ function LioPlayApp() {
       // ignore URL parsing
     }
   }, [rooms, activeRoom, user, recordRecentRoom]);
+
+  const openMultiplayerHub = useCallback(
+    (nextTab: MultiplayerHubTab = 'chat') => {
+      if (!user) {
+        setAuthOpen(true);
+        return;
+      }
+      setMultiplayerHubTab(nextTab);
+      setMultiplayerHubOpen(true);
+    },
+    [user],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const fetchLobbyLive = () => {
+      fetch('/api/lobby/live')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (active && data && typeof data.onlineCount === 'number') {
+            setLobbyOnlineCount(data.onlineCount);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchLobbyLive();
+    const timer = window.setInterval(fetchLobbyLive, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const handleOpenUserProfile = useCallback(
     (target: RoomMemberTarget) => {
@@ -1690,6 +1849,8 @@ function LioPlayApp() {
             onOpenVip={() => setTab('vip')}
             onClaimDaily={handleClaimDaily}
             onOpenUserProfile={handleOpenUserProfile}
+            onOpenMultiplayerHub={openMultiplayerHub}
+            lobbyOnlineCount={lobbyOnlineCount}
           />
         ) : tab === 'rooms' ? (
           <RoomsLobby
@@ -1736,6 +1897,7 @@ function LioPlayApp() {
             onOpenPartner={() => setTab('partner')}
             onOpenUserProfile={handleOpenUserProfile}
             onOpenDirectChat={(target) => setActiveDirectChatFriend(target)}
+            onOpenMultiplayerHub={openMultiplayerHub}
             onToast={(msg) => showToast(msg)}
             onClaimWelcomeRedPacket={async () => {
               if (!user) return { success: false, newCoins: 0 };
@@ -2369,6 +2531,9 @@ function LioPlayApp() {
         <RoomMemberProfileModal
           target={globalProfileTarget}
           currentUser={user}
+          rooms={rooms}
+          remoteFamilies={remoteFamilies}
+          leaderboard={leaderboard}
           publicProfile={leaderboard.find((p) => p.uid === globalProfileTarget.uid)}
           isOwner={appOwnerUids.has(globalProfileTarget.uid)}
           liveRoom={getUserLiveRoom(globalProfileTarget.uid)}
@@ -2399,6 +2564,32 @@ function LioPlayApp() {
           liveRoomTitle={getUserLiveRoom(activeDirectChatFriend.uid)?.title || null}
           onClose={() => setActiveDirectChatFriend(null)}
           onOpenProfile={handleOpenUserProfile}
+          onToast={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* Real-Time Global Multiplayer Hub (World Chat, Games, Voice Rooms, Online Players) */}
+      {multiplayerHubOpen && user && (
+        <MultiplayerHub
+          user={user}
+          vipLevel={extras.vipActive ? getVipLevel(extras.vipGrowth) : 0}
+          rooms={rooms}
+          myRoom={myOwnedRoom}
+          initialTab={multiplayerHubTab}
+          onClose={() => setMultiplayerHubOpen(false)}
+          onSelectRoom={(room) => {
+            setMultiplayerHubOpen(false);
+            handleSelectRoom(room);
+          }}
+          onOpenCreateRoom={() => {
+            setMultiplayerHubOpen(false);
+            openCreateRoomOrExisting();
+          }}
+          onOpenUserProfile={handleOpenUserProfile}
+          onOpenDirectChat={(target) => {
+            setMultiplayerHubOpen(false);
+            setActiveDirectChatFriend(target);
+          }}
           onToast={(msg) => showToast(msg)}
         />
       )}

@@ -3,7 +3,9 @@ import {
   CalendarCheck,
   Check,
   Crown,
+  Gamepad2,
   Gift,
+  Globe,
   Mic,
   Plus,
   Radio,
@@ -35,6 +37,8 @@ interface HomeLobbyProps {
   onOpenVip: () => void;
   onClaimDaily: () => Promise<void>;
   onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
+  onOpenMultiplayerHub?: (tab: 'chat' | 'games' | 'voice' | 'online') => void;
+  lobbyOnlineCount?: number;
 }
 
 const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
@@ -56,6 +60,8 @@ export function HomeLobby({
   onOpenVip,
   onClaimDaily: _onClaimDaily,
   onOpenUserProfile,
+  onOpenMultiplayerHub,
+  lobbyOnlineCount = 0,
 }: HomeLobbyProps) {
   const [onlineFriendsOpen, setOnlineFriendsOpen] = useState(false);
   const [friendSearch, setFriendSearch] = useState('');
@@ -234,6 +240,66 @@ export function HomeLobby({
           </div>
         </div>
       </section>
+
+      {/* Live Multiplayer Hub: World Chat · Play Games · Talk Live */}
+      {onOpenMultiplayerHub && (
+        <section className="rounded-3xl bg-gradient-to-br from-[#1C162B] via-[#191326] to-[#131824] border border-[#2EC4B6]/30 p-3.5 sm:p-4 shadow-xl space-y-3">
+          <div className="flex items-center justify-between gap-2 px-0.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#2EC4B6] to-[#0D9488] flex items-center justify-center shrink-0 shadow">
+                <Globe className="w-4 h-4 text-white" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-extrabold text-[#F7F5F0] truncate">
+                  Live Multiplayer Hub
+                </h3>
+                <p className="text-[11px] text-[#A9A4B2] truncate">
+                  Sabke saath baat karo, game khelo &amp; message bhejo
+                </p>
+              </div>
+            </div>
+            {lobbyOnlineCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onOpenMultiplayerHub('online')}
+                className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-[10px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer hover:bg-emerald-500/25 transition-colors tabular-nums"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                {lobbyOnlineCount} live
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => onOpenMultiplayerHub('chat')}
+              className="rounded-2xl bg-gradient-to-br from-[#12313B] to-[#0C1F27] hover:brightness-115 border border-[#2EC4B6]/35 px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+            >
+              <Globe className="w-5 h-5 text-[#5EEAD4]" />
+              <span className="text-xs font-bold text-[#F7F5F0]">World Chat</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenMultiplayerHub('games')}
+              className="rounded-2xl bg-gradient-to-br from-[#352512] to-[#21170C] hover:brightness-115 border border-[#F5B731]/35 px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+            >
+              <Gamepad2 className="w-5 h-5 text-[#FDE68A]" />
+              <span className="text-xs font-bold text-[#F7F5F0]">Play Games</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenMultiplayerHub('voice')}
+              className="rounded-2xl bg-gradient-to-br from-[#2B1938] to-[#1A0F24] hover:brightness-115 border border-[#C964FF]/35 px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+            >
+              <Mic className="w-5 h-5 text-[#E9A8FF]" />
+              <span className="text-xs font-bold text-[#F7F5F0]">Talk Live</span>
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Main Action Cards (Voice Rooms · Gift & Charm · Lio Coin Store) */}
       <section className="grid grid-cols-2 gap-3.5">

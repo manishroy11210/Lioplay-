@@ -109,8 +109,11 @@ service cloud.firestore {
           'uid', 'displayName', 'photoURL', 'bio', 'charmPoints',
           'charmLevel', 'giftsSentCount', 'giftsReceivedCount',
           'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints',
-          'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag',
+          'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag', 'familyRole',
           'vipActive', 'vipLevel',
+          'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
+          'momentsCount', 'momentsSummary',
+          'giftWallSummary', 'guardsSummary',
           'celebrityDates', 'banned', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
@@ -129,11 +132,40 @@ service cloud.firestore {
         && isOptionalString(data, 'familyName', 40)
         && (!('familyLevel' in data) || (data.familyLevel is number && data.familyLevel >= 0 && data.familyLevel <= 12))
         && isOptionalString(data, 'familyWeeklyTag', 16)
+        && isOptionalString(data, 'familyRole', 20)
         && isOptionalBool(data, 'vipActive')
         && (!('vipLevel' in data) || (data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12))
+        && isOptionalString(data, 'gender', 24)
+        && isOptionalString(data, 'region', 40)
+        && isOptionalString(data, 'partnerName', 50)
+        && isOptionalString(data, 'bffName', 50)
+        && isOptionalString(data, 'bffSummary', 2000)
+        && (!('momentsCount' in data) || (data.momentsCount is number && data.momentsCount >= 0 && data.momentsCount <= 10000))
+        && isOptionalString(data, 'momentsSummary', 3200)
+        && isOptionalString(data, 'giftWallSummary', 2500)
+        && isOptionalString(data, 'guardsSummary', 2500)
         && (!('celebrityDates' in data) || (data.celebrityDates is list && data.celebrityDates.size() <= 31))
         && isOptionalBool(data, 'banned')
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicMoment(data, userId, momentId) {
+      return data.keys().hasAll([
+          'momentId', 'authorUid', 'authorName', 'text', 'mood', 'likes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'momentId', 'authorUid', 'authorName', 'authorPhoto',
+          'text', 'mood', 'mediaUrl', 'likes', 'createdAt'
+        ])
+        && data.momentId is string && data.momentId == momentId && isValidRoomId(data.momentId)
+        && data.authorUid is string && data.authorUid == userId && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 50
+        && isOptionalString(data, 'authorPhoto', 400)
+        && data.text is string && data.text.size() <= 300
+        && data.mood is string && data.mood.size() <= 30
+        && isOptionalString(data, 'mediaUrl', 150000)
+        && data.likes is number && data.likes >= 0 && data.likes <= 10000000
+        && data.createdAt is number && data.createdAt >= 0;
     }
 
     function isValidVoiceRoom(data, roomId) {
@@ -461,8 +493,11 @@ service cloud.firestore {
           || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'displayName', 'photoURL', 'bio', 'charmPoints', 'charmLevel', 'giftsSentCount',
             'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints',
-            'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag',
+            'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag', 'familyRole',
             'vipActive', 'vipLevel',
+            'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
+            'momentsCount', 'momentsSummary',
+            'giftWallSummary', 'guardsSummary',
             'celebrityDates', 'updatedAt'
           ]))
           || (isSignedIn() && userId != request.auth.uid
@@ -471,6 +506,18 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['giftsReceivedCount', 'updatedAt']))
         );
       allow delete: if false;
+
+      match /moments/{momentId} {
+        allow get: if isValidId(userId) && isValidRoomId(momentId)
+          && exists(/databases/$(database)/documents/publicProfiles/$(userId));
+        allow list: if isValidId(userId) && isSignedIn()
+          && resource.data.authorUid == userId;
+        allow create, update: if isValidId(userId) && isValidRoomId(momentId)
+          && isOwner(userId)
+          && isValidPublicMoment(incoming(), userId, momentId)
+          && exists(/databases/$(database)/documents/publicProfiles/$(userId));
+        allow delete: if isValidId(userId) && isValidRoomId(momentId) && isOwner(userId);
+      }
     }
 
     // 3. Persistent Voice Rooms
@@ -541,10 +588,9 @@ service cloud.firestore {
 
     // 4. Gift Records with Atomic Lucky Receiver Reward Claiming
     match /gifts/{giftId} {
-      allow get: if isValidRoomId(giftId) && isSignedIn()
-        && (isAdmin() || existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid);
+      allow get: if isValidRoomId(giftId) && isSignedIn();
       allow list: if isSignedIn() && (
-        (isAdmin() && resource.data.coinCost >= 0)
+        resource.data.coinCost >= 0
         || resource.data.senderUid == request.auth.uid
         || resource.data.recipientUid == request.auth.uid
       );

@@ -21,6 +21,7 @@ import {
   getEffectiveDailyCharm,
   getEffectiveYesterdayCharm,
   getWeeklyActivenessTier,
+  getYesterdayDateKey,
 } from '../lib/dateKeys';
 import { getCharmLevel } from '../lib/catalog';
 import { CharmTierIcon } from './CharmBadge';
@@ -760,12 +761,27 @@ export function RankingView({
     setPeriodByCat((prev) => ({ ...prev, [category]: val }));
   };
 
+  const yesterdayTop1Global = useMemo(() => {
+    const withYesterday = leaderboard
+      .filter((p) => getEffectiveYesterdayCharm(p) > 0)
+      .sort((a, b) => {
+        const diff = getEffectiveYesterdayCharm(b) - getEffectiveYesterdayCharm(a);
+        if (diff !== 0) return diff;
+        return (b.charmPoints || 0) - (a.charmPoints || 0);
+      });
+    return withYesterday[0] || null;
+  }, [leaderboard]);
+
   const topCelebrityUidSet = useMemo(() => {
     const top = [...leaderboard]
       .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0))
       .slice(0, 12);
-    return new Set(top.map((p) => p.uid));
-  }, [leaderboard]);
+    const set = new Set(top.map((p) => p.uid));
+    if (yesterdayTop1Global) {
+      set.add(yesterdayTop1Global.uid);
+    }
+    return set;
+  }, [leaderboard, yesterdayTop1Global]);
 
   const rows: RankRow[] = useMemo(() => {
     if (category === 'popularity') {
@@ -793,11 +809,58 @@ export function RankingView({
 
       const finalRows = sorted.filter((p) => getScore(p) > 0);
 
-      const celebrityFiltered = activePeriod === 'Celebrity'
-        ? finalRows.filter((p) => (p.celebrityDates?.length || 0) > 0)
-        : finalRows;
+      if (activePeriod === 'Celebrity') {
+        const yesterdayTop1 =
+          filteredBase
+            .filter((p) => getEffectiveYesterdayCharm(p) > 0)
+            .sort((a, b) => {
+              const diff = getEffectiveYesterdayCharm(b) - getEffectiveYesterdayCharm(a);
+              if (diff !== 0) return diff;
+              return (b.charmPoints || 0) - (a.charmPoints || 0);
+            })[0] || null;
 
-      return celebrityFiltered.map((p, idx) => ({
+        const yesterdayKey = getYesterdayDateKey();
+        const seen = new Set<string>();
+        const celebrityProfiles: Array<{ profile: PublicProfile; dateLabel: string; score: number }> = [];
+
+        if (yesterdayTop1) {
+          seen.add(yesterdayTop1.uid);
+          celebrityProfiles.push({
+            profile: yesterdayTop1,
+            dateLabel: formatShortDayMonth(yesterdayKey),
+            score: getEffectiveYesterdayCharm(yesterdayTop1),
+          });
+        }
+
+        for (const p of finalRows) {
+          if (seen.has(p.uid)) continue;
+          if ((p.celebrityDates?.length || 0) > 0) {
+            seen.add(p.uid);
+            celebrityProfiles.push({
+              profile: p,
+              dateLabel: p.celebrityDates?.[0]
+                ? formatShortDayMonth(p.celebrityDates[0])
+                : formatShortDayMonth(yesterdayKey),
+              score: getScore(p),
+            });
+          }
+        }
+
+        return celebrityProfiles.map(({ profile: p, dateLabel, score }) => ({
+          id: p.uid,
+          name: p.displayName,
+          scoreValue: score,
+          photoURL: p.photoURL,
+          familyTag: p.familyTag,
+          weeklyTierTag: p.familyWeeklyTag,
+          isCelebrity: true,
+          celebrityDateLabel: dateLabel,
+          levelNumber: getCharmLevel(p.charmPoints),
+          vipLevel: p.vipActive ? p.vipLevel : undefined,
+        }));
+      }
+
+      return finalRows.map((p, idx) => ({
         id: p.uid,
         name: p.displayName,
         scoreValue: getScore(p),

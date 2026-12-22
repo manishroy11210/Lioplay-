@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -327,8 +328,557 @@ async function startServer() {
     res.json({ rooms: summary });
   });
 
+  app.get('/api/lobby/live', (_req, res) => {
+    const uniqueUsers = new Map<string, { userId: string; displayName: string; photoURL?: string; vipLevel: number }>();
+    for (const p of lobbyClients.values()) {
+      uniqueUsers.set(p.userId, {
+        userId: p.userId,
+        displayName: p.displayName,
+        photoURL: p.photoURL,
+        vipLevel: p.vipLevel || 0,
+      });
+    }
+    res.json({
+      onlineCount: uniqueUsers.size,
+      users: Array.from(uniqueUsers.values()),
+      messageCount: worldMessages.length,
+    });
+  });
+
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  const lobbyWss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+      if (pathname === '/ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else if (pathname === '/ws-lobby') {
+        lobbyWss.handleUpgrade(request, socket, head, (ws) => {
+          lobbyWss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  // ============ GLOBAL MULTIPLAYER LOBBY (/ws-lobby) ============
+  // Real-time World Chat, Online Presence, Tic-Tac-Toe, Dice Duel & Live Quiz Battle
+
+  interface LobbyClient {
+    clientId: string;
+    userId: string;
+    displayName: string;
+    photoURL?: string;
+    vipLevel: number;
+    ws: WebSocket;
+  }
+
+  interface WorldChatMsg {
+    id: string;
+    senderUid: string;
+    senderName: string;
+    senderPhoto?: string;
+    vipLevel: number;
+    text: string;
+    kind: 'chat' | 'system' | 'room_invite' | 'game';
+    roomId?: string;
+    roomTitle?: string;
+    createdAt: number;
+  }
+
+  interface LobbyPlayer {
+    userId: string;
+    displayName: string;
+    photoURL?: string;
+    vipLevel: number;
+  }
+
+  interface TicTacToeState {
+    board: Array<'X' | 'O' | null>;
+    players: { X: LobbyPlayer | null; O: LobbyPlayer | null };
+    turn: 'X' | 'O';
+    winner: 'X' | 'O' | 'draw' | null;
+    winningLine: number[] | null;
+    roundId: number;
+  }
+
+  interface DicePlayerEntry {
+    userId: string;
+    displayName: string;
+    photoURL?: string;
+    dice: [number, number] | null;
+    total: number | null;
+    rolledAt: number | null;
+  }
+
+  interface DiceDuelState {
+    status: 'waiting' | 'finished';
+    players: DicePlayerEntry[];
+    winners: string[];
+    roundId: number;
+  }
+
+  interface QuizQuestion {
+    q: string;
+    options: string[];
+    answer: number;
+  }
+
+  const QUIZ_BANK: QuizQuestion[] = [
+    { q: 'Bharat ki rajdhani (Capital) kya hai?', options: ['Mumbai', 'New Delhi', 'Kolkata', 'Jaipur'], answer: 1 },
+    { q: 'Duniya ka sabse bada ocean kaunsa hai?', options: ['Atlantic', 'Indian', 'Pacific', 'Arctic'], answer: 2 },
+    { q: 'Cricket me ek team me kitne players khelte hain?', options: ['9', '10', '11', '12'], answer: 2 },
+    { q: 'Surya (Sun) se sabse kareeb planet kaunsa hai?', options: ['Venus', 'Mars', 'Mercury', 'Earth'], answer: 2 },
+    { q: '7 × 8 kitna hota hai?', options: ['54', '56', '58', '64'], answer: 1 },
+    { q: 'Rainbow (Indradhanush) me kitne rang hote hain?', options: ['5', '6', '7', '8'], answer: 2 },
+    { q: 'Taj Mahal kis shehar me sthit hai?', options: ['Delhi', 'Agra', 'Jaipur', 'Lucknow'], answer: 1 },
+    { q: 'Ek ghante me kitne seconds hote hain?', options: ['600', '1800', '3600', '4200'], answer: 2 },
+    { q: 'Hamare Solar System ka Red Planet kaunsa hai?', options: ['Mars', 'Jupiter', 'Saturn', 'Venus'], answer: 0 },
+    { q: 'Sabse tez daudne wala janwar kaunsa hai?', options: ['Lion', 'Tiger', 'Cheetah', 'Horse'], answer: 2 },
+    { q: 'India ka National Bird kya hai?', options: ['Eagle', 'Peacock', 'Parrot', 'Swan'], answer: 1 },
+    { q: 'Computer ka dimag (brain) kise kehte hain?', options: ['RAM', 'Monitor', 'CPU', 'Mouse'], answer: 2 },
+    { q: 'Saal ka sabse chhota mahina kaunsa hota hai?', options: ['January', 'February', 'April', 'June'], answer: 1 },
+    { q: 'Oxygen ka chemical symbol kya hai?', options: ['O', 'Ox', 'H', 'C'], answer: 0 },
+    { q: 'Chess board par kul kitne squares hote hain?', options: ['48', '56', '64', '72'], answer: 2 },
+  ];
+
+  interface QuizState {
+    status: 'idle' | 'question' | 'reveal';
+    questionIndex: number;
+    questionNumber: number;
+    totalQuestions: number;
+    questionText: string;
+    options: string[];
+    correctOption: number | null;
+    endsAt: number;
+    answeredBy: Record<string, { choice: number; points: number; correct: boolean }>;
+    scores: Record<string, { userId: string; displayName: string; photoURL?: string; score: number }>;
+  }
+
+  const lobbyClients = new Map<string, LobbyClient>();
+  const worldMessages: WorldChatMsg[] = [];
+  let quizTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const tttState: TicTacToeState = {
+    board: Array(9).fill(null),
+    players: { X: null, O: null },
+    turn: 'X',
+    winner: null,
+    winningLine: null,
+    roundId: 1,
+  };
+
+  const diceState: DiceDuelState = {
+    status: 'waiting',
+    players: [],
+    winners: [],
+    roundId: 1,
+  };
+
+  const quizState: QuizState = {
+    status: 'idle',
+    questionIndex: -1,
+    questionNumber: 0,
+    totalQuestions: 5,
+    questionText: '',
+    options: [],
+    correctOption: null,
+    endsAt: 0,
+    answeredBy: {},
+    scores: {},
+  };
+
+  const TTT_LINES = [
+    [0, 1, 2], [3, 4, 5], [6, 7, 8],
+    [0, 3, 6], [1, 4, 7], [2, 5, 8],
+    [0, 4, 8], [2, 4, 6],
+  ];
+
+  function checkTttWinner(board: Array<'X' | 'O' | null>): { winner: 'X' | 'O' | 'draw' | null; line: number[] | null } {
+    for (const line of TTT_LINES) {
+      const [a, b, c] = line;
+      if (board[a] && board[a] === board[b] && board[a] === board[c]) {
+        return { winner: board[a], line };
+      }
+    }
+    if (board.every((cell) => cell !== null)) {
+      return { winner: 'draw', line: null };
+    }
+    return { winner: null, line: null };
+  }
+
+  function getLobbyOnlinePlayers(): LobbyPlayer[] {
+    const map = new Map<string, LobbyPlayer>();
+    for (const c of lobbyClients.values()) {
+      map.set(c.userId, {
+        userId: c.userId,
+        displayName: c.displayName,
+        photoURL: c.photoURL,
+        vipLevel: c.vipLevel,
+      });
+    }
+    return Array.from(map.values());
+  }
+
+  function serializeQuiz() {
+    return {
+      status: quizState.status,
+      questionNumber: quizState.questionNumber,
+      totalQuestions: quizState.totalQuestions,
+      questionText: quizState.questionText,
+      options: quizState.options,
+      correctOption: quizState.status === 'reveal' ? quizState.correctOption : null,
+      endsAt: quizState.endsAt,
+      answeredUids: Object.keys(quizState.answeredBy),
+      scores: Object.values(quizState.scores).sort((a, b) => b.score - a.score).slice(0, 12),
+    };
+  }
+
+  function serializeLobbySnapshot() {
+    return {
+      onlinePlayers: getLobbyOnlinePlayers(),
+      messages: worldMessages.slice(-80),
+      ttt: tttState,
+      dice: diceState,
+      quiz: serializeQuiz(),
+    };
+  }
+
+  function broadcastLobby(payload: Record<string, unknown>) {
+    const raw = JSON.stringify(payload);
+    for (const c of lobbyClients.values()) {
+      if (c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(raw);
+      }
+    }
+  }
+
+  function pushWorldMessage(msg: WorldChatMsg) {
+    worldMessages.push(msg);
+    if (worldMessages.length > 80) {
+      worldMessages.splice(0, worldMessages.length - 80);
+    }
+    broadcastLobby({ type: 'world:message', message: msg });
+  }
+
+  function scheduleNextQuizQuestion(startFresh = false) {
+    if (quizTimer) {
+      clearTimeout(quizTimer);
+      quizTimer = null;
+    }
+    if (startFresh) {
+      quizState.questionNumber = 0;
+      quizState.scores = {};
+    }
+    quizState.questionNumber += 1;
+    if (quizState.questionNumber > quizState.totalQuestions) {
+      quizState.status = 'idle';
+      quizState.questionText = '';
+      quizState.options = [];
+      quizState.correctOption = null;
+      quizState.endsAt = 0;
+      quizState.answeredBy = {};
+      const top = Object.values(quizState.scores).sort((a, b) => b.score - a.score)[0];
+      if (top && top.score > 0) {
+        pushWorldMessage({
+          id: `sys_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          senderUid: 'system',
+          senderName: 'Quiz Arena',
+          vipLevel: 0,
+          text: `${top.displayName} won Live Quiz Battle with ${top.score} pts! 🏆`,
+          kind: 'game',
+          createdAt: Date.now(),
+        });
+      }
+      broadcastLobby({ type: 'game:quiz', quiz: serializeQuiz() });
+      return;
+    }
+
+    const nextIdx = crypto.randomInt(0, QUIZ_BANK.length);
+    const chosen = QUIZ_BANK[nextIdx === quizState.questionIndex ? (nextIdx + 1) % QUIZ_BANK.length : nextIdx];
+    quizState.questionIndex = QUIZ_BANK.indexOf(chosen);
+    quizState.status = 'question';
+    quizState.questionText = chosen.q;
+    quizState.options = chosen.options;
+    quizState.correctOption = chosen.answer;
+    quizState.endsAt = Date.now() + 15000;
+    quizState.answeredBy = {};
+    broadcastLobby({ type: 'game:quiz', quiz: serializeQuiz() });
+
+    quizTimer = setTimeout(() => {
+      quizState.status = 'reveal';
+      quizState.endsAt = Date.now() + 4000;
+      broadcastLobby({ type: 'game:quiz', quiz: serializeQuiz() });
+      quizTimer = setTimeout(() => scheduleNextQuizQuestion(false), 4000);
+    }, 15000);
+  }
+
+  lobbyWss.on('connection', (ws: WebSocket) => {
+    let clientId: string | null = null;
+
+    const leaveLobby = () => {
+      if (!clientId) return;
+      const existing = lobbyClients.get(clientId);
+      lobbyClients.delete(clientId);
+      clientId = null;
+      if (existing) {
+        const stillOnline = Array.from(lobbyClients.values()).some((c) => c.userId === existing.userId);
+        if (!stillOnline) {
+          broadcastLobby({ type: 'lobby:presence', onlinePlayers: getLobbyOnlinePlayers() });
+        }
+      }
+    };
+
+    ws.on('message', (data) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+      const type = String(msg.type || '');
+
+      if (type === 'lobby:join') {
+        leaveLobby();
+        const userId = sanitizeText(msg.userId, 128);
+        const displayName = sanitizeText(msg.displayName, 50) || 'Player';
+        const photoURL = sanitizeText(msg.photoURL, 360) || undefined;
+        const vipLevel = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || 0)));
+        if (!userId) return;
+        clientId = `lb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        lobbyClients.set(clientId, { clientId, userId, displayName, photoURL, vipLevel, ws });
+        ws.send(JSON.stringify({ type: 'lobby:init', ...serializeLobbySnapshot() }));
+        broadcastLobby({ type: 'lobby:presence', onlinePlayers: getLobbyOnlinePlayers() });
+        return;
+      }
+
+      if (!clientId) return;
+      const sender = lobbyClients.get(clientId);
+      if (!sender) return;
+
+      if (type === 'world:send') {
+        const text = sanitizeText(msg.text, 280);
+        if (!text) return;
+        const kind = msg.kind === 'room_invite' ? 'room_invite' : 'chat';
+        const roomId = kind === 'room_invite' ? sanitizeText(msg.roomId, 80) || undefined : undefined;
+        const roomTitle = kind === 'room_invite' ? sanitizeText(msg.roomTitle, 60) || undefined : undefined;
+        pushWorldMessage({
+          id: `wm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          senderUid: sender.userId,
+          senderName: sender.displayName,
+          senderPhoto: sender.photoURL,
+          vipLevel: sender.vipLevel,
+          text,
+          kind,
+          roomId,
+          roomTitle,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      // ---- Tic-Tac-Toe ----
+      if (type === 'ttt:join') {
+        const slot = msg.slot === 'O' ? 'O' : 'X';
+        if (tttState.players[slot] && tttState.players[slot]?.userId !== sender.userId) return;
+        if (tttState.players.X?.userId === sender.userId) tttState.players.X = null;
+        if (tttState.players.O?.userId === sender.userId) tttState.players.O = null;
+        tttState.players[slot] = {
+          userId: sender.userId,
+          displayName: sender.displayName,
+          photoURL: sender.photoURL,
+          vipLevel: sender.vipLevel,
+        };
+        if (tttState.winner) {
+          tttState.board = Array(9).fill(null);
+          tttState.turn = 'X';
+          tttState.winner = null;
+          tttState.winningLine = null;
+          tttState.roundId += 1;
+        }
+        broadcastLobby({ type: 'game:ttt', ttt: tttState });
+        return;
+      }
+
+      if (type === 'ttt:leave') {
+        if (tttState.players.X?.userId === sender.userId) tttState.players.X = null;
+        if (tttState.players.O?.userId === sender.userId) tttState.players.O = null;
+        tttState.board = Array(9).fill(null);
+        tttState.turn = 'X';
+        tttState.winner = null;
+        tttState.winningLine = null;
+        broadcastLobby({ type: 'game:ttt', ttt: tttState });
+        return;
+      }
+
+      if (type === 'ttt:move') {
+        if (tttState.winner) return;
+        if (!tttState.players.X || !tttState.players.O) return;
+        const activePlayer = tttState.players[tttState.turn];
+        if (!activePlayer || activePlayer.userId !== sender.userId) return;
+        const index = Number(msg.index);
+        if (!Number.isInteger(index) || index < 0 || index > 8) return;
+        if (tttState.board[index] !== null) return;
+
+        tttState.board[index] = tttState.turn;
+        const result = checkTttWinner(tttState.board);
+        if (result.winner) {
+          tttState.winner = result.winner;
+          tttState.winningLine = result.line;
+          if (result.winner === 'X' || result.winner === 'O') {
+            const winPlayer = tttState.players[result.winner];
+            if (winPlayer) {
+              pushWorldMessage({
+                id: `sys_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                senderUid: 'system',
+                senderName: 'Tic-Tac-Toe',
+                vipLevel: 0,
+                text: `${winPlayer.displayName} won Tic-Tac-Toe (${result.winner})! 🎉`,
+                kind: 'game',
+                createdAt: Date.now(),
+              });
+            }
+          }
+        } else {
+          tttState.turn = tttState.turn === 'X' ? 'O' : 'X';
+        }
+        broadcastLobby({ type: 'game:ttt', ttt: tttState });
+        return;
+      }
+
+      if (type === 'ttt:reset') {
+        const isParticipant =
+          tttState.players.X?.userId === sender.userId ||
+          tttState.players.O?.userId === sender.userId;
+        if (!isParticipant && (tttState.players.X || tttState.players.O)) return;
+        tttState.board = Array(9).fill(null);
+        tttState.turn = 'X';
+        tttState.winner = null;
+        tttState.winningLine = null;
+        tttState.roundId += 1;
+        broadcastLobby({ type: 'game:ttt', ttt: tttState });
+        return;
+      }
+
+      // ---- Dice Duel ----
+      if (type === 'dice:join') {
+        if (diceState.status === 'finished') {
+          diceState.status = 'waiting';
+          diceState.players = [];
+          diceState.winners = [];
+          diceState.roundId += 1;
+        }
+        if (diceState.players.some((p) => p.userId === sender.userId)) return;
+        if (diceState.players.length >= 6) return;
+        diceState.players.push({
+          userId: sender.userId,
+          displayName: sender.displayName,
+          photoURL: sender.photoURL,
+          dice: null,
+          total: null,
+          rolledAt: null,
+        });
+        broadcastLobby({ type: 'game:dice', dice: diceState });
+        return;
+      }
+
+      if (type === 'dice:roll') {
+        let entry = diceState.players.find((p) => p.userId === sender.userId);
+        if (!entry) {
+          if (diceState.status === 'finished') {
+            diceState.status = 'waiting';
+            diceState.players = [];
+            diceState.winners = [];
+            diceState.roundId += 1;
+          }
+          if (diceState.players.length >= 6) return;
+          entry = {
+            userId: sender.userId,
+            displayName: sender.displayName,
+            photoURL: sender.photoURL,
+            dice: null,
+            total: null,
+            rolledAt: null,
+          };
+          diceState.players.push(entry);
+        }
+        if (entry.dice !== null) return;
+        const d1 = crypto.randomInt(1, 7);
+        const d2 = crypto.randomInt(1, 7);
+        entry.dice = [d1, d2];
+        entry.total = d1 + d2;
+        entry.rolledAt = Date.now();
+
+        const rolledCount = diceState.players.filter((p) => p.dice !== null).length;
+        if (diceState.players.length >= 2 && rolledCount === diceState.players.length) {
+          const maxScore = Math.max(...diceState.players.map((p) => p.total || 0));
+          diceState.winners = diceState.players
+            .filter((p) => p.total === maxScore)
+            .map((p) => p.userId);
+          diceState.status = 'finished';
+          const winnerNames = diceState.players
+            .filter((p) => diceState.winners.includes(p.userId))
+            .map((p) => p.displayName)
+            .join(', ');
+          pushWorldMessage({
+            id: `sys_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            senderUid: 'system',
+            senderName: 'Dice Duel',
+            vipLevel: 0,
+            text: `${winnerNames} won Dice Duel with roll ${maxScore}! 🎲`,
+            kind: 'game',
+            createdAt: Date.now(),
+          });
+        }
+        broadcastLobby({ type: 'game:dice', dice: diceState });
+        return;
+      }
+
+      if (type === 'dice:reset') {
+        diceState.status = 'waiting';
+        diceState.players = [];
+        diceState.winners = [];
+        diceState.roundId += 1;
+        broadcastLobby({ type: 'game:dice', dice: diceState });
+        return;
+      }
+
+      // ---- Quiz Battle ----
+      if (type === 'quiz:start') {
+        if (quizState.status !== 'idle') return;
+        scheduleNextQuizQuestion(true);
+        return;
+      }
+
+      if (type === 'quiz:answer') {
+        if (quizState.status !== 'question') return;
+        if (quizState.answeredBy[sender.userId]) return;
+        const choice = Number(msg.choice);
+        if (!Number.isInteger(choice) || choice < 0 || choice > 3) return;
+        const correct = choice === quizState.correctOption;
+        const remainingRatio = Math.max(0, Math.min(1, (quizState.endsAt - Date.now()) / 15000));
+        const points = correct ? Math.round(40 + remainingRatio * 60) : 0;
+        quizState.answeredBy[sender.userId] = { choice, points, correct };
+        const prev = quizState.scores[sender.userId];
+        quizState.scores[sender.userId] = {
+          userId: sender.userId,
+          displayName: sender.displayName,
+          photoURL: sender.photoURL,
+          score: (prev?.score || 0) + points,
+        };
+        broadcastLobby({ type: 'game:quiz', quiz: serializeQuiz() });
+        return;
+      }
+    });
+
+    ws.on('close', leaveLobby);
+    ws.on('error', leaveLobby);
+  });
 
   wss.on('connection', (ws: WebSocket) => {
     let activeClientId: string | null = null;

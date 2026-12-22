@@ -53,10 +53,37 @@
         "giftsReceivedCount": { "type": "number" },
         "vipActive": { "type": "boolean" },
         "vipLevel": { "type": "number" },
+        "gender": { "type": "string", "maxLength": 24 },
+        "region": { "type": "string", "maxLength": 40 },
+        "familyRole": { "type": "string", "maxLength": 20 },
+        "partnerName": { "type": "string", "maxLength": 50 },
+        "bffName": { "type": "string", "maxLength": 50 },
+        "bffSummary": { "type": "string", "maxLength": 2000 },
+        "momentsCount": { "type": "number" },
+        "momentsSummary": { "type": "string", "maxLength": 3200 },
+        "giftWallSummary": { "type": "string", "maxLength": 2500 },
+        "guardsSummary": { "type": "string", "maxLength": 2500 },
         "banned": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "bio", "charmPoints", "charmLevel", "giftsSentCount", "giftsReceivedCount", "updatedAt"]
+    },
+    "PublicMoment": {
+      "title": "Public Moment",
+      "description": "User-published profile moment visible on their public profile.",
+      "type": "object",
+      "properties": {
+        "momentId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "authorPhoto": { "type": "string", "maxLength": 400 },
+        "text": { "type": "string", "maxLength": 300 },
+        "mood": { "type": "string", "maxLength": 30 },
+        "mediaUrl": { "type": "string", "maxLength": 150000 },
+        "likes": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["momentId", "authorUid", "authorName", "text", "mood", "likes", "createdAt"]
     },
     "VoiceRoom": {
       "title": "Voice Room",
@@ -244,6 +271,10 @@
     "/publicProfiles/{userId}": {
       "schema": { "$ref": "#/entities/PublicProfile" },
       "description": "Public charm leaderboard profiles with zero PII."
+    },
+    "/publicProfiles/{userId}/moments/{momentId}": {
+      "schema": { "$ref": "#/entities/PublicMoment" },
+      "description": "Public profile moments visible to other signed-in users."
     },
     "/rooms/{roomId}": {
       "schema": { "$ref": "#/entities/VoiceRoom" },

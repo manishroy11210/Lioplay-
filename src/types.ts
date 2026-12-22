@@ -70,11 +70,33 @@ export interface PublicProfile {
   familyName?: string;
   familyLevel?: number;
   familyWeeklyTag?: string;
+  familyRole?: string;
   vipActive?: boolean;
   vipLevel?: number;
+  gender?: string;
+  region?: string;
+  partnerName?: string;
+  bffName?: string;
+  bffSummary?: string;
+  momentsCount?: number;
+  momentsSummary?: string;
+  giftWallSummary?: string;
+  guardsSummary?: string;
   celebrityDates?: string[];
   banned?: boolean;
   updatedAt?: number;
+}
+
+export interface PublicMoment {
+  momentId: string;
+  authorUid: string;
+  authorName: string;
+  authorPhoto?: string;
+  text: string;
+  mood: string;
+  mediaUrl?: string;
+  likes: number;
+  createdAt: number;
 }
 
 export interface VoiceRoom {

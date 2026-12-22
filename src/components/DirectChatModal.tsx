@@ -275,12 +275,26 @@ export function DirectChatModal({
                 >
                   <div className="flex items-end gap-1.5 max-w-[85%]">
                     {!isMine && (
-                      <img
-                        src={friend.photoURL || LION_LOGO}
-                        alt={friend.displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-6 h-6 rounded-full object-cover shrink-0 mb-1 ring-1 ring-white/20"
-                      />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProfile?.({
+                            uid: friend.uid,
+                            displayName: friend.displayName,
+                            photoURL: friend.photoURL,
+                          });
+                        }}
+                        title={`View ${friend.displayName}'s profile`}
+                        className="shrink-0 mb-1 rounded-full cursor-pointer hover:opacity-90 active:scale-95 transition-transform"
+                      >
+                        <img
+                          src={friend.photoURL || LION_LOGO}
+                          alt={friend.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-6 h-6 rounded-full object-cover ring-1 ring-white/20"
+                        />
+                      </button>
                     )}
 
                     <div className="relative">

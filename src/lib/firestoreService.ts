@@ -11,6 +11,7 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   Timestamp,
   where,
   writeBatch,
@@ -32,6 +33,7 @@ import type {
   GiftDefinition,
   GiftRecord,
   PublicFamily,
+  PublicMoment,
   PublicProfile,
   RoomAdmin,
   RoomCategory,
@@ -162,8 +164,18 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     familyName: typeof data.familyName === 'string' ? data.familyName : undefined,
     familyLevel: typeof data.familyLevel === 'number' ? data.familyLevel : undefined,
     familyWeeklyTag: typeof data.familyWeeklyTag === 'string' ? data.familyWeeklyTag : undefined,
+    familyRole: typeof data.familyRole === 'string' ? data.familyRole : undefined,
     vipActive: Boolean(data.vipActive),
     vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    gender: typeof data.gender === 'string' ? data.gender : undefined,
+    region: typeof data.region === 'string' ? data.region : undefined,
+    partnerName: typeof data.partnerName === 'string' ? data.partnerName : undefined,
+    bffName: typeof data.bffName === 'string' ? data.bffName : undefined,
+    bffSummary: typeof data.bffSummary === 'string' ? data.bffSummary : undefined,
+    momentsCount: typeof data.momentsCount === 'number' ? data.momentsCount : undefined,
+    momentsSummary: typeof data.momentsSummary === 'string' ? data.momentsSummary : undefined,
+    giftWallSummary: typeof data.giftWallSummary === 'string' ? data.giftWallSummary : undefined,
+    guardsSummary: typeof data.guardsSummary === 'string' ? data.guardsSummary : undefined,
     celebrityDates: Array.isArray(data.celebrityDates)
       ? (data.celebrityDates.filter((x) => typeof x === 'string') as string[])
       : undefined,
@@ -1710,6 +1722,98 @@ export async function fetchUserGiftsReceived(uid: string): Promise<GiftRecord[]>
   }
 }
 
+export async function fetchPublicUserGiftsReceived(uid: string): Promise<GiftRecord[]> {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid) return [];
+  try {
+    const q = query(
+      collection(db, 'gifts'),
+      where('recipientUid', '==', safeUid),
+      where('coinCost', '>=', 0),
+      limit(50),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+export async function syncUserMomentToFirestore(
+  uid: string,
+  moment: {
+    id: string;
+    authorName: string;
+    authorPhoto?: string;
+    text: string;
+    mood: string;
+    mediaUrl?: string;
+    likes: number;
+    createdAt: number;
+  },
+): Promise<void> {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const safeId = moment.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeUid || !safeId) return;
+  try {
+    const media =
+      typeof moment.mediaUrl === 'string' && moment.mediaUrl.length <= 145000
+        ? moment.mediaUrl
+        : undefined;
+    const payload: Record<string, unknown> = {
+      momentId: safeId,
+      authorUid: safeUid,
+      authorName: clampStr(moment.authorName || 'Member', 50),
+      text: clampStr(moment.text || '', 300),
+      mood: clampStr(moment.mood || 'Vibing', 30),
+      likes: Math.max(0, Math.floor(Number(moment.likes || 0))),
+      createdAt: Math.max(0, Math.floor(Number(moment.createdAt || Date.now()))),
+    };
+    if (moment.authorPhoto && moment.authorPhoto.length <= 400) {
+      payload.authorPhoto = moment.authorPhoto;
+    }
+    if (media) {
+      payload.mediaUrl = media;
+    }
+    await setDoc(doc(db, 'publicProfiles', safeUid, 'moments', safeId), payload);
+  } catch {
+    // Non-blocking moment publish
+  }
+}
+
+export async function fetchPublicMomentsByUid(uid: string): Promise<PublicMoment[]> {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid) return [];
+  try {
+    const q = query(
+      collection(db, 'publicProfiles', safeUid, 'moments'),
+      where('authorUid', '==', safeUid),
+      limit(20),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          momentId: String(data.momentId || d.id),
+          authorUid: String(data.authorUid || safeUid),
+          authorName: String(data.authorName || 'Member'),
+          authorPhoto: typeof data.authorPhoto === 'string' ? data.authorPhoto : undefined,
+          text: String(data.text || ''),
+          mood: String(data.mood || 'Vibing'),
+          mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+          likes: Number(data.likes || 0),
+          createdAt: Number(data.createdAt || Date.now()),
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return [];
+  }
+}
+
 export const SUPER_ADMIN_EMAIL = 'manishroy11210@gmail.com';
 
 export function isSuperAdminUser(user: User | null): boolean {
@@ -2327,6 +2431,7 @@ export async function syncUserFamilyBadgeToProfile(
     name?: string;
     tag?: string;
     level?: number;
+    role?: string;
     weeklyActiveness?: number;
     joined: boolean;
   },
@@ -2341,6 +2446,7 @@ export async function syncUserFamilyBadgeToProfile(
         familyName: '',
         familyLevel: 0,
         familyWeeklyTag: '',
+        familyRole: '',
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -2354,6 +2460,7 @@ export async function syncUserFamilyBadgeToProfile(
       familyName: clampStr(family.name || 'Family', 40),
       familyLevel: Math.max(1, Math.min(12, Math.floor(family.level || 1))),
       familyWeeklyTag: tier.tag,
+      familyRole: clampStr(family.role || 'Member', 20),
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
@@ -2378,6 +2485,62 @@ export async function syncUserVipBadgeToProfile(
     await batch.commit();
   } catch {
     // Non-blocking VIP badge sync
+  }
+}
+
+export async function syncUserProfileShowcaseToFirestore(
+  uid: string,
+  payload: {
+    gender?: string;
+    region?: string;
+    partnerName?: string | null;
+    bffName?: string | null;
+    bffSummary?: string;
+    momentsCount?: number;
+    momentsSummary?: string;
+    giftWallSummary?: string;
+    guardsSummary?: string;
+  },
+): Promise<void> {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid) return;
+  try {
+    const pubRef = doc(db, 'publicProfiles', safeUid);
+    const update: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof payload.gender === 'string') {
+      update.gender = clampStr(payload.gender, 24);
+    }
+    if (typeof payload.region === 'string') {
+      update.region = clampStr(payload.region, 40);
+    }
+    if (payload.partnerName !== undefined) {
+      update.partnerName = clampStr(payload.partnerName || '', 50);
+    }
+    if (payload.bffName !== undefined) {
+      update.bffName = clampStr(payload.bffName || '', 50);
+    }
+    if (typeof payload.bffSummary === 'string') {
+      update.bffSummary = payload.bffSummary.slice(0, 1950);
+    }
+    if (typeof payload.momentsCount === 'number') {
+      update.momentsCount = Math.max(0, Math.min(10000, Math.floor(payload.momentsCount)));
+    }
+    if (typeof payload.momentsSummary === 'string') {
+      update.momentsSummary = payload.momentsSummary.slice(0, 3150);
+    }
+    if (typeof payload.giftWallSummary === 'string') {
+      update.giftWallSummary = payload.giftWallSummary.slice(0, 2450);
+    }
+    if (typeof payload.guardsSummary === 'string') {
+      update.guardsSummary = payload.guardsSummary.slice(0, 2450);
+    }
+    const batch = writeBatch(db);
+    batch.update(pubRef, update);
+    await batch.commit();
+  } catch {
+    // Non-blocking showcase sync
   }
 }
 

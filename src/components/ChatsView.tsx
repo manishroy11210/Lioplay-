@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   Copy,
+  Globe,
   Heart,
   MessageSquare,
   Plus,
@@ -52,6 +53,7 @@ interface ChatsViewProps {
   onOpenPartner?: () => void;
   onOpenUserProfile?: (target: { uid: string; displayName: string; photoURL?: string }) => void;
   onOpenDirectChat?: (target: { uid: string; displayName: string; photoURL?: string; shortId?: string }) => void;
+  onOpenMultiplayerHub?: (tab: 'chat' | 'games' | 'voice' | 'online') => void;
   onToast?: (msg: string) => void;
   onClaimWelcomeRedPacket?: () => Promise<{
     success: boolean;
@@ -83,6 +85,7 @@ export function ChatsView({
   onOpenPartner,
   onOpenUserProfile,
   onOpenDirectChat,
+  onOpenMultiplayerHub,
   onToast,
   onClaimWelcomeRedPacket,
 }: ChatsViewProps) {
@@ -808,43 +811,65 @@ export function ChatsView({
                               key={f.requestId}
                               className="w-full py-2 px-1 flex items-center justify-between gap-3 text-left hover:bg-[#FAFBFD] rounded-xl transition-colors"
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (editMode) {
-                                    toggleSelect(f.requestId);
-                                  } else {
-                                    handleStartChat(f);
-                                  }
-                                }}
-                                className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer text-left"
-                              >
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
                                 {editMode && (
-                                  <span
-                                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSelect(f.requestId)}
+                                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 cursor-pointer ${
                                       checked
                                         ? 'bg-[#EF4444] border-[#EF4444] text-white'
                                         : 'border-[#D1D5DB]'
                                     }`}
                                   >
                                     {checked && <Check className="w-3 h-3" strokeWidth={3} />}
-                                  </span>
+                                  </button>
                                 )}
-                                <img
-                                  src={f.photoURL || LION_LOGO}
-                                  alt={f.displayName}
-                                  referrerPolicy="no-referrer"
-                                  className="w-11 h-11 rounded-full object-cover shrink-0"
-                                />
-                                <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (editMode) {
+                                      toggleSelect(f.requestId);
+                                    } else if (onOpenUserProfile) {
+                                      onOpenUserProfile({
+                                        uid: f.uid,
+                                        displayName: f.displayName,
+                                        photoURL: f.photoURL,
+                                      });
+                                    } else {
+                                      handleStartChat(f);
+                                    }
+                                  }}
+                                  title={`View ${f.displayName}'s profile`}
+                                  className="shrink-0 rounded-full cursor-pointer hover:opacity-90 active:scale-95 transition-transform"
+                                >
+                                  <img
+                                    src={f.photoURL || LION_LOGO}
+                                    alt={f.displayName}
+                                    referrerPolicy="no-referrer"
+                                    className="w-11 h-11 rounded-full object-cover"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (editMode) {
+                                      toggleSelect(f.requestId);
+                                    } else {
+                                      handleStartChat(f);
+                                    }
+                                  }}
+                                  className="min-w-0 flex-1 text-left cursor-pointer"
+                                >
                                   <p className="text-[15px] font-medium text-[#1E1E2E] truncate">
                                     {f.displayName}
                                   </p>
                                   <p className="text-[11px] text-[#9CA3AF] tabular-nums">
                                     ID: {f.shortId}
                                   </p>
-                                </div>
-                              </button>
+                                </button>
+                              </div>
 
                               {!editMode && (
                                 <div className="flex items-center gap-1.5 shrink-0">
@@ -1081,6 +1106,36 @@ export function ChatsView({
         </div>
       </div>
 
+      {/* Pinned World Chat (Sabke Saath — Live Multiplayer Lobby) */}
+      {onOpenMultiplayerHub && (
+        <button
+          type="button"
+          onClick={() => onOpenMultiplayerHub('chat')}
+          className="w-full rounded-3xl bg-gradient-to-r from-[#112A30] via-[#17363E] to-[#112432] text-[#F7F5F0] px-4 py-3.5 flex items-center justify-between gap-3.5 shadow-lg border border-[#2EC4B6]/45 hover:border-[#5EEAD4]/80 transition-all text-left cursor-pointer relative overflow-hidden"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="relative shrink-0 w-13 h-13 rounded-full bg-gradient-to-br from-[#2EC4B6] via-[#0D9488] to-[#0F766E] flex items-center justify-center ring-2 ring-[#5EEAD4]/70 shadow">
+              <Globe className="w-6 h-6 text-white" />
+              <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-400 border-2 border-[#112A30]" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <p className="text-[15px] font-black text-[#F7F5F0] truncate flex items-center gap-2">
+                World Chat (Sabke Saath)
+                <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-extrabold leading-none">
+                  LIVE
+                </span>
+              </p>
+              <p className="text-xs text-[#99F6E4]/85 truncate">
+                All users chat, play Tic-Tac-Toe, Dice &amp; Quiz together
+              </p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-full bg-[#2EC4B6]/20 border border-[#5EEAD4]/40 text-[#99F6E4] text-[10px] font-extrabold shrink-0">
+            Join
+          </span>
+        </button>
+      )}
+
       {/* Pinned Official Message from Lio Bhai (Official) */}
       <button
         type="button"
@@ -1256,12 +1311,24 @@ export function ChatsView({
                 key={f.requestId}
                 className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors text-left"
               >
-                <button
-                  type="button"
-                  onClick={() => handleStartChat(f)}
-                  className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer text-left"
-                >
-                  <div className="relative shrink-0">
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onOpenUserProfile) {
+                        onOpenUserProfile({
+                          uid: f.uid,
+                          displayName: f.displayName,
+                          photoURL: f.photoURL,
+                        });
+                      } else {
+                        handleStartChat(f);
+                      }
+                    }}
+                    title={`View ${f.displayName}'s profile`}
+                    className="relative shrink-0 rounded-full cursor-pointer hover:opacity-90 active:scale-95 transition-transform"
+                  >
                     <img
                       src={f.photoURL || LION_LOGO}
                       alt={f.displayName}
@@ -1271,8 +1338,12 @@ export function ChatsView({
                     {friendLiveRoom && (
                       <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-[#1F1420]" />
                     )}
-                  </div>
-                  <div className="min-w-0">
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStartChat(f)}
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                  >
                     <p className="text-sm font-semibold text-[#F7F5F0] truncate flex items-center gap-1.5">
                       <span>{f.displayName}</span>
                     </p>
@@ -1285,8 +1356,8 @@ export function ChatsView({
                         <span className="text-[#A9A4B2]">ID: {f.shortId} · Tap to message</span>
                       )}
                     </p>
-                  </div>
-                </button>
+                  </button>
+                </div>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
