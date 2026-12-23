@@ -188,6 +188,9 @@
         "muted": { "type": "boolean" },
         "isOwner": { "type": "boolean" },
         "vipLevel": { "type": "number" },
+        "enteredAt": { "type": "number" },
+        "hasMemberBadge": { "type": "boolean" },
+        "memberLevel": { "type": "number" },
         "lastActiveAt": { "type": "number" }
       },
       "required": ["uid", "roomId", "displayName", "seatIndex", "muted", "isOwner", "vipLevel", "lastActiveAt"]
@@ -262,6 +265,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "roomId", "displayName", "grantedByUid", "createdAt"]
+    },
+    "RoomMember": {
+      "title": "Room Member",
+      "description": "Persistent member who joined the voice room; required before being promoted to Room Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "memberPoints": { "type": "number" },
+        "memberLevel": { "type": "number" },
+        "watchPoints": { "type": "number" },
+        "chatPoints": { "type": "number" },
+        "giftPoints": { "type": "number" },
+        "pointsDateKey": { "type": "string", "maxLength": 16 },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "roomId", "displayName", "joinedAt"]
     },
     "SupportTicket": {
       "title": "Support Ticket",
@@ -378,6 +400,10 @@
     "/rooms/{roomId}/roomAdmins/{adminUid}": {
       "schema": { "$ref": "#/entities/RoomAdmin" },
       "description": "Room admins assigned by the room owner, capped by the room's gift level."
+    },
+    "/rooms/{roomId}/members/{userId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Persistent joined room members eligible for Room Admin promotion."
     },
     "/rooms/{roomId}/presence/{userId}": {
       "schema": { "$ref": "#/entities/RoomPresence" },

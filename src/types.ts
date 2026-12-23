@@ -192,6 +192,9 @@ export interface RoomPresence {
   muted: boolean;
   isOwner: boolean;
   vipLevel: number;
+  enteredAt?: number;
+  hasMemberBadge?: boolean;
+  memberLevel?: number;
   lastActiveAt: number;
 }
 
@@ -202,6 +205,20 @@ export interface RoomAdmin {
   photoURL?: string;
   grantedByUid: string;
   createdAt?: number;
+}
+
+export interface RoomMember {
+  uid: string;
+  roomId: string;
+  displayName: string;
+  photoURL?: string;
+  memberPoints?: number;
+  memberLevel?: number;
+  watchPoints?: number;
+  chatPoints?: number;
+  giftPoints?: number;
+  pointsDateKey?: string;
+  joinedAt?: number;
 }
 
 export interface RoomLevelTier {
@@ -356,6 +373,7 @@ export interface GiftDefinition {
 
 export interface GiftEventOverlay {
   id: string;
+  messageId?: string;
   senderUid: string;
   senderName: string;
   senderFamilyTag?: string;

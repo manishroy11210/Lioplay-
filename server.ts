@@ -1153,13 +1153,38 @@ async function startServer() {
           clientId,
         );
 
-        // Broadcast VIP room entry effect + chat notice for VIP 2+ (VIP 1 has no entry animation)
+        const entryId = `entry_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const hasBadge = Boolean(msg.hasRoomBadge);
+        const memberLevel =
+          typeof msg.memberLevel === 'number' && Number.isFinite(msg.memberLevel)
+            ? Math.max(0, Math.min(20, Math.floor(msg.memberLevel)))
+            : 0;
+
+        // Broadcast room entry event for ALL users (VIP 0..12 & Room Members)
+        broadcast(
+          room,
+          {
+            type: 'room:entry',
+            entry: {
+              id: entryId,
+              userId,
+              displayName,
+              photoURL,
+              vipLevel,
+              hasRoomBadge: hasBadge,
+              memberLevel,
+              timestamp: Date.now(),
+            },
+          },
+          clientId,
+        );
+
+        // Broadcast VIP luxury entry effect for VIP 2+ (plus system message for everyone)
         if (vipLevel >= 2) {
-          const entryId = `vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           broadcast(room, {
             type: 'vip:entry',
             entry: {
-              id: entryId,
+              id: `vip_${entryId}`,
               userId,
               displayName,
               photoURL,
@@ -1179,6 +1204,23 @@ async function startServer() {
               createdAt: Date.now(),
             },
           });
+        } else {
+          broadcast(
+            room,
+            {
+              type: 'chat:message',
+              message: {
+                id: `entrymsg_${entryId}`,
+                senderUid: userId,
+                senderName: displayName,
+                senderVipLevel: vipLevel,
+                text: 'entered the room',
+                kind: 'system',
+                createdAt: Date.now(),
+              },
+            },
+            clientId,
+          );
         }
         return;
       }

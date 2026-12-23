@@ -1713,6 +1713,7 @@ function LioPlayApp() {
 
     return {
       id: res.giftRecord.giftId,
+      messageId: res.message.id,
       senderUid: user.uid,
       senderName: user.displayName,
       senderFamilyTag: senderFamilyBadge?.tag,
@@ -1813,6 +1814,7 @@ function LioPlayApp() {
 
     return {
       id: res.giftId,
+      messageId: res.message.id,
       senderUid: user.uid,
       senderName: user.displayName,
       senderFamilyTag: senderFamilyBadge?.tag,

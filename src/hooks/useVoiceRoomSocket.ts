@@ -21,6 +21,7 @@ interface UseVoiceRoomSocketOptions {
   initialAdminUids?: string[];
   hasRoomBadge?: boolean;
   vipLevel?: number;
+  memberLevel?: number;
   initialUserTag?: UserRoomTagSummary | null;
   initialLiveState?: {
     roomMode?: RoomMode;
@@ -37,6 +38,16 @@ interface UseVoiceRoomSocketOptions {
     displayName: string;
     photoURL?: string;
     vipLevel: number;
+    timestamp: number;
+  }) => void;
+  onRoomEntry?: (entry: {
+    id: string;
+    userId: string;
+    displayName: string;
+    photoURL?: string;
+    vipLevel: number;
+    hasRoomBadge?: boolean;
+    memberLevel?: number;
     timestamp: number;
   }) => void;
   onPartyPrompt?: (prompt: PartyPrompt) => void;
@@ -249,11 +260,13 @@ export function useVoiceRoomSocket({
   initialAdminUids,
   hasRoomBadge = false,
   vipLevel = 0,
+  memberLevel = 0,
   initialUserTag = null,
   initialLiveState,
   onRemoteMessage,
   onRemoteGift,
   onVipEntry,
+  onRoomEntry,
   onPartyPrompt,
   onModerationEvent,
   onModerationAudit,
@@ -309,6 +322,7 @@ export function useVoiceRoomSocket({
     onRemoteMessage,
     onRemoteGift,
     onVipEntry,
+    onRoomEntry,
     onPartyPrompt,
     onModerationEvent,
     onModerationAudit,
@@ -317,6 +331,7 @@ export function useVoiceRoomSocket({
     onRemoteMessage,
     onRemoteGift,
     onVipEntry,
+    onRoomEntry,
     onPartyPrompt,
     onModerationEvent,
     onModerationAudit,
@@ -327,6 +342,8 @@ export function useVoiceRoomSocket({
   hasRoomBadgeRef.current = hasRoomBadge;
   const vipLevelRef = useRef<number>(vipLevel);
   vipLevelRef.current = vipLevel;
+  const memberLevelRef = useRef<number>(memberLevel);
+  memberLevelRef.current = memberLevel;
   const initialUserTagRef = useRef<UserRoomTagSummary | null>(initialUserTag);
   initialUserTagRef.current = initialUserTag;
   const initialLiveStateRef = useRef(initialLiveState);
@@ -1005,6 +1022,7 @@ export function useVoiceRoomSocket({
             adminUids: initialAdminUidsRef.current,
             hasRoomBadge: hasRoomBadgeRef.current,
             vipLevel: vipLevelRef.current,
+            memberLevel: memberLevelRef.current,
             userTag: initialUserTagRef.current,
             initialLiveState: initialLiveStateRef.current,
           }),
@@ -1141,6 +1159,22 @@ export function useVoiceRoomSocket({
               displayName: string;
               photoURL?: string;
               vipLevel: number;
+              timestamp: number;
+            },
+          );
+          return;
+        }
+
+        if (type === 'room:entry' && msg.entry) {
+          callbacksRef.current.onRoomEntry?.(
+            msg.entry as {
+              id: string;
+              userId: string;
+              displayName: string;
+              photoURL?: string;
+              vipLevel: number;
+              hasRoomBadge?: boolean;
+              memberLevel?: number;
               timestamp: number;
             },
           );

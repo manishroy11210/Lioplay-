@@ -63,16 +63,19 @@ import {
   ROOM_LEVEL_TIERS,
 } from '../lib/catalog';
 import {
+  addRoomMemberPoints,
   createRoomMessageId,
-  deleteAllRoomMessages,
   fetchRoomAdmins,
   grantRoomAdmin,
+  joinRoomAsMember,
+  leaveRoomMembership,
   postRoomMessage,
   removeRoomPresence,
   revokeRoomAdmin,
   setRoomOwnerOnline,
   setRoomPresence,
   submitSupportTicket,
+  subscribeToRoomMembers,
   subscribeToRoomMessages,
   subscribeToRoomPresence,
   updateRoomDetails,
@@ -114,6 +117,7 @@ import type {
   RelationshipTagId,
   RoomAdmin,
   RoomCoverKey,
+  RoomMember,
   RoomMessage,
   RoomMode,
   RoomPresence,
@@ -124,6 +128,7 @@ import type {
 import { BffSpaceModal } from './BffSpaceModal';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftComboButton } from './GiftComboButton';
+import { MemberGroupModal, MemberShieldBadge } from './MemberGroupModal';
 import { GiftIcon } from './GiftIcon';
 import { LioCoinIcon } from './LioCoinIcon';
 import { LuxuryGiftOverlay } from './LuxuryGiftOverlay';
@@ -240,6 +245,24 @@ function extractYoutubeVideoIdClient(raw: string): string | null {
     return null;
   }
   return null;
+}
+
+function formatGiftSendError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const raw = err.message || '';
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      const msg = String(parsed.error || '');
+      if (/permission|insufficient permissions/i.test(msg)) {
+        return 'Permission check blocked this gift — please retry.';
+      }
+      if (msg) return msg;
+    } catch {
+      // fall through
+    }
+  }
+  return raw || fallback;
 }
 
 function createDefaultClientAuction(): AuctionState {
@@ -382,7 +405,21 @@ export function VoiceRoomView({
   }, [social?.family, vipActive, vipLevel]);
 
   const [vipEntries, setVipEntries] = useState<VipEntryEvent[]>([]);
+  const [roomEntryBanners, setRoomEntryBanners] = useState<
+    Array<{
+      id: string;
+      userId: string;
+      displayName: string;
+      photoURL?: string;
+      vipLevel: number;
+      hasMemberBadge?: boolean;
+      memberLevel?: number;
+      timestamp: number;
+    }>
+  >([]);
   const recentVipEntryAtRef = useRef<Map<string, number>>(new Map());
+  const recentRoomEntryByUidRef = useRef<Map<string, number>>(new Map());
+
   const pushVipEntry = useCallback(
     (entry: VipEntryEvent) => {
       if (!entry || entry.vipLevel < 2) return;
@@ -391,8 +428,9 @@ export function VoiceRoomView({
       const dedupeKey = `${normalized.userId}:${safeLvl}`;
       const now = Date.now();
       const lastAt = recentVipEntryAtRef.current.get(dedupeKey) || 0;
-      if (now - lastAt < 7000) return;
+      if (now - lastAt < 8000) return;
       recentVipEntryAtRef.current.set(dedupeKey, now);
+      recentRoomEntryByUidRef.current.set(normalized.userId, now);
 
       setVipEntries((prev) => {
         if (prev.some((e) => e.id === normalized.id)) return prev;
@@ -404,6 +442,54 @@ export function VoiceRoomView({
       }, durMs);
     },
     [],
+  );
+
+  const pushRoomEntry = useCallback(
+    (entry: {
+      id: string;
+      userId: string;
+      displayName: string;
+      photoURL?: string;
+      vipLevel: number;
+      hasRoomBadge?: boolean;
+      memberLevel?: number;
+      timestamp: number;
+    }) => {
+      if (!entry || !entry.userId) return;
+      const now = Date.now();
+      const lastAt = recentRoomEntryByUidRef.current.get(entry.userId) || 0;
+      if (now - lastAt < 8000) return;
+      recentRoomEntryByUidRef.current.set(entry.userId, now);
+
+      if (entry.vipLevel >= 2) {
+        pushVipEntry({
+          id: entry.id,
+          userId: entry.userId,
+          displayName: entry.displayName,
+          photoURL: entry.photoURL,
+          vipLevel: entry.vipLevel,
+          timestamp: entry.timestamp || now,
+        });
+        return;
+      }
+
+      if (entry.userId === user.uid) return;
+      const bannerItem = {
+        id: entry.id,
+        userId: entry.userId,
+        displayName: entry.displayName,
+        photoURL: entry.photoURL,
+        vipLevel: entry.vipLevel || 0,
+        hasMemberBadge: entry.hasRoomBadge,
+        memberLevel: entry.memberLevel,
+        timestamp: entry.timestamp || now,
+      };
+      setRoomEntryBanners((prev) => [...prev.filter((b) => b.userId !== entry.userId).slice(-2), bannerItem]);
+      window.setTimeout(() => {
+        setRoomEntryBanners((prev) => prev.filter((b) => b.id !== bannerItem.id));
+      }, 4200);
+    },
+    [pushVipEntry, user.uid],
   );
 
   // Room Customization & Settings State
@@ -449,8 +535,11 @@ export function VoiceRoomView({
     moved: boolean;
   }>({ dragging: false, startX: 0, startY: 0, originX: 0, originY: 0, moved: false });
 
-  // Room Admins & Seat Moderation State
+  // Room Admins, Persistent Members & Seat Moderation State
   const [roomAdmins, setRoomAdmins] = useState<RoomAdmin[]>([]);
+  const [roomMembers, setRoomMembers] = useState<RoomMember[]>([]);
+  const [joiningMembership, setJoiningMembership] = useState(false);
+  const [memberGroupOpen, setMemberGroupOpen] = useState(false);
   const [adminsModalOpen, setAdminsModalOpen] = useState(false);
   const [savingAdminUid, setSavingAdminUid] = useState<string | null>(null);
   const [selectedSeatIndex, setSelectedSeatIndex] = useState<number | null>(null);
@@ -704,7 +793,7 @@ export function VoiceRoomView({
         : `Sent ${gift.giftName}${qtyPart} to ${gift.recipientName} (+${gift.charmAwarded.toLocaleString()} Charm)`;
       const senderProf = profileMap.get(gift.senderUid);
       return {
-        id: `gmsg_${gift.id}`,
+        id: gift.messageId || `gmsg_${gift.id}`,
         senderUid: gift.senderUid,
         senderName: gift.senderName,
         senderFamilyTag: gift.senderFamilyTag || senderProf?.familyTag,
@@ -719,9 +808,15 @@ export function VoiceRoomView({
     [profileMap],
   );
 
+  const recentGiftSignatureAtRef = useRef<Map<string, number>>(new Map());
   const luxuryTimerRef = useRef<number | null>(null);
   const pushGiftOverlay = useCallback(
     (gift: GiftEventOverlay) => {
+      const sigKey = `${gift.senderUid}:${gift.charmAwarded}:${gift.recipientName}`;
+      recentGiftSignatureAtRef.current.set(sigKey, Date.now());
+      if (gift.messageId) {
+        recentGiftSignatureAtRef.current.set(`msg:${gift.messageId}`, Date.now());
+      }
       setGiftOverlays((prev) => {
         if (prev.some((g) => g.id === gift.id)) return prev;
         return [...prev.slice(-3), gift];
@@ -845,10 +940,12 @@ export function VoiceRoomView({
     initialAdminUids: firestoreAdminUids,
     hasRoomBadge,
     vipLevel: vipActive ? vipLevel : 0,
+    memberLevel: roomMembers.find((m) => m.uid === user.uid)?.memberLevel || (isHost ? 1 : 0),
     initialUserTag,
     initialLiveState,
     onRemoteMessage: appendUniqueMessage,
     onVipEntry: pushVipEntry,
+    onRoomEntry: pushRoomEntry,
     onRemoteGift: (gift) => {
       pushGiftOverlay(gift);
       appendUniqueMessage(buildGiftChatMessage(gift));
@@ -883,7 +980,6 @@ export function VoiceRoomView({
       } else if (action === 'lifted') {
         showNotice(`You were lifted to Seat ${seatIndex || 1} by ${byName}.`);
       } else if (action === 'kicked') {
-        void deleteAllRoomMessages(room.roomId);
         setMessages([]);
         onToast?.(`You were kicked from "${currentTitle}" by ${byName}.`);
         onBack();
@@ -903,27 +999,85 @@ export function VoiceRoomView({
   useEffect(() => {
     let active = true;
     let hadCloudMessages = false;
+    let hydrated = false;
     setMessages([]);
+    const seenOverlayMsgIds = new Set<string>();
     const unsubMessages = subscribeToRoomMessages(room.roomId, (cloudHistory) => {
       if (!active) return;
       if (cloudHistory.length === 0) {
+        hydrated = true;
         if (hadCloudMessages) {
           hadCloudMessages = false;
           setMessages([]);
         }
         return;
       }
+      if (!hydrated) {
+        for (const m of cloudHistory) {
+          seenOverlayMsgIds.add(m.id);
+        }
+      }
+      const wasHydrated = hydrated;
+      hydrated = true;
       hadCloudMessages = true;
+
+      if (wasHydrated) {
+        const now = Date.now();
+        for (const m of cloudHistory) {
+          if (m.kind !== 'gift' || seenOverlayMsgIds.has(m.id)) continue;
+          seenOverlayMsgIds.add(m.id);
+          if (m.senderUid === user.uid) continue;
+          if ((recentGiftSignatureAtRef.current.get(`msg:${m.id}`) || 0) > now - 10000) continue;
+          const parsed = parseRoomGiftMessage(m.text);
+          if (!parsed) continue;
+          const sigKey = `${m.senderUid}:${parsed.charmGain}:${parsed.recipientName}`;
+          if ((recentGiftSignatureAtRef.current.get(sigKey) || 0) > now - 9000) continue;
+          const baseName = parsed.giftLabel
+            .replace(/\s*[x×]\d+$/i, '')
+            .replace(/\s*\(Package\)$/i, '')
+            .trim()
+            .toLowerCase();
+          const matchedGift = GIFTS.find(
+            (g) => g.name.toLowerCase() === baseName || g.id.toLowerCase() === baseName,
+          );
+          const qtyMatch = parsed.giftLabel.match(/[x×](\d+)$/i);
+          const qtyNum = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 1;
+          pushGiftOverlay({
+            id: `fb_${m.id}`,
+            messageId: m.id,
+            senderUid: m.senderUid,
+            senderName: m.senderName,
+            senderFamilyTag: m.senderFamilyTag,
+            senderFamilyLevel: m.senderFamilyLevel,
+            senderWeeklyTag: m.senderWeeklyTag,
+            senderVipLevel: m.senderVipLevel,
+            recipientName: parsed.recipientName,
+            giftTypeId: matchedGift?.id || 'rose',
+            giftName: matchedGift?.name || parsed.giftLabel.replace(/\s*[x×]\d+$/i, '').trim(),
+            quantity: qtyNum,
+            charmAwarded: parsed.charmGain,
+            receiverLuckPct: parsed.luckLabel ? Number(parsed.luckLabel.replace(/[^\d]/g, '')) || 0 : undefined,
+            receiverRewardCoins: parsed.coinGain || undefined,
+            createdAt: m.createdAt || now,
+          });
+        }
+      }
+
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
         const incoming = cloudHistory.filter(
           (m) =>
             !seen.has(m.id) &&
-            (m.kind !== 'gift' || m.createdAt >= roomEnteredAtRef.current - 3000),
+            (m.kind !== 'gift' ||
+              wasHydrated ||
+              m.createdAt >= roomEnteredAtRef.current - 120_000),
         );
         if (incoming.length === 0) return prev;
         return [...prev, ...incoming].sort((a, b) => a.createdAt - b.createdAt);
       });
+    });
+    const unsubMembers = subscribeToRoomMembers(room.roomId, (members) => {
+      if (active) setRoomMembers(members);
     });
     fetchRoomAdmins(room.roomId)
       .then((list) => {
@@ -941,13 +1095,15 @@ export function VoiceRoomView({
     return () => {
       active = false;
       unsubMessages();
+      unsubMembers();
       setRoomAdmins([]);
+      setRoomMembers([]);
       setMessages([]);
       setGiftOverlays([]);
       setLuxuryGiftOverlay(null);
       setActiveCombo(null);
     };
-  }, [room.roomId, isHost, syncRoomAdmins]);
+  }, [room.roomId, user.uid, isHost, syncRoomAdmins, pushGiftOverlay]);
 
   useEffect(() => {
     if (connected && isHost && roomAdmins.length > 0) {
@@ -1028,6 +1184,18 @@ export function VoiceRoomView({
     appendUniqueMessage(optimistic);
     broadcastChat(optimistic);
     completeRoomDailyTask('send_message');
+    const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+    if (wordCount > 5 && isJoinedMember) {
+      void addRoomMemberPoints({
+        roomId: room.roomId,
+        uid: user.uid,
+        displayName: user.displayName,
+        photoURL: customAvatarUrl || user.photoURL,
+        taskType: 'chat',
+        pointsDelta: 5,
+        allowCreateForHost: isHost,
+      });
+    }
     try {
       await postRoomMessage(room.roomId, user, trimmed, 'chat', myFamilyBadge, msgId);
     } catch {
@@ -1083,7 +1251,7 @@ export function VoiceRoomView({
           setGiftDrawerOpen(false);
         }
       } catch (err) {
-        setGiftError(err instanceof Error ? err.message : 'Could not send Package gift.');
+        setGiftError(formatGiftSendError(err, 'Could not send Package gift.'));
       } finally {
         setSendingGift(false);
       }
@@ -1161,6 +1329,17 @@ export function VoiceRoomView({
         broadcastChat(giftChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
+        if (isJoinedMember && cost >= 10) {
+          void addRoomMemberPoints({
+            roomId: room.roomId,
+            uid: user.uid,
+            displayName: user.displayName,
+            photoURL: customAvatarUrl || user.photoURL,
+            taskType: 'gift',
+            pointsDelta: Math.max(1, Math.floor(cost / 10)),
+            allowCreateForHost: isHost,
+          });
+        }
         if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
           void updateRoomLiveSettings(room.roomId, {
             auctionState: {
@@ -1189,7 +1368,7 @@ export function VoiceRoomView({
         });
       }
     } catch (err) {
-      setGiftError(err instanceof Error ? err.message : 'Could not complete gift send.');
+      setGiftError(formatGiftSendError(err, 'Could not complete gift send.'));
     } finally {
       setSendingGift(false);
     }
@@ -1256,6 +1435,17 @@ export function VoiceRoomView({
         broadcastChat(comboChatMsg);
         pushGiftOverlay(enrichedOverlay);
         broadcastGift(enrichedOverlay);
+        if (isJoinedMember && cost >= 10) {
+          void addRoomMemberPoints({
+            roomId: room.roomId,
+            uid: user.uid,
+            displayName: user.displayName,
+            photoURL: customAvatarUrl || user.photoURL,
+            taskType: 'gift',
+            pointsDelta: Math.max(1, Math.floor(cost / 10)),
+            allowCreateForHost: isHost,
+          });
+        }
         if (activeRoomMode === 'auction' && effectiveAuction?.subMode === 'relationship') {
           void updateRoomLiveSettings(room.roomId, {
             auctionState: {
@@ -1269,7 +1459,7 @@ export function VoiceRoomView({
         setRoomCharmLocal(nextCharm);
       }
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : 'Combo send failed.');
+      showNotice(formatGiftSendError(err, 'Combo send failed.'));
     } finally {
       setComboSending(false);
     }
@@ -1289,7 +1479,6 @@ export function VoiceRoomView({
 
   const handleExitRoom = useCallback(() => {
     void removeRoomPresence(room.roomId, user.uid);
-    void deleteAllRoomMessages(room.roomId);
     if (isHost) {
       void setRoomOwnerOnline(room.roomId, false);
     }
@@ -1313,13 +1502,119 @@ export function VoiceRoomView({
   };
 
   const roomLevelInfo = getRoomLevelInfo(roomCharmLocal);
+  const memberUidSet = useMemo(() => {
+    const set = new Set<string>(roomMembers.map((m) => m.uid));
+    set.add(room.hostUid);
+    return set;
+  }, [roomMembers, room.hostUid]);
+  const memberLevelByUid = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of roomMembers) {
+      map.set(m.uid, m.memberLevel || 1);
+    }
+    if (!map.has(room.hostUid)) {
+      map.set(room.hostUid, 1);
+    }
+    return map;
+  }, [roomMembers, room.hostUid]);
+  const myMemberRecord = useMemo(
+    () => roomMembers.find((m) => m.uid === user.uid) || null,
+    [roomMembers, user.uid],
+  );
+  const myMemberLevel = myMemberRecord?.memberLevel || 1;
+  const isJoinedMember = isHost || roomMembers.some((m) => m.uid === user.uid);
+  const myMemberRank = useMemo(() => {
+    if (!isJoinedMember) return null;
+    const idx = roomMembers.findIndex((m) => m.uid === user.uid);
+    return idx >= 0 ? idx + 1 : 1;
+  }, [isJoinedMember, roomMembers, user.uid]);
+
+  // Award 5-minute Voice Room member group watch points automatically while inside room
+  useEffect(() => {
+    if (!isJoinedMember) return;
+    const timer = window.setInterval(() => {
+      void addRoomMemberPoints({
+        roomId: room.roomId,
+        uid: user.uid,
+        displayName: user.displayName,
+        photoURL: customAvatarUrl || user.photoURL,
+        taskType: 'watch',
+        pointsDelta: vipActive ? 10 : 5,
+        allowCreateForHost: isHost,
+      });
+    }, 300000);
+    return () => window.clearInterval(timer);
+  }, [isJoinedMember, room.roomId, user.uid, user.displayName, user.photoURL, customAvatarUrl, vipActive, isHost]);
+
+  const handleJoinMemberGroup = async () => {
+    if (joiningMembership || isJoinedMember) return;
+    setJoiningMembership(true);
+    try {
+      const created = await joinRoomAsMember({
+        roomId: room.roomId,
+        user: {
+          uid: user.uid,
+          displayName: user.displayName,
+          photoURL: customAvatarUrl || user.photoURL,
+        },
+      });
+      setRoomMembers((prev) => [created, ...prev.filter((m) => m.uid !== user.uid)]);
+      const nextBadges = Array.from(new Set([...loadJoinedRoomBadges(user.uid), room.roomId]));
+      saveJoinedRoomBadges(user.uid, nextBadges);
+      setHasRoomBadge(true);
+      setRoomBadgeJoined(true);
+      completeRoomDailyTask('follow_room');
+
+      const joinChatText = "You've joined the room group, so go and complete the tasks to level up~";
+      const joinMsgId = createRoomMessageId();
+      const joinMsg: RoomMessage = {
+        id: joinMsgId,
+        senderUid: user.uid,
+        senderName: user.displayName,
+        senderFamilyTag: myFamilyBadge?.tag,
+        senderFamilyLevel: myFamilyBadge?.level,
+        senderWeeklyTag: myFamilyBadge?.weeklyTag,
+        senderVipLevel: myFamilyBadge?.vipLevel,
+        text: joinChatText,
+        kind: 'system',
+        createdAt: Date.now(),
+      };
+      appendUniqueMessage(joinMsg);
+      setMemberGroupOpen(false);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not join room member group.');
+    } finally {
+      setJoiningMembership(false);
+    }
+  };
+
+  const handleLeaveMemberGroup = async () => {
+    if (joiningMembership || isHost || !isJoinedMember) return;
+    setJoiningMembership(true);
+    try {
+      await leaveRoomMembership(room.roomId, user.uid);
+      setRoomMembers((prev) => prev.filter((m) => m.uid !== user.uid));
+      setRoomAdmins((prev) => prev.filter((a) => a.uid !== user.uid));
+      const nextBadges = loadJoinedRoomBadges(user.uid).filter((id) => id !== room.roomId);
+      saveJoinedRoomBadges(user.uid, nextBadges);
+      setHasRoomBadge(false);
+      setRoomBadgeJoined(false);
+      setMemberGroupOpen(false);
+      showNotice(`Left ${currentTitle}'s Member Group.`);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not leave room member group.');
+    } finally {
+      setJoiningMembership(false);
+    }
+  };
+
   const activeAdminUids = useMemo(() => {
     const set = new Set<string>(roomAdmins.map((a) => a.uid));
     for (const uid of roomState.roomAdminUids || []) {
-      set.add(uid);
+      if (memberUidSet.has(uid)) set.add(uid);
     }
     return set;
-  }, [roomAdmins, roomState.roomAdminUids]);
+  }, [roomAdmins, roomState.roomAdminUids, memberUidSet]);
 
   const isRoomAdmin = !isHost && activeAdminUids.has(user.uid);
   const canModerate = isHost || isRoomAdmin;
@@ -1338,6 +1633,10 @@ export function VoiceRoomView({
     if (!isHost || target.uid === room.hostUid) return;
     if (savingAdminUid) return;
     const alreadyAdmin = activeAdminUids.has(target.uid);
+    if (!alreadyAdmin && !memberUidSet.has(target.uid)) {
+      showNotice('Only Room Members can be made Admin! Ask them to join the room first.');
+      return;
+    }
     if (!alreadyAdmin && roomAdmins.length >= roomLevelInfo.current.maxAdmins) {
       const nextHint = roomLevelInfo.next
         ? ` Send gifts to reach Lv.${roomLevelInfo.next.level} (${roomLevelInfo.next.maxAdmins} admins).`
@@ -1803,6 +2102,9 @@ export function VoiceRoomView({
         muted: myPresenceMuted,
         isOwner: isHost,
         vipLevel: vipActive ? vipLevel : 0,
+        enteredAt: roomEnteredAtRef.current,
+        hasMemberBadge: isJoinedMember,
+        memberLevel: myMemberLevel,
       });
       if (isHost) {
         void setRoomOwnerOnline(room.roomId, true);
@@ -1823,6 +2125,8 @@ export function VoiceRoomView({
     isHost,
     vipActive,
     vipLevel,
+    isJoinedMember,
+    myMemberLevel,
   ]);
 
   // Announce my VIP entry to all other room users when socket initializes or VIP loads/upgrades after room:join
@@ -1843,41 +2147,100 @@ export function VoiceRoomView({
     }
   }, [connected, roomInitReceived, room.roomId, vipActive, vipLevel, announceVipEntry]);
 
-  // Fallback for OTHER users joining with VIP (via Firestore presence + live profileMap) if WS vip:entry was missed
-  const seenPresenceUidsRef = useRef<Set<string>>(new Set());
+  // Fallback for OTHER users entering the room (via Firestore presence + live profileMap) if WS room:entry/vip:entry was missed
+  const seenPresenceEnteredAtRef = useRef<Map<string, number>>(new Map());
   const presenceSeededRef = useRef<string>('');
   useEffect(() => {
     if (!cloudPresenceLoaded) return;
-    const cutoff = Date.now() - 180_000;
+    const now = Date.now();
+    const cutoff = now - 180_000;
     const active = cloudPresence.filter((p) => p.uid === user.uid || p.lastActiveAt >= cutoff);
     if (presenceSeededRef.current !== room.roomId) {
       presenceSeededRef.current = room.roomId;
-      seenPresenceUidsRef.current = new Set(active.map((p) => p.uid));
+      const seedMap = new Map<string, number>();
+      for (const p of active) {
+        seedMap.set(p.uid, p.enteredAt || p.lastActiveAt || 0);
+      }
+      seenPresenceEnteredAtRef.current = seedMap;
       return;
     }
-    const nextSeen = new Set<string>();
+
+    const prevMap = seenPresenceEnteredAtRef.current;
+    const nextMap = new Map<string, number>();
     for (const p of active) {
-      nextSeen.add(p.uid);
+      const marker = p.enteredAt || p.lastActiveAt || 0;
+      nextMap.set(p.uid, marker);
       if (p.uid === user.uid) continue;
-      if (seenPresenceUidsRef.current.has(p.uid)) continue;
+
+      const prevMarker = prevMap.get(p.uid);
+      const isNewUser = prevMarker === undefined;
+      const isReEntry =
+        typeof p.enteredAt === 'number' &&
+        typeof prevMarker === 'number' &&
+        p.enteredAt > prevMarker + 2000;
+      if (!isNewUser && !isReEntry) continue;
+
       const prof = profileMap.get(p.uid);
       const effectiveVip = Math.max(
         p.vipLevel || 0,
         prof?.vipActive ? prof.vipLevel || 0 : 0,
       );
-      if (effectiveVip >= 2) {
-        pushVipEntry({
-          id: `vip_pres_${p.uid}_${Date.now()}`,
-          userId: p.uid,
-          displayName: p.displayName || prof?.displayName || 'VIP Member',
-          photoURL: p.photoURL || prof?.photoURL,
-          vipLevel: Math.min(12, Math.floor(effectiveVip)),
-          timestamp: Date.now(),
-        });
-      }
+      const safeVip = effectiveVip >= 1 ? Math.min(12, Math.floor(effectiveVip)) : 0;
+      const dispName = p.displayName || prof?.displayName || 'Guest';
+      const avatar = p.photoURL || prof?.photoURL;
+      const hasBadge = Boolean(p.hasMemberBadge || memberUidSet.has(p.uid));
+      const memberLvl = p.memberLevel || memberLevelByUid.get(p.uid) || 1;
+
+      pushRoomEntry({
+        id: `pres_entry_${p.uid}_${marker || now}`,
+        userId: p.uid,
+        displayName: dispName,
+        photoURL: avatar,
+        vipLevel: safeVip,
+        hasRoomBadge: hasBadge,
+        memberLevel: memberLvl,
+        timestamp: now,
+      });
+
+      const entryText =
+        safeVip >= 2 ? `VIP${safeVip} arrived in the room ✨` : 'entered the room';
+      setMessages((prev) => {
+        const alreadyLogged = prev.some(
+          (m) =>
+            m.senderUid === p.uid &&
+            m.kind === 'system' &&
+            (m.text === 'entered the room' || m.text.includes('arrived in the room')) &&
+            now - m.createdAt < 12_000,
+        );
+        if (alreadyLogged) return prev;
+        return [
+          ...prev,
+          {
+            id: `entrychat_${p.uid}_${marker || now}`,
+            senderUid: p.uid,
+            senderName: dispName,
+            senderFamilyTag: prof?.familyTag,
+            senderFamilyLevel: prof?.familyLevel,
+            senderWeeklyTag: prof?.familyWeeklyTag,
+            senderVipLevel: safeVip || undefined,
+            text: entryText,
+            kind: 'system' as const,
+            createdAt: now,
+          },
+        ];
+      });
     }
-    seenPresenceUidsRef.current = nextSeen;
-  }, [cloudPresence, cloudPresenceLoaded, room.roomId, user.uid, profileMap, pushVipEntry]);
+    seenPresenceEnteredAtRef.current = nextMap;
+  }, [
+    cloudPresence,
+    cloudPresenceLoaded,
+    room.roomId,
+    user.uid,
+    profileMap,
+    pushRoomEntry,
+    memberUidSet,
+    memberLevelByUid,
+  ]);
 
   // Clean up my presence doc when leaving or closing tab
   useEffect(() => {
@@ -2590,8 +2953,8 @@ export function VoiceRoomView({
             <ChevronLeft className="w-5 h-5" />
           </button>
 
-          {/* Compact Room Identity Pill */}
-          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-2xl bg-[#0E1E32]/72 border border-white/10 backdrop-blur-md min-w-0 max-w-[210px] sm:max-w-[260px]">
+          {/* Compact Room Identity Pill + Yellow Join Shield Button */}
+          <div className="flex items-center gap-2 pl-2.5 pr-1.5 py-1 rounded-full bg-[#091322]/75 border border-white/10 backdrop-blur-md min-w-0 max-w-[235px] sm:max-w-[285px]">
             <button
               type="button"
               onClick={() => setAdminsModalOpen(true)}
@@ -2608,15 +2971,59 @@ export function VoiceRoomView({
                 setRoomInfoOpen(true);
               }}
               title="View Room Info"
-              className="min-w-0 text-left cursor-pointer hover:opacity-90 transition-opacity"
+              className="min-w-0 flex-1 text-left cursor-pointer hover:opacity-90 transition-opacity"
             >
               <h1 className="font-display text-[13px] font-black tracking-wide text-white truncate flex items-center gap-1 leading-tight">
                 <span className="truncate">{currentTitle}</span>
-                <Flame className="w-3.5 h-3.5 text-[#F97316] shrink-0 fill-[#F97316]/80" />
               </h1>
-              <p className="text-[10px] font-semibold text-[#94A3B8] tabular-nums leading-tight mt-0.5">
-                ID {format10DigitId(room.roomId).slice(0, 6)}
+              <p className="text-[10px] font-semibold text-[#CBD5E1] tabular-nums leading-tight mt-0.5 truncate">
+                {roomTag} ID: {format10DigitId(room.roomId).slice(0, 6)}
               </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={joiningMembership}
+              onClick={() => setMemberGroupOpen(true)}
+              title={
+                isHost
+                  ? `Member Group (${memberUidSet.size})`
+                  : isJoinedMember
+                    ? `Member Group Lv.${myMemberLevel}`
+                    : 'Join Room Member Group'
+              }
+              aria-label={isJoinedMember ? 'Open Member Group' : 'Join Room Member Group'}
+              className={`shrink-0 h-8 flex items-center justify-center cursor-pointer active:scale-95 transition-all disabled:opacity-60 ${
+                !isHost && !isJoinedMember
+                  ? 'min-w-[38px] px-2 rounded-full bg-gradient-to-b from-[#FFE169] via-[#FDB813] to-[#F59E0B] border border-[#FFF5C0]/80 shadow-[0_2px_10px_rgba(245,183,49,0.55),inset_0_1px_1px_rgba(255,255,255,0.7)]'
+                  : 'px-1.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 hover:bg-emerald-500/25'
+              }`}
+            >
+              {!isHost && !isJoinedMember ? (
+                <svg viewBox="0 0 24 24" className="w-5 h-5 drop-shadow-[0_1px_2px_rgba(146,64,14,0.45)]" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="joinShieldGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#FFFDF5" />
+                      <stop offset="100%" stopColor="#FDE68A" />
+                    </linearGradient>
+                  </defs>
+                  <path
+                    d="M12 2.2L4.2 5.4V11.2C4.2 16.1 7.5 20.5 12 22C16.5 20.5 19.8 16.1 19.8 11.2V5.4L12 2.2Z"
+                    fill="url(#joinShieldGrad)"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.2"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M12 8.1V15.3M8.4 11.7H15.6"
+                    stroke="#E5890A"
+                    strokeWidth="2.3"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              ) : (
+                <MemberShieldBadge level={myMemberLevel} showLevel={false} size="sm" />
+              )}
             </button>
           </div>
         </div>
@@ -3459,6 +3866,44 @@ export function VoiceRoomView({
         </div>
       )}
 
+      {/* LIVE STANDARD / MEMBER ROOM ENTRY BANNER (Non-VIP & VIP 1) */}
+      {roomEntryBanners.length > 0 && (
+        <div
+          className="pointer-events-none fixed inset-x-0 z-[59] flex flex-col items-center gap-1.5 px-3 overflow-hidden"
+          style={{ top: vipEntries.length > 0 ? 'calc(50% + 14px)' : 'calc(50% - 44px)' }}
+        >
+          {roomEntryBanners.map((b) => (
+            <div
+              key={b.id}
+              className="animate-[vipSlideIn_0.45s_ease-out] inline-flex items-center gap-2 max-w-[92vw] px-3 py-1.5 rounded-full bg-gradient-to-r from-[#0F292E]/92 via-[#133A3E]/90 to-[#0D2129]/85 border border-[#34D399]/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)] backdrop-blur-md"
+            >
+              <div className="w-6 h-6 rounded-full overflow-hidden border border-white/40 bg-[#1E293B] shrink-0 flex items-center justify-center text-[10px] font-bold text-white">
+                {b.photoURL ? (
+                  <img
+                    src={b.photoURL}
+                    alt={b.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  b.displayName.charAt(0).toUpperCase()
+                )}
+              </div>
+              {b.hasMemberBadge && (
+                <MemberShieldBadge level={b.memberLevel || 1} showLevel size="xs" />
+              )}
+              {b.vipLevel === 1 && <VipBadge level={1} size="xs" glow />}
+              <span className="text-[12px] font-bold text-white truncate max-w-[140px]">
+                {b.displayName}
+              </span>
+              <span className="text-[11px] font-medium text-[#A7F3D0] shrink-0">
+                entered the room
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* SYSTEM WELCOME BAR (Screenshot Match) */}
       <div className="relative z-10 px-3 sm:px-6 pt-3 pb-1.5 flex justify-center shrink-0">
         <div className="w-full max-w-md rounded-xl bg-[#0D1E32]/72 border border-white/8 backdrop-blur-md px-3.5 py-2 flex items-center gap-2 text-[12px]">
@@ -3539,6 +3984,9 @@ export function VoiceRoomView({
                           {m.senderName}
                         </span>
                       </button>
+                      {memberLevelByUid.has(m.senderUid) && (
+                        <MemberShieldBadge level={memberLevelByUid.get(m.senderUid)} showLevel size="xs" />
+                      )}
                       {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
                       {familyTag && (
                         <FamilyTagBadge
@@ -3620,6 +4068,9 @@ export function VoiceRoomView({
                       >
                         {m.senderName}
                       </button>
+                      {memberLevelByUid.has(m.senderUid) && (
+                        <MemberShieldBadge level={memberLevelByUid.get(m.senderUid)} showLevel size="xs" />
+                      )}
                       {familyTag && (
                         <FamilyTagBadge
                           tag={familyTag}
@@ -3647,6 +4098,9 @@ export function VoiceRoomView({
                       >
                         {m.senderName}
                       </button>
+                      {memberLevelByUid.has(m.senderUid) && (
+                        <MemberShieldBadge level={memberLevelByUid.get(m.senderUid)} showLevel size="xs" />
+                      )}
                       {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
                       {familyTag && (
                         <FamilyTagBadge
@@ -5258,30 +5712,51 @@ export function VoiceRoomView({
                       </button>
                     </div>
 
-                    {isHost && (
-                      <button
-                        type="button"
-                        disabled={savingAdminUid === selectedSeatOccupant.userId}
-                        onClick={async () => {
-                          await handleToggleRoomAdmin({
-                            uid: selectedSeatOccupant.userId,
-                            displayName: selectedSeatOccupant.displayName,
-                            photoURL: selectedSeatOccupant.photoURL,
-                          });
-                          setSelectedSeatIndex(null);
-                        }}
-                        className={`w-full min-h-[42px] rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${
-                          activeAdminUids.has(selectedSeatOccupant.userId)
-                            ? 'bg-white/10 border border-white/15 text-[#FDA4AF]'
-                            : 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
-                        }`}
-                      >
-                        <ShieldCheck className="w-4 h-4" />
-                        {activeAdminUids.has(selectedSeatOccupant.userId)
-                          ? 'Remove Room Admin'
-                          : `Make Room Admin (${activeAdminUids.size}/${roomLevelInfo.current.maxAdmins})`}
-                      </button>
-                    )}
+                    {isHost &&
+                      (() => {
+                        const seatIsAdmin = activeAdminUids.has(selectedSeatOccupant.userId);
+                        const seatIsMember = memberUidSet.has(selectedSeatOccupant.userId);
+                        if (!seatIsAdmin && !seatIsMember) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                showNotice(
+                                  'Only Room Members can be made Admin! Ask them to tap the yellow Join button first.',
+                                )
+                              }
+                              className="w-full min-h-[42px] rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer bg-white/8 border border-white/15 text-[#CBD5E1]"
+                            >
+                              <ShieldAlert className="w-4 h-4 text-[#FBBF24]" />
+                              Join Room Required for Admin
+                            </button>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            disabled={savingAdminUid === selectedSeatOccupant.userId}
+                            onClick={async () => {
+                              await handleToggleRoomAdmin({
+                                uid: selectedSeatOccupant.userId,
+                                displayName: selectedSeatOccupant.displayName,
+                                photoURL: selectedSeatOccupant.photoURL,
+                              });
+                              setSelectedSeatIndex(null);
+                            }}
+                            className={`w-full min-h-[42px] rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${
+                              seatIsAdmin
+                                ? 'bg-white/10 border border-white/15 text-[#FDA4AF]'
+                                : 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
+                            }`}
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                            {seatIsAdmin
+                              ? 'Remove Room Admin'
+                              : `Make Room Admin (${activeAdminUids.size}/${roomLevelInfo.current.maxAdmins})`}
+                          </button>
+                        );
+                      })()}
                   </div>
                 )}
               </>
@@ -5395,7 +5870,7 @@ export function VoiceRoomView({
               {roomAdmins.length === 0 ? (
                 <div className="rounded-xl bg-white/5 border border-white/8 p-3 text-center text-[11px] text-[#A9A4B2]">
                   {isHost
-                    ? 'No Room Admins yet. Pick any member below to grant Mute, Unseat & Kick powers.'
+                    ? 'No Room Admins yet. Only Joined Room Members below can be made Admin.'
                     : 'No Room Admins assigned in this room yet.'}
                 </div>
               ) : (
@@ -5450,116 +5925,211 @@ export function VoiceRoomView({
               )}
             </div>
 
-            {/* Live Members in Room */}
+            {/* Joined Room Members (Only Joined Members Can Be Made Admin) */}
             <div className="space-y-2">
-              <p className="text-xs font-bold text-[#F7F5F0]">Members in Room</p>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-bold text-[#FDE047]">
+                  Joined Room Members ({roomMembers.filter((m) => m.uid !== room.hostUid).length})
+                </p>
+                <span className="text-[10px] text-[#A9A4B2]">Eligible for Admin</span>
+              </div>
               {(() => {
-                const uniqueMembers = Array.from(
+                const onlineMap = new Map(
+                  roomState.participants.map((p) => [p.userId, p]),
+                );
+                const joinedList = roomMembers
+                  .filter((m) => m.uid !== room.hostUid)
+                  .map((m) => {
+                    const livePart = onlineMap.get(m.uid);
+                    const prof = profileMap.get(m.uid);
+                    return {
+                      uid: m.uid,
+                      displayName: prof?.displayName || livePart?.displayName || m.displayName,
+                      photoURL: prof?.photoURL || livePart?.photoURL || m.photoURL,
+                      isOnline: Boolean(livePart),
+                    };
+                  });
+                const visitorsList = Array.from(
                   new Map(
                     roomState.participants
-                      .filter((p) => p.userId !== room.hostUid)
+                      .filter((p) => p.userId !== room.hostUid && !memberUidSet.has(p.userId))
                       .map((p) => [p.userId, p]),
                   ).values(),
                 );
-                if (uniqueMembers.length === 0) {
-                  return (
-                    <div className="rounded-xl bg-white/5 border border-white/8 p-3 text-center text-[11px] text-[#A9A4B2]">
-                      Other members who join this room will appear here.
-                    </div>
-                  );
-                }
+
                 return (
-                  <div className="space-y-1.5">
-                    {uniqueMembers.map((member) => {
-                      const memberIsAdmin = activeAdminUids.has(member.userId);
-                      const memberSeat = roomState.seats.find((s) => s.userId === member.userId);
-                      const canModMember = canModerateTarget(member.userId);
+                  <div className="space-y-3">
+                    {joinedList.length === 0 ? (
+                      <div className="rounded-xl bg-white/5 border border-white/8 p-3 text-center text-[11px] text-[#A9A4B2]">
+                        Users who tap the yellow Join button in the room header appear here and can be made Admin.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {joinedList.map((member) => {
+                          const memberIsAdmin = activeAdminUids.has(member.uid);
+                          const memberSeat = roomState.seats.find((s) => s.userId === member.uid);
+                          const canModMember = canModerateTarget(member.uid);
 
-                      return (
-                        <div
-                          key={member.userId}
-                          className="rounded-xl bg-white/5 border border-white/8 px-3 py-2 flex items-center justify-between gap-2"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="w-8 h-8 rounded-full bg-[#2A1D34] flex items-center justify-center text-xs font-bold text-[#F7F5F0] overflow-hidden shrink-0">
-                              {member.photoURL ? (
-                                <img
-                                  src={member.photoURL}
-                                  alt={member.displayName}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                member.displayName.charAt(0).toUpperCase()
-                              )}
+                          return (
+                            <div
+                              key={member.uid}
+                              className="rounded-xl bg-white/5 border border-[#F5B731]/20 px-3 py-2 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-8 h-8 rounded-full bg-[#2A1D34] flex items-center justify-center text-xs font-bold text-[#F7F5F0] overflow-hidden shrink-0">
+                                  {member.photoURL ? (
+                                    <img
+                                      src={member.photoURL}
+                                      alt={member.displayName}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    member.displayName.charAt(0).toUpperCase()
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-[#F7F5F0] truncate">
+                                    {member.displayName}
+                                  </p>
+                                  <p className="text-[10px] text-[#A9A4B2]">
+                                    {memberIsAdmin
+                                      ? 'Room Admin'
+                                      : memberSeat
+                                        ? `Member · Seat ${memberSeat.seatIndex}`
+                                        : member.isOnline
+                                          ? 'Member · Online'
+                                          : 'Room Member'}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {isHost && (
+                                  <button
+                                    type="button"
+                                    disabled={savingAdminUid === member.uid}
+                                    onClick={() =>
+                                      handleToggleRoomAdmin({
+                                        uid: member.uid,
+                                        displayName: member.displayName,
+                                        photoURL: member.photoURL,
+                                      })
+                                    }
+                                    title={memberIsAdmin ? 'Remove Admin' : 'Make Room Admin'}
+                                    className={`px-2 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                      memberIsAdmin
+                                        ? 'bg-white/10 text-[#FDA4AF]'
+                                        : 'bg-[#2563EB] text-white'
+                                    }`}
+                                  >
+                                    <UserPlus className="w-3 h-3" />
+                                    {memberIsAdmin ? 'Unadmin' : 'Admin'}
+                                  </button>
+                                )}
+
+                                {canModMember && memberSeat && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      moderateRemoveSeat(member.uid);
+                                    }}
+                                    title="Remove from Seat"
+                                    className="w-7 h-7 rounded-lg bg-[#F5B731]/20 hover:bg-[#F5B731]/30 flex items-center justify-center text-[#FFE6A3] cursor-pointer"
+                                  >
+                                    <UserMinus className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+
+                                {canModMember && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      moderateKickUser(member.uid);
+                                    }}
+                                    title="Kick from Room"
+                                    className="w-7 h-7 rounded-lg bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 flex items-center justify-center text-[#FDA4AF] cursor-pointer"
+                                  >
+                                    <UserX className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold text-[#F7F5F0] truncate">
-                                {member.displayName}
-                              </p>
-                              <p className="text-[10px] text-[#A9A4B2]">
-                                {memberIsAdmin
-                                  ? 'Room Admin'
-                                  : memberSeat
-                                    ? `On Seat ${memberSeat.seatIndex}`
-                                    : 'Listening'}
-                              </p>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {visitorsList.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-[11px] font-bold text-[#9CA3AF]">
+                          Visitors in Room (Join required for Admin)
+                        </p>
+                        {visitorsList.map((visitor) => {
+                          const visitorSeat = roomState.seats.find((s) => s.userId === visitor.userId);
+                          const canModVisitor = canModerateTarget(visitor.userId);
+                          return (
+                            <div
+                              key={visitor.userId}
+                              className="rounded-xl bg-white/[0.03] border border-white/8 px-3 py-2 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-8 h-8 rounded-full bg-[#2A1D34] flex items-center justify-center text-xs font-bold text-[#F7F5F0] overflow-hidden shrink-0">
+                                  {visitor.photoURL ? (
+                                    <img
+                                      src={visitor.photoURL}
+                                      alt={visitor.displayName}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    visitor.displayName.charAt(0).toUpperCase()
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-[#F7F5F0] truncate">
+                                    {visitor.displayName}
+                                  </p>
+                                  <p className="text-[10px] text-[#9CA3AF]">
+                                    Visitor · Not joined yet
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span className="px-2 py-1 rounded-lg bg-white/5 text-[9px] font-semibold text-[#9CA3AF]">
+                                  Not Member
+                                </span>
+                                {canModVisitor && visitorSeat && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      moderateRemoveSeat(visitor.userId);
+                                    }}
+                                    title="Remove from Seat"
+                                    className="w-7 h-7 rounded-lg bg-[#F5B731]/20 hover:bg-[#F5B731]/30 flex items-center justify-center text-[#FFE6A3] cursor-pointer"
+                                  >
+                                    <UserMinus className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {canModVisitor && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      moderateKickUser(visitor.userId);
+                                    }}
+                                    title="Kick from Room"
+                                    className="w-7 h-7 rounded-lg bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 flex items-center justify-center text-[#FDA4AF] cursor-pointer"
+                                  >
+                                    <UserX className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-
-                          <div className="flex items-center gap-1 shrink-0">
-                            {isHost && (
-                              <button
-                                type="button"
-                                disabled={savingAdminUid === member.userId}
-                                onClick={() =>
-                                  handleToggleRoomAdmin({
-                                    uid: member.userId,
-                                    displayName: member.displayName,
-                                    photoURL: member.photoURL,
-                                  })
-                                }
-                                title={memberIsAdmin ? 'Remove Admin' : 'Make Room Admin'}
-                                className={`px-2 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                  memberIsAdmin
-                                    ? 'bg-white/10 text-[#FDA4AF]'
-                                    : 'bg-[#2563EB] text-white'
-                                }`}
-                              >
-                                <UserPlus className="w-3 h-3" />
-                                {memberIsAdmin ? 'Unadmin' : 'Admin'}
-                              </button>
-                            )}
-
-                            {canModMember && memberSeat && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  moderateRemoveSeat(member.userId);
-                                }}
-                                title="Remove from Seat"
-                                className="w-7 h-7 rounded-lg bg-[#F5B731]/20 hover:bg-[#F5B731]/30 flex items-center justify-center text-[#FFE6A3] cursor-pointer"
-                              >
-                                <UserMinus className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-
-                            {canModMember && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  moderateKickUser(member.userId);
-                                }}
-                                title="Kick from Room"
-                                className="w-7 h-7 rounded-lg bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 flex items-center justify-center text-[#FDA4AF] cursor-pointer"
-                              >
-                                <UserX className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -6004,23 +6574,29 @@ export function VoiceRoomView({
                   photoURL: ownerPhoto,
                   role: 'Owner' as const,
                 },
-                ...roomAdmins.map((a) => ({
-                  uid: a.uid,
-                  displayName: a.displayName,
-                  photoURL: a.photoURL,
-                  role: 'Admin' as const,
-                })),
-                ...uniqueParticipants.map((p) => ({
-                  uid: p.userId,
-                  displayName: p.displayName,
-                  photoURL: p.photoURL,
-                  role:
-                    p.userId === room.hostUid
-                      ? ('Owner' as const)
-                      : activeAdminUids.has(p.userId)
-                        ? ('Admin' as const)
-                        : ('Member' as const),
-                })),
+                ...roomAdmins.map((a) => {
+                  const prof = profileMap.get(a.uid);
+                  return {
+                    uid: a.uid,
+                    displayName: prof?.displayName || a.displayName,
+                    photoURL: prof?.photoURL || a.photoURL,
+                    role: 'Admin' as const,
+                  };
+                }),
+                ...roomMembers.map((m) => {
+                  const prof = profileMap.get(m.uid);
+                  return {
+                    uid: m.uid,
+                    displayName: prof?.displayName || m.displayName,
+                    photoURL: prof?.photoURL || m.photoURL,
+                    role:
+                      m.uid === room.hostUid
+                        ? ('Owner' as const)
+                        : activeAdminUids.has(m.uid)
+                          ? ('Admin' as const)
+                          : ('Member' as const),
+                  };
+                }),
               ].map((m) => [m.uid, m]),
             ).values(),
           );
@@ -6034,7 +6610,7 @@ export function VoiceRoomView({
                 onClick={(e) => e.stopPropagation()}
                 className="relative w-full max-w-lg bg-white text-[#18181B] rounded-t-3xl px-5 pt-3 pb-6 shadow-2xl"
               >
-                {/* Top Row: Protruding Room Cover Photo + Settings & Share Buttons */}
+                {/* Top Row: Protruding Room Cover Photo + Join/Settings/Share Buttons */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="-mt-11 w-20 h-20 rounded-2xl overflow-hidden bg-[#1A1224] ring-4 ring-white shadow-lg shrink-0">
                     <img
@@ -6045,7 +6621,33 @@ export function VoiceRoomView({
                     />
                   </div>
 
-                  <div className="flex items-center gap-2.5 pt-0.5">
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={joiningMembership}
+                      onClick={() => {
+                        setRoomInfoOpen(false);
+                        setMemberGroupOpen(true);
+                      }}
+                      className={`h-9 px-3.5 rounded-full text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 ${
+                        isJoinedMember
+                          ? 'bg-[#ECFDF5] text-[#047857] border border-[#34D399]/50'
+                          : 'bg-gradient-to-r from-[#FFE066] via-[#FDB813] to-[#F59E0B] text-[#451A03] shadow-sm'
+                      }`}
+                    >
+                      {isJoinedMember ? (
+                        <>
+                          <MemberShieldBadge level={myMemberLevel} showLevel size="xs" />
+                          <span>Member Lv.{myMemberLevel}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Shield className="w-3.5 h-3.5" />
+                          <span>Join Room</span>
+                        </>
+                      )}
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => {
@@ -6255,7 +6857,7 @@ export function VoiceRoomView({
                     <div>
                       <p className="text-xs font-semibold text-[#10B981]">Online</p>
                       <p className="text-base font-bold text-[#10B981] tabular-nums mt-0.5">
-                        {roomState.participantCount || 1}
+                        {mergedParticipantCount}
                       </p>
                     </div>
                     <ChevronRight
@@ -6290,9 +6892,9 @@ export function VoiceRoomView({
 
                 {/* Expandable Online / Members Drawer List */}
                 {roomInfoListTab && (
-                  <div className="mt-3 rounded-2xl bg-[#F4F4F5] p-3 space-y-2 max-h-40 overflow-y-auto">
+                  <div className="mt-3 rounded-2xl bg-[#F4F4F5] p-3 space-y-2 max-h-44 overflow-y-auto">
                     <p className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-                      {roomInfoListTab === 'online' ? 'Currently Online' : 'Room Members'}
+                      {roomInfoListTab === 'online' ? 'Currently Online' : 'Joined Room Members'}
                     </p>
                     {(roomInfoListTab === 'online'
                       ? uniqueParticipants.map((p) => ({
@@ -6304,24 +6906,28 @@ export function VoiceRoomView({
                               ? 'Owner'
                               : activeAdminUids.has(p.userId)
                                 ? 'Admin'
-                                : 'Online',
+                                : memberUidSet.has(p.userId)
+                                  ? 'Member'
+                                  : 'Online',
                         }))
                       : memberDirectory
                     ).map((person) => (
-                      <button
+                      <div
                         key={person.uid}
-                        type="button"
-                        onClick={() => {
-                          setRoomInfoOpen(false);
-                          setProfileTarget({
-                            uid: person.uid,
-                            displayName: person.displayName,
-                            photoURL: person.photoURL,
-                          });
-                        }}
-                        className="w-full flex items-center justify-between gap-2 py-1 px-1 rounded-lg hover:bg-white cursor-pointer text-left"
+                        className="w-full flex items-center justify-between gap-2 py-1 px-1 rounded-lg hover:bg-white"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRoomInfoOpen(false);
+                            setProfileTarget({
+                              uid: person.uid,
+                              displayName: person.displayName,
+                              photoURL: person.photoURL,
+                            });
+                          }}
+                          className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer text-left"
+                        >
                           <div className="w-7 h-7 rounded-full bg-[#2A1D34] text-white text-[11px] font-bold flex items-center justify-center overflow-hidden shrink-0">
                             {person.photoURL ? (
                               <img
@@ -6337,19 +6943,43 @@ export function VoiceRoomView({
                           <span className={`text-xs font-semibold truncate ${getVipNameClass(getUserVipLevel(person.uid), 'profile')}`}>
                             {person.displayName}
                           </span>
+                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {roomInfoListTab === 'members' && isHost && person.uid !== room.hostUid && (
+                            <button
+                              type="button"
+                              disabled={savingAdminUid === person.uid}
+                              onClick={() =>
+                                void handleToggleRoomAdmin({
+                                  uid: person.uid,
+                                  displayName: person.displayName,
+                                  photoURL: person.photoURL,
+                                })
+                              }
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer disabled:opacity-50 ${
+                                activeAdminUids.has(person.uid)
+                                  ? 'bg-[#FFE4E6] text-[#E11D48]'
+                                  : 'bg-[#2563EB] text-white'
+                              }`}
+                            >
+                              {activeAdminUids.has(person.uid) ? 'Remove Admin' : '+ Admin'}
+                            </button>
+                          )}
+                          {person.role !== 'Owner' && (
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                                person.role === 'Admin'
+                                  ? 'bg-[#E0F2FE] text-[#0284C7]'
+                                  : person.role === 'Member'
+                                    ? 'bg-[#FEF3C7] text-[#B45309]'
+                                    : 'bg-white text-[#71717A]'
+                              }`}
+                            >
+                              {person.role}
+                            </span>
+                          )}
                         </div>
-                        {person.role !== 'Owner' && (
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
-                              person.role === 'Admin'
-                                ? 'bg-[#E0F2FE] text-[#0284C7]'
-                                : 'bg-white text-[#71717A]'
-                            }`}
-                          >
-                            {person.role}
-                          </span>
-                        )}
-                      </button>
+                      </div>
                     ))}
                   </div>
                 )}
@@ -6620,6 +7250,43 @@ export function VoiceRoomView({
           </div>
         </div>
       )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* MEMBER GROUP MODAL (Join Sheet + Emerald Shield + Daily Tasks) */}
+      {/* ------------------------------------------------------------- */}
+      <MemberGroupModal
+        open={memberGroupOpen}
+        onClose={() => setMemberGroupOpen(false)}
+        roomTitle={currentTitle}
+        roomCoverUrl={roomProfilePhoto || COVER_IMAGES[currentCoverKey] || COVER_IMAGES.lounge}
+        memberCount={memberUidSet.size}
+        isJoinedMember={isJoinedMember}
+        isHost={isHost}
+        joiningMembership={joiningMembership}
+        userDisplayName={user.displayName}
+        userAvatarUrl={customAvatarUrl || user.photoURL}
+        myMemberRecord={myMemberRecord}
+        myRank={myMemberRank}
+        onJoin={handleJoinMemberGroup}
+        onLeave={handleLeaveMemberGroup}
+        onOpenMembersList={() => {
+          setMemberGroupOpen(false);
+          setRoomInfoListTab('members');
+          setRoomInfoOpen(true);
+        }}
+        onGoWatch={() => {
+          setMemberGroupOpen(false);
+          showNotice('Stay in the Voice Room for 5 mins to earn +5 pts (VIP double)!');
+        }}
+        onGoChat={() => {
+          setMemberGroupOpen(false);
+          setChatOpen(true);
+        }}
+        onGoGift={() => {
+          setMemberGroupOpen(false);
+          setGiftDrawerOpen(true);
+        }}
+      />
 
       {/* ------------------------------------------------------------- */}
       {/* BFF TAGS & INTIMATE SPACE MODAL */}

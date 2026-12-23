@@ -374,7 +374,8 @@ service cloud.firestore {
           'uid', 'roomId', 'displayName', 'seatIndex', 'muted', 'isOwner', 'vipLevel', 'lastActiveAt'
         ])
         && data.keys().hasOnly([
-          'uid', 'roomId', 'displayName', 'photoURL', 'seatIndex', 'muted', 'isOwner', 'vipLevel', 'lastActiveAt'
+          'uid', 'roomId', 'displayName', 'photoURL', 'seatIndex', 'muted', 'isOwner',
+          'vipLevel', 'enteredAt', 'hasMemberBadge', 'memberLevel', 'lastActiveAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.roomId is string && data.roomId == roomId && isValidRoomId(data.roomId)
@@ -384,6 +385,9 @@ service cloud.firestore {
         && data.muted is bool
         && data.isOwner is bool
         && data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12
+        && (!('enteredAt' in data) || (data.enteredAt is number && data.enteredAt >= 0))
+        && isOptionalBool(data, 'hasMemberBadge')
+        && (!('memberLevel' in data) || (data.memberLevel is number && data.memberLevel >= 0 && data.memberLevel <= 20))
         && data.lastActiveAt is number && data.lastActiveAt >= 0;
     }
 
@@ -396,6 +400,26 @@ service cloud.firestore {
         && isOptionalString(data, 'photoURL', 400)
         && data.grantedByUid is string && data.grantedByUid == request.auth.uid && isValidId(data.grantedByUid)
         && data.createdAt is timestamp;
+    }
+
+    function isValidRoomMember(data, roomId, userId) {
+      return data.keys().hasAll(['uid', 'roomId', 'displayName', 'joinedAt'])
+        && data.keys().hasOnly([
+          'uid', 'roomId', 'displayName', 'photoURL',
+          'memberPoints', 'memberLevel', 'watchPoints', 'chatPoints', 'giftPoints', 'pointsDateKey',
+          'joinedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.roomId is string && data.roomId == roomId && isValidRoomId(data.roomId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && isOptionalString(data, 'photoURL', 400)
+        && (!('memberPoints' in data) || (data.memberPoints is number && data.memberPoints >= 0 && data.memberPoints <= 10000000))
+        && (!('memberLevel' in data) || (data.memberLevel is number && data.memberLevel >= 1 && data.memberLevel <= 20))
+        && (!('watchPoints' in data) || (data.watchPoints is number && data.watchPoints >= 0 && data.watchPoints <= 10000))
+        && (!('chatPoints' in data) || (data.chatPoints is number && data.chatPoints >= 0 && data.chatPoints <= 10000))
+        && (!('giftPoints' in data) || (data.giftPoints is number && data.giftPoints >= 0 && data.giftPoints <= 100000))
+        && isOptionalString(data, 'pointsDateKey', 16)
+        && data.joinedAt is timestamp;
     }
 
     function isValidSupportTicket(data, ticketId) {
@@ -655,15 +679,19 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isSignedIn()
-        && isValidPublicProfileUpdate(incoming(), userId)
         && (!('uid' in incoming()) || incoming().uid == userId)
         && (
-          isAdmin()
-          || isOwner(userId)
+          (
+            (isAdmin() || isOwner(userId))
+            && isValidPublicProfileUpdate(incoming(), userId)
+          )
           || (
             incoming().diff(existing()).affectedKeys().hasOnly(['giftsReceivedCount', 'updatedAt'])
+            && incoming().giftsReceivedCount is number
+            && existing().giftsReceivedCount is number
             && incoming().giftsReceivedCount >= existing().giftsReceivedCount
             && incoming().giftsReceivedCount <= existing().giftsReceivedCount + 100
+            && incoming().updatedAt == request.time
           )
         );
       allow delete: if false;
@@ -697,24 +725,30 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidRoomId(roomId)
         && isSignedIn()
-        && isValidVoiceRoom(incoming(), roomId)
         && incoming().roomId == existing().roomId
         && incoming().hostUid == existing().hostUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'isOwnerPinned', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
-          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
-          || (existing().status == 'active' && existing().hostUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'status', 'ownerOnline', 'lastLiveAt', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          (
+            isValidVoiceRoom(incoming(), roomId)
+            && (
+              (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'isOwnerPinned', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+              || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+              || (existing().status == 'active' && existing().hostUid == request.auth.uid
+                && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'status', 'ownerOnline', 'lastLiveAt', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+              || (existing().status == 'active'
+                && exists(/databases/$(database)/documents/rooms/$(roomId)/roomAdmins/$(request.auth.uid))
+                && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+              || (existing().status == 'active'
+                && ('roomMode' in existing())
+                && existing().roomMode == 'auction'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['auctionState', 'liveStateAt', 'updatedAt']))
+            )
+          )
           || (existing().status == 'active'
-            && exists(/databases/$(database)/documents/rooms/$(roomId)/roomAdmins/$(request.auth.uid))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
-          || (existing().status == 'active'
-            && ('roomMode' in existing())
-            && existing().roomMode == 'auction'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['auctionState', 'liveStateAt', 'updatedAt']))
-          || (existing().status == 'active'
+            && incoming().charmTotal is number
+            && existing().charmTotal is number
             && incoming().charmTotal > existing().charmTotal
             && incoming().charmTotal <= existing().charmTotal + 10000000
             && incoming().diff(existing()).affectedKeys().hasOnly(['charmTotal', 'updatedAt']))
@@ -739,7 +773,7 @@ service cloud.firestore {
           && (isAdmin() || exists(/databases/$(database)/documents/rooms/$(roomId)));
       }
 
-      // Room-level admins assigned by the room owner
+      // Room-level admins assigned by the room owner (only joined room members can be promoted)
       match /roomAdmins/{adminUid} {
         allow get: if isValidRoomId(roomId) && isValidId(adminUid)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
@@ -749,12 +783,40 @@ service cloud.firestore {
           && isSignedIn()
           && isValidRoomAdmin(incoming(), roomId, adminUid)
           && incoming().createdAt == request.time
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid
+          && exists(/databases/$(database)/documents/rooms/$(roomId)/members/$(adminUid));
         allow update: if false;
         allow delete: if isValidRoomId(roomId)
           && isValidId(adminUid)
           && isSignedIn()
-          && (isSuperAdmin() || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid);
+          && (isOwner(adminUid) || isSuperAdmin() || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid);
+      }
+
+      // Persistent room members (joined via Member Group Join button)
+      match /members/{userId} {
+        allow get: if isValidRoomId(roomId) && isValidId(userId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow list: if isSignedIn() && resource.data.roomId == roomId;
+        allow create: if isValidRoomId(roomId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidRoomMember(incoming(), roomId, userId)
+          && incoming().joinedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow update: if isValidRoomId(roomId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidRoomMember(incoming(), roomId, userId)
+          && incoming().uid == existing().uid
+          && incoming().roomId == existing().roomId
+          && (incoming().joinedAt == existing().joinedAt || incoming().joinedAt == request.time)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow delete: if isValidRoomId(roomId)
+          && isValidId(userId)
+          && isSignedIn()
+          && (isOwner(userId)
+            || isSuperAdmin()
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid);
       }
 
       // Real-time room presence (owner & members synced across all servers/devices)

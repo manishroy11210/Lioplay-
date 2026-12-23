@@ -43,6 +43,7 @@ import {
   PublicProfile,
   RelationshipTagId,
   RoomAdmin,
+  RoomMember,
   RoomCategory,
   RoomCoverKey,
   RoomMode,
@@ -903,6 +904,215 @@ export async function fetchRoomAdmins(roomId: string): Promise<RoomAdmin[]> {
   }
 }
 
+export function subscribeToRoomMembers(
+  roomId: string,
+  onData: (members: RoomMember[]) => void,
+): Unsubscribe {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return () => {};
+  const q = query(
+    collection(db, 'rooms', safeRoomId, 'members'),
+    where('roomId', '==', safeRoomId),
+    limit(150),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const today = getTodayDateKey();
+      const list: RoomMember[] = snap.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const memberPoints = Math.max(0, Number(data.memberPoints || 0));
+        const memberLevel = Math.max(
+          1,
+          Math.min(20, Number(data.memberLevel || 1 + Math.floor(memberPoints / 500))),
+        );
+        const sameDay = String(data.pointsDateKey || '') === today;
+        return {
+          uid: String(data.uid || d.id),
+          roomId: String(data.roomId || safeRoomId),
+          displayName: String(data.displayName || 'Member'),
+          photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+          memberPoints,
+          memberLevel,
+          watchPoints: sameDay ? Math.max(0, Number(data.watchPoints || 0)) : 0,
+          chatPoints: sameDay ? Math.max(0, Number(data.chatPoints || 0)) : 0,
+          giftPoints: sameDay ? Math.max(0, Number(data.giftPoints || 0)) : 0,
+          pointsDateKey: typeof data.pointsDateKey === 'string' ? data.pointsDateKey : today,
+          joinedAt: tsToMs(data.joinedAt),
+        };
+      });
+      list.sort((a, b) => (b.memberPoints || 0) - (a.memberPoints || 0) || (b.joinedAt || 0) - (a.joinedAt || 0));
+      onData(list);
+    },
+    (error) => {
+      console.warn('Room members sync paused:', error.message);
+    },
+  );
+}
+
+export async function joinRoomAsMember(params: {
+  roomId: string;
+  user: { uid: string; displayName: string; photoURL?: string };
+}): Promise<RoomMember> {
+  const safeRoomId = params.roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  const safeUid = params.user.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const safeName = clampStr(params.user.displayName || 'Member', 50) || 'Member';
+  const today = getTodayDateKey();
+  const payload: Record<string, unknown> = {
+    uid: safeUid,
+    roomId: safeRoomId,
+    displayName: safeName,
+    memberPoints: 0,
+    memberLevel: 1,
+    watchPoints: 0,
+    chatPoints: 0,
+    giftPoints: 0,
+    pointsDateKey: today,
+    joinedAt: serverTimestamp(),
+  };
+  if (params.user.photoURL && !params.user.photoURL.startsWith('data:') && params.user.photoURL.length <= 400) {
+    payload.photoURL = clampStr(params.user.photoURL, 400);
+  }
+  try {
+    const memberRef = doc(db, 'rooms', safeRoomId, 'members', safeUid);
+    const existing = await getDoc(memberRef).catch(() => null);
+    if (existing && existing.exists()) {
+      const prev = existing.data() as Record<string, unknown>;
+      const prevPts = Math.max(0, Number(prev.memberPoints || 0));
+      const prevLvl = Math.max(1, Math.min(20, Number(prev.memberLevel || 1 + Math.floor(prevPts / 500))));
+      return {
+        uid: safeUid,
+        roomId: safeRoomId,
+        displayName: safeName,
+        photoURL: typeof payload.photoURL === 'string' ? payload.photoURL : undefined,
+        memberPoints: prevPts,
+        memberLevel: prevLvl,
+        watchPoints: String(prev.pointsDateKey || '') === today ? Number(prev.watchPoints || 0) : 0,
+        chatPoints: String(prev.pointsDateKey || '') === today ? Number(prev.chatPoints || 0) : 0,
+        giftPoints: String(prev.pointsDateKey || '') === today ? Number(prev.giftPoints || 0) : 0,
+        pointsDateKey: today,
+        joinedAt: tsToMs(prev.joinedAt) || Date.now(),
+      };
+    }
+    await setDoc(memberRef, payload);
+    return {
+      uid: safeUid,
+      roomId: safeRoomId,
+      displayName: safeName,
+      photoURL: typeof payload.photoURL === 'string' ? payload.photoURL : undefined,
+      memberPoints: 0,
+      memberLevel: 1,
+      watchPoints: 0,
+      chatPoints: 0,
+      giftPoints: 0,
+      pointsDateKey: today,
+      joinedAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `rooms/${safeRoomId}/members/${safeUid}`);
+  }
+}
+
+export async function addRoomMemberPoints(params: {
+  roomId: string;
+  uid: string;
+  displayName: string;
+  photoURL?: string;
+  taskType: 'watch' | 'chat' | 'gift';
+  pointsDelta: number;
+  allowCreateForHost?: boolean;
+}): Promise<RoomMember | null> {
+  const safeRoomId = params.roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  const safeUid = params.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const delta = Math.max(0, Math.floor(params.pointsDelta));
+  if (!safeRoomId || !safeUid || delta <= 0) return null;
+
+  const today = getTodayDateKey();
+  const memberRef = doc(db, 'rooms', safeRoomId, 'members', safeUid);
+  try {
+    const snap = await getDoc(memberRef);
+    if (!snap.exists() && !params.allowCreateForHost) {
+      return null;
+    }
+    const data = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
+    const sameDay = String(data.pointsDateKey || '') === today;
+    const curPoints = Math.max(0, Number(data.memberPoints || 0));
+    let nextWatch = sameDay ? Math.max(0, Number(data.watchPoints || 0)) : 0;
+    let nextChat = sameDay ? Math.max(0, Number(data.chatPoints || 0)) : 0;
+    let nextGift = sameDay ? Math.max(0, Number(data.giftPoints || 0)) : 0;
+
+    let applied = 0;
+    if (params.taskType === 'watch') {
+      applied = Math.min(delta, Math.max(0, 120 - nextWatch));
+      nextWatch += applied;
+    } else if (params.taskType === 'chat') {
+      applied = Math.min(delta, Math.max(0, 60 - nextChat));
+      nextChat += applied;
+    } else {
+      applied = Math.min(delta, Math.max(0, 500 - nextGift));
+      nextGift += applied;
+    }
+
+    if (applied <= 0 && snap.exists()) return null;
+
+    const nextPoints = Math.min(10000000, curPoints + applied);
+    const nextLevel = Math.max(1, Math.min(20, 1 + Math.floor(nextPoints / 500)));
+    const safeName = clampStr(params.displayName || String(data.displayName || 'Member'), 50) || 'Member';
+    const nextPayload: Record<string, unknown> = {
+      uid: safeUid,
+      roomId: safeRoomId,
+      displayName: safeName,
+      memberPoints: nextPoints,
+      memberLevel: nextLevel,
+      watchPoints: nextWatch,
+      chatPoints: nextChat,
+      giftPoints: nextGift,
+      pointsDateKey: today,
+      joinedAt: snap.exists() && data.joinedAt ? data.joinedAt : serverTimestamp(),
+    };
+    const rawPhoto =
+      params.photoURL && !params.photoURL.startsWith('data:') && params.photoURL.length <= 400
+        ? clampStr(params.photoURL, 400)
+        : typeof data.photoURL === 'string' && !data.photoURL.startsWith('data:') && data.photoURL.length <= 400
+          ? data.photoURL
+          : undefined;
+    if (rawPhoto) nextPayload.photoURL = rawPhoto;
+
+    await setDoc(memberRef, nextPayload);
+    return {
+      uid: safeUid,
+      roomId: safeRoomId,
+      displayName: safeName,
+      photoURL: rawPhoto,
+      memberPoints: nextPoints,
+      memberLevel: nextLevel,
+      watchPoints: nextWatch,
+      chatPoints: nextChat,
+      giftPoints: nextGift,
+      pointsDateKey: today,
+      joinedAt: snap.exists() ? tsToMs(data.joinedAt) : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function leaveRoomMembership(roomId: string, uid: string): Promise<void> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeRoomId || !safeUid) return;
+  try {
+    await deleteDoc(doc(db, 'rooms', safeRoomId, 'members', safeUid));
+    try {
+      await deleteDoc(doc(db, 'rooms', safeRoomId, 'roomAdmins', safeUid));
+    } catch {
+      // Ignore if not an admin
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `rooms/${safeRoomId}/members/${safeUid}`);
+  }
+}
+
 export async function grantRoomAdmin(params: {
   roomId: string;
   actorUid: string;
@@ -910,6 +1120,16 @@ export async function grantRoomAdmin(params: {
 }): Promise<RoomAdmin> {
   const safeUid = params.target.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
   const safeName = clampStr(params.target.displayName || 'Member', 50);
+  try {
+    const memberSnap = await getDoc(doc(db, 'rooms', params.roomId, 'members', safeUid));
+    if (!memberSnap.exists()) {
+      throw new Error('Only Room Members can be made Admin. Ask them to join the room first!');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Only Room Members')) {
+      throw err;
+    }
+  }
   const payload: Record<string, unknown> = {
     uid: safeUid,
     roomId: params.roomId,
@@ -1017,20 +1237,38 @@ export async function sendGiftInRoom(params: {
   const charmAwarded = Math.max(1, Math.floor(coinCost / 5));
 
   const senderRef = doc(db, 'users', params.sender.uid);
-  const senderSnap = await getDoc(senderRef);
-  const serverData = senderSnap.exists() ? (senderSnap.data() as Record<string, unknown>) : {};
-  const serverCoins = senderSnap.exists()
-    ? Number(serverData.coins ?? params.sender.coins)
-    : params.sender.coins;
+  const senderPubRef = doc(db, 'publicProfiles', params.sender.uid);
+  const roomRef = doc(db, 'rooms', params.room.roomId);
+  const safeRecipientUidPre =
+    params.recipientUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || params.sender.uid;
+  const recipientPubRefPre =
+    safeRecipientUidPre !== params.sender.uid
+      ? doc(db, 'publicProfiles', safeRecipientUidPre)
+      : null;
+
+  const [senderSnap, senderPubSnap, roomSnap, recSnap] = await Promise.all([
+    getDoc(senderRef),
+    getDoc(senderPubRef).catch(() => null),
+    getDoc(roomRef).catch(() => null),
+    recipientPubRefPre ? getDoc(recipientPubRefPre).catch(() => null) : Promise.resolve(null),
+  ]);
+  if (!senderSnap.exists()) {
+    throw new Error('Your wallet is still loading. Please retry in a moment.');
+  }
+  if (roomSnap && !roomSnap.exists()) {
+    throw new Error('This voice room is no longer active.');
+  }
+  const serverData = senderSnap.data() as Record<string, unknown>;
+  const serverCoins = Number(serverData.coins ?? params.sender.coins ?? 0);
 
   if (serverCoins < coinCost) {
-    throw new Error('Insufficient coins');
+    throw new Error(`Need ${coinCost.toLocaleString()} Lio Coin to send gift.`);
   }
 
   let newCoins = serverCoins - coinCost;
-  const newCharm = params.sender.charmPoints + charmAwarded;
+  const newCharm = Math.max(0, Number(serverData.charmPoints ?? params.sender.charmPoints ?? 0)) + charmAwarded;
   const newLevel = getCharmLevel(newCharm);
-  const newGiftsSent = params.sender.giftsSentCount + qty;
+  const newGiftsSent = Math.max(0, Number(serverData.giftsSentCount ?? params.sender.giftsSentCount ?? 0)) + qty;
   const dailyCharm = buildDailyCharmRollover(
     {
       charmDateKey:
@@ -1052,9 +1290,9 @@ export async function sendGiftInRoom(params: {
   const giftId = makeSafeId('gift');
   const txId = makeSafeId('tx');
   const msgId = makeSafeId('gmsg');
-  const safeRecipientUid =
-    params.recipientUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || params.sender.uid;
-  const safeRecipientName = clampStr(params.recipientName || 'Stage Spotlight', 50);
+  const safeSenderName = clampStr(params.sender.displayName || 'Member', 50) || 'Member';
+  const safeRecipientUid = safeRecipientUidPre;
+  const safeRecipientName = clampStr(params.recipientName || 'Stage Spotlight', 50) || 'Stage Spotlight';
 
   const luck = rollReceiverLuckyGift(coinCost);
   const msgText = luck.triggered
@@ -1076,7 +1314,7 @@ export async function sendGiftInRoom(params: {
     messageId: msgId,
     roomId: params.room.roomId,
     senderUid: params.sender.uid,
-    senderName: clampStr(params.sender.displayName, 50),
+    senderName: safeSenderName,
     text: clampStr(msgText, 240),
     kind: 'gift',
     createdAt: serverTimestamp(),
@@ -1088,12 +1326,12 @@ export async function sendGiftInRoom(params: {
   const giftDocPayload: Record<string, unknown> = {
     giftId,
     senderUid: params.sender.uid,
-    senderName: clampStr(params.sender.displayName, 50),
+    senderName: safeSenderName,
     recipientUid: safeRecipientUid,
     recipientName: safeRecipientName,
     roomId: params.room.roomId,
-    giftTypeId: clampStr(params.gift.id, 40),
-    giftName: clampStr(params.gift.name, 50),
+    giftTypeId: clampStr(params.gift.id, 40) || 'gift',
+    giftName: clampStr(params.gift.name, 50) || 'Gift',
     quantity: qty,
     coinCost,
     charmAwarded,
@@ -1115,14 +1353,16 @@ export async function sendGiftInRoom(params: {
       ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
-      charmPoints: newCharm,
-      charmLevel: newLevel,
-      giftsSentCount: newGiftsSent,
-      ...dailyCharm,
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'rooms', params.room.roomId), {
+    if (senderPubSnap && senderPubSnap.exists()) {
+      batch.update(senderPubRef, {
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        giftsSentCount: newGiftsSent,
+        ...dailyCharm,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.update(roomRef, {
       charmTotal: increment(charmAwarded),
       updatedAt: serverTimestamp(),
     });
@@ -1131,22 +1371,23 @@ export async function sendGiftInRoom(params: {
       txId,
       uid: params.sender.uid,
       type: 'gift_sent',
-      title: clampStr(`${params.gift.name} x${qty} · ${params.room.title}`, 80),
+      title: clampStr(`${params.gift.name} x${qty} · ${params.room.title}`, 80) || 'Room Gift',
       coinDelta: -coinCost,
       charmDelta: charmAwarded,
       createdAt: serverTimestamp(),
     });
     batch.set(doc(db, 'rooms', params.room.roomId, 'messages', msgId), msgPayload);
 
-    if (safeRecipientUid !== params.sender.uid) {
-      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
-      const recSnap = await getDoc(recipientPubRef);
-      if (recSnap.exists()) {
-        batch.update(recipientPubRef, {
-          giftsReceivedCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    if (
+      recipientPubRefPre &&
+      recSnap &&
+      recSnap.exists() &&
+      typeof recSnap.data()?.giftsReceivedCount === 'number'
+    ) {
+      batch.update(recipientPubRefPre, {
+        giftsReceivedCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
     }
 
     await batch.commit();
@@ -1295,6 +1536,14 @@ export async function sendFamilyCoinGift(params: {
   }
 
   try {
+    const senderPubRef = doc(db, 'publicProfiles', params.sender.uid);
+    const recipientPubRef =
+      safeRecipientUid !== params.sender.uid ? doc(db, 'publicProfiles', safeRecipientUid) : null;
+    const [senderPubSnap, recSnap] = await Promise.all([
+      getDoc(senderPubRef).catch(() => null),
+      recipientPubRef ? getDoc(recipientPubRef).catch(() => null) : Promise.resolve(null),
+    ]);
+
     const batch = writeBatch(db);
     batch.update(senderRef, {
       coins: newCoins,
@@ -1304,33 +1553,36 @@ export async function sendFamilyCoinGift(params: {
       ...dailyCharm,
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
-      charmPoints: newCharm,
-      charmLevel: newLevel,
-      giftsSentCount: newGiftsSent,
-      ...dailyCharm,
-      updatedAt: serverTimestamp(),
-    });
+    if (senderPubSnap && senderPubSnap.exists()) {
+      batch.update(senderPubRef, {
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        giftsSentCount: newGiftsSent,
+        ...dailyCharm,
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.set(doc(db, 'gifts', giftId), giftDocPayload);
     batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
       txId,
       uid: params.sender.uid,
       type: 'gift_sent',
-      title: clampStr(`Family Gift: ${params.giftName} x${qty}`, 80),
+      title: clampStr(`Family Gift: ${params.giftName} x${qty}`, 80) || 'Family Gift',
       coinDelta: -coinCost,
       charmDelta: charmAwarded,
       createdAt: serverTimestamp(),
     });
 
-    if (safeRecipientUid !== params.sender.uid) {
-      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
-      const recSnap = await getDoc(recipientPubRef);
-      if (recSnap.exists()) {
-        batch.update(recipientPubRef, {
-          giftsReceivedCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    if (
+      recipientPubRef &&
+      recSnap &&
+      recSnap.exists() &&
+      typeof recSnap.data()?.giftsReceivedCount === 'number'
+    ) {
+      batch.update(recipientPubRef, {
+        giftsReceivedCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
     }
 
     await batch.commit();
@@ -1525,6 +1777,14 @@ export async function sendPackageGiftInRoom(params: {
   const msgText = `Sent ${params.itemName} ×${qty} (Package) to ${safeRecipientName} (+${charmAwarded.toLocaleString()} Charm)`;
 
   try {
+    const senderPubRef = doc(db, 'publicProfiles', params.sender.uid);
+    const recipientPubRef =
+      safeRecipientUid !== params.sender.uid ? doc(db, 'publicProfiles', safeRecipientUid) : null;
+    const [senderPubSnap, recSnap] = await Promise.all([
+      getDoc(senderPubRef).catch(() => null),
+      recipientPubRef ? getDoc(recipientPubRef).catch(() => null) : Promise.resolve(null),
+    ]);
+
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', params.sender.uid), {
       coins: params.sender.coins,
@@ -1533,12 +1793,14 @@ export async function sendPackageGiftInRoom(params: {
       giftsSentCount: newGiftsSent,
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'publicProfiles', params.sender.uid), {
-      charmPoints: newCharm,
-      charmLevel: newLevel,
-      giftsSentCount: newGiftsSent,
-      updatedAt: serverTimestamp(),
-    });
+    if (senderPubSnap && senderPubSnap.exists()) {
+      batch.update(senderPubRef, {
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        giftsSentCount: newGiftsSent,
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.update(doc(db, 'rooms', params.room.roomId), {
       charmTotal: increment(charmAwarded),
       updatedAt: serverTimestamp(),
@@ -1547,7 +1809,7 @@ export async function sendPackageGiftInRoom(params: {
       txId,
       uid: params.sender.uid,
       type: 'game_win',
-      title: clampStr(`Package Gift: ${params.itemName} x${qty} · ${params.room.title}`, 80),
+      title: clampStr(`Package Gift: ${params.itemName} x${qty} · ${params.room.title}`, 80) || 'Package Gift',
       coinDelta: 0,
       charmDelta: charmAwarded,
       createdAt: serverTimestamp(),
@@ -1556,21 +1818,22 @@ export async function sendPackageGiftInRoom(params: {
       messageId: msgId,
       roomId: params.room.roomId,
       senderUid: params.sender.uid,
-      senderName: clampStr(params.sender.displayName, 50),
+      senderName: clampStr(params.sender.displayName || 'Member', 50) || 'Member',
       text: clampStr(msgText, 240),
       kind: 'gift',
       createdAt: serverTimestamp(),
     });
 
-    if (safeRecipientUid !== params.sender.uid) {
-      const recipientPubRef = doc(db, 'publicProfiles', safeRecipientUid);
-      const recSnap = await getDoc(recipientPubRef);
-      if (recSnap.exists()) {
-        batch.update(recipientPubRef, {
-          giftsReceivedCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    if (
+      recipientPubRef &&
+      recSnap &&
+      recSnap.exists() &&
+      typeof recSnap.data()?.giftsReceivedCount === 'number'
+    ) {
+      batch.update(recipientPubRef, {
+        giftsReceivedCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
     }
 
     await batch.commit();
@@ -2565,6 +2828,7 @@ export async function adminMasterResetAll(actorUid: string): Promise<{
         deleteCollectionChunked(collection(db, 'rooms', rid, 'messages')),
         deleteCollectionChunked(collection(db, 'rooms', rid, 'presence')),
         deleteCollectionChunked(collection(db, 'rooms', rid, 'roomAdmins')),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'members')),
       ]);
     }
 
@@ -4101,6 +4365,9 @@ export async function setRoomPresence(params: {
   muted: boolean;
   isOwner: boolean;
   vipLevel: number;
+  enteredAt?: number;
+  hasMemberBadge?: boolean;
+  memberLevel?: number;
 }): Promise<void> {
   const safeRoomId = params.roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
   if (!safeRoomId || !params.uid) return;
@@ -4114,6 +4381,15 @@ export async function setRoomPresence(params: {
     vipLevel: Math.max(0, Math.min(12, Math.floor(params.vipLevel || 0))),
     lastActiveAt: Date.now(),
   };
+  if (typeof params.enteredAt === 'number' && params.enteredAt > 0) {
+    payload.enteredAt = Math.floor(params.enteredAt);
+  }
+  if (typeof params.hasMemberBadge === 'boolean') {
+    payload.hasMemberBadge = params.hasMemberBadge;
+  }
+  if (typeof params.memberLevel === 'number' && params.memberLevel >= 0) {
+    payload.memberLevel = Math.max(0, Math.min(20, Math.floor(params.memberLevel)));
+  }
   if (params.photoURL && !params.photoURL.startsWith('data:') && params.photoURL.length <= 400) {
     payload.photoURL = params.photoURL;
   }
@@ -4159,6 +4435,9 @@ export function subscribeToRoomPresence(
           muted: Boolean(data.muted),
           isOwner: Boolean(data.isOwner),
           vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : 0,
+          enteredAt: typeof data.enteredAt === 'number' ? data.enteredAt : undefined,
+          hasMemberBadge: typeof data.hasMemberBadge === 'boolean' ? data.hasMemberBadge : undefined,
+          memberLevel: typeof data.memberLevel === 'number' ? data.memberLevel : undefined,
           lastActiveAt: Number(data.lastActiveAt || 0),
         };
       });
