@@ -367,6 +367,27 @@ export function getVipLevel(growth: number): number {
   return Math.min(12, level);
 }
 
+/**
+ * Returns the user's authoritative VIP level (0 if inactive).
+ * Respects admin-assigned vipLevel overrides (both higher and lower than growth threshold)
+ * while falling back to growth-based calculation when no explicit vipLevel is stored.
+ */
+export function getEffectiveVipLevel(extras: {
+  vipActive?: boolean;
+  vipLevel?: number;
+  vipGrowth?: number;
+}): number {
+  if (!extras.vipActive) return 0;
+  if (
+    typeof extras.vipLevel === 'number' &&
+    Number.isFinite(extras.vipLevel) &&
+    extras.vipLevel >= 1
+  ) {
+    return Math.max(1, Math.min(12, Math.floor(extras.vipLevel)));
+  }
+  return getVipLevel(Math.max(0, Number(extras.vipGrowth || 0)));
+}
+
 export function getVipProgressInfo(growth: number): {
   level: number;
   currentMin: number;
@@ -491,6 +512,7 @@ export interface UserExtras {
   giftPackage: UserGiftPackageItem[];
   inventoryItems: UserInventoryItem[];
   vipActive: boolean;
+  vipLevel?: number;
   vipExpiresAt: number | null;
   vipGrowth: number;
   vipGrowthDateKey?: string;
@@ -516,6 +538,7 @@ const DEFAULT_EXTRAS: UserExtras = {
   giftPackage: [],
   inventoryItems: [],
   vipActive: false,
+  vipLevel: 0,
   vipExpiresAt: null,
   vipGrowth: 0,
   vipGrowthDateKey: undefined,
@@ -546,7 +569,14 @@ export function loadUserExtras(uid: string): UserExtras {
       giftPackage: Array.isArray(parsed.giftPackage) ? parsed.giftPackage : [],
       inventoryItems: Array.isArray(parsed.inventoryItems) ? parsed.inventoryItems : [],
       vipActive: Boolean(parsed.vipActive && (!parsed.vipExpiresAt || parsed.vipExpiresAt > Date.now())),
-      vipExpiresAt: parsed.vipExpiresAt ?? null,
+      vipLevel:
+        typeof parsed.vipLevel === 'number' && Number.isFinite(parsed.vipLevel) && parsed.vipLevel >= 0
+          ? Math.min(12, Math.floor(parsed.vipLevel))
+          : undefined,
+      vipExpiresAt:
+        typeof parsed.vipExpiresAt === 'number' && Number.isFinite(parsed.vipExpiresAt) && parsed.vipExpiresAt > 0
+          ? parsed.vipExpiresAt
+          : null,
       vipGrowth: Math.max(0, Number(parsed.vipGrowth || 0)),
       vipGrowthDateKey: typeof parsed.vipGrowthDateKey === 'string' ? parsed.vipGrowthDateKey : undefined,
       dailyVipGrowth: Math.max(0, Number(parsed.dailyVipGrowth || 0)),
@@ -568,10 +598,22 @@ export function addVipGrowthToExtras(
   nextRemainder?: number,
 ): UserExtras {
   const safeDelta = Math.max(0, Math.floor(growthDelta));
+  const prevGrowth = Math.max(0, Number(prev.vipGrowth || 0));
+  const nextGrowth = prevGrowth + safeDelta;
   const rollover = buildDailyVipGrowthRollover(prev, safeDelta);
+  const prevGrowthLvl = getVipLevel(prevGrowth);
+  const nextGrowthLvl = getVipLevel(nextGrowth);
+  const prevEffectiveLvl = getEffectiveVipLevel(prev);
+  // Only bump vipLevel if user actually crossed a higher growth threshold while VIP is active.
+  // Never overwrite an admin-granted (higher OR lower) vipLevel on ordinary small spends.
+  const nextVipLevel =
+    prev.vipActive && nextGrowthLvl > prevGrowthLvl
+      ? Math.max(prevEffectiveLvl, nextGrowthLvl)
+      : prev.vipLevel;
   return {
     ...prev,
-    vipGrowth: Math.max(0, Number(prev.vipGrowth || 0)) + safeDelta,
+    vipLevel: nextVipLevel,
+    vipGrowth: nextGrowth,
     vipGrowthDateKey: rollover.vipGrowthDateKey,
     dailyVipGrowth: rollover.dailyVipGrowth,
     yesterdayVipGrowth: rollover.yesterdayVipGrowth,

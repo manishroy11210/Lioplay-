@@ -248,7 +248,7 @@ export interface FamilyTitleInfo {
 }
 
 export const FAMILY_TITLE_OPTIONS: FamilyTitleInfo[] = [
-  { title: 'Royal King', minWeeklyActiveness: 500000, emoji: '👑' },
+  { title: 'Golden King', minWeeklyActiveness: 500000, emoji: '👑' },
   { title: 'Apex Sovereign', minWeeklyActiveness: 300000, emoji: '⚜️' },
   { title: 'Star Crown', minWeeklyActiveness: 150000, emoji: '🌟' },
   { title: 'Elite Vanguard', minWeeklyActiveness: 75000, emoji: '🛡️' },

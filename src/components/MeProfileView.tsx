@@ -25,6 +25,7 @@ import {
 import { format10DigitId, getCharmTierInfo } from '../lib/catalog';
 import { CharmLevelPill } from './CharmBadge';
 import {
+  getEffectiveVipLevel,
   getFrameRingClass,
   loadUserBffBonds,
   updateBffBondMotto,
@@ -41,6 +42,7 @@ import {
   VisitorsEyeIcon,
 } from './CustomIcons';
 import { ProfileCardModal } from './ProfileCardModal';
+import { getVipNameClass, VipBadge } from './VipBadge';
 
 interface MeProfileViewProps {
   user: UserAccount | null;
@@ -149,6 +151,7 @@ export function MeProfileView({
   const tier = getCharmTierInfo(user.charmPoints);
   const shortId = user.uid.slice(0, 10).toUpperCase();
   const frameClass = getFrameRingClass(extras.equippedFrameId);
+  const vipLevel = getEffectiveVipLevel(extras);
 
   const openProfile = (tab: 'about' | 'moments' | 'relationship' | 'badges') => {
     setProfileInitialTab(tab);
@@ -300,10 +303,11 @@ export function MeProfileView({
           </div>
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="font-display text-2xl font-bold text-[#F7F5F0] truncate">
+              <h1 className={`font-display text-2xl font-bold truncate ${getVipNameClass(vipLevel, 'dark-profile')}`}>
                 {user.displayName}
               </h1>
               <CharmLevelPill charmPoints={user.charmPoints} size="xs" />
+              {vipLevel >= 1 && <VipBadge level={vipLevel} size="sm" />}
             </div>
             <div className="flex items-center gap-2 text-xs text-[#C9C3D1] tabular-nums flex-wrap">
               <span>ID: {shortId}</span>

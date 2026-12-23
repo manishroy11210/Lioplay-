@@ -196,29 +196,29 @@
 
 @keyframes family-tag-glow {
   0%, 100% {
-    filter: drop-shadow(0 0 3px rgba(226, 232, 240, 0.72)) drop-shadow(0 0 8px rgba(148, 163, 184, 0.45));
+    filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.35)) drop-shadow(0 0 5px rgba(226, 232, 240, 0.25));
   }
   50% {
-    filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.98)) drop-shadow(0 0 14px rgba(125, 211, 252, 0.75));
+    filter: drop-shadow(0 0 4.5px rgba(255, 255, 255, 0.72)) drop-shadow(0 0 9px rgba(253, 230, 138, 0.42));
   }
 }
 
 .animate-family-tag-glow {
-  animation: family-tag-glow 2.2s ease-in-out infinite;
+  animation: family-tag-glow 2.8s ease-in-out infinite;
 }
 
 .family-tag-shimmer::after {
   content: '';
   position: absolute;
   inset: 0;
-  width: 48%;
+  width: 52%;
   background: linear-gradient(
     105deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.52) 50%,
+    rgba(255, 255, 255, 0.44) 50%,
     transparent 100%
   );
-  animation: charm-shimmer-sweep 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: charm-shimmer-sweep 2.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   pointer-events: none;
 }
 
@@ -554,82 +554,426 @@
   will-change: transform, opacity;
 }
 
-@keyframes vip-entry-slide {
+/* === VIP Entrance Animations (Exact Reference Video 1 & 2 Match) === */
+@keyframes vip-ref-enter {
   0% {
     opacity: 0;
-    transform: perspective(960px) translate3d(115%, 0, -60px) rotateY(-18deg) scale(0.88);
+    transform: translate3d(72px, 0, 0) scale(0.94);
   }
-  12% {
+  11% {
     opacity: 1;
-    transform: perspective(960px) translate3d(-1.5%, 0, 14px) rotateY(4deg) scale(1.02);
+    transform: translate3d(-4px, 0, 0) scale(1.01);
   }
-  18% {
+  16% {
     opacity: 1;
-    transform: perspective(960px) translate3d(0%, 0, 6px) rotateY(0deg) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
-  80% {
+  78% {
     opacity: 1;
-    transform: perspective(960px) translate3d(-2%, 0, 4px) rotateY(2deg) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
   100% {
     opacity: 0;
-    transform: perspective(960px) translate3d(-124%, 0, -50px) rotateY(16deg) scale(0.9);
+    transform: translate3d(-14px, 0, 0) scale(0.985);
   }
 }
 
-@keyframes vip-sheen-sweep {
-  0% { transform: translateX(-140%) skewX(-18deg); }
-  55% { transform: translateX(260%) skewX(-18deg); }
-  100% { transform: translateX(260%) skewX(-18deg); }
+@keyframes vip-ref-sheen {
+  0% {
+    transform: translateX(-180%) skewX(-24deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  52% {
+    transform: translateX(380%) skewX(-24deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateX(380%) skewX(-24deg);
+    opacity: 0;
+  }
 }
 
-@keyframes vip-star-twinkle {
-  0%, 100% { opacity: 0.25; transform: scale(0.65) rotate(0deg); }
-  50% { opacity: 0.92; transform: scale(1.15) rotate(45deg); }
+@keyframes vip-ref-flow-dash {
+  0% {
+    stroke-dashoffset: 480;
+    opacity: 0.25;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.95;
+  }
+  100% {
+    stroke-dashoffset: -480;
+    opacity: 0.2;
+  }
 }
 
-@keyframes vip-bokeh-drift {
-  0%, 100% { opacity: 0.3; transform: translate3d(0, 0, 0) scale(0.85); }
-  50% { opacity: 0.72; transform: translate3d(10px, -3px, 0) scale(1.1); }
+@keyframes vip-ref-wave-a {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scaleY(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translate3d(-6px, -2.5px, 0) scaleY(1.07);
+    opacity: 1;
+  }
 }
 
-@keyframes vip-wing-pulse {
-  0%, 100% { opacity: 0.72; transform: translateY(-50%) scaleX(0.97); }
-  50% { opacity: 0.92; transform: translateY(-50%) scaleX(1.04); }
+@keyframes vip-ref-wave-b {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scaleY(1);
+    opacity: 0.8;
+  }
+  50% {
+    transform: translate3d(6px, 2.5px, 0) scaleY(0.93);
+    opacity: 1;
+  }
 }
 
-@keyframes vip-halo-burst {
-  0% { opacity: 0; transform: translateY(-50%) scale(0.45); }
-  18% { opacity: 0.65; transform: translateY(-50%) scale(1.1); }
-  52% { opacity: 0; transform: translateY(-50%) scale(1.8); }
-  100% { opacity: 0; }
+@keyframes vip-ref-streak {
+  0% {
+    opacity: 0;
+    transform: translate3d(-22px, 0, 0) scaleX(0.35);
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(6px, 0, 0) scaleX(1);
+  }
+  70% {
+    opacity: 0.7;
+    transform: translate3d(42px, 0, 0) scaleX(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(70px, 0, 0) scaleX(0.45);
+  }
 }
 
-.animate-vip-entry-slide {
-  animation: vip-entry-slide var(--vip-dur, 4.2s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  transform-style: preserve-3d;
+@keyframes vip-ref-bokeh {
+  0%, 100% {
+    opacity: 0.42;
+    transform: translate3d(0, 1px, 0) scale(0.92);
+  }
+  50% {
+    opacity: 0.82;
+    transform: translate3d(5px, -3px, 0) scale(1.12);
+  }
+}
+
+@keyframes vip-ref-flare {
+  0%, 100% {
+    opacity: 0.28;
+    transform: scale(0.68) rotate(0deg);
+  }
+  42% {
+    opacity: 1;
+    transform: scale(1.18) rotate(10deg);
+  }
+  75% {
+    opacity: 0.72;
+    transform: scale(0.9) rotate(4deg);
+  }
+}
+
+@keyframes vip-ref-halo-ring {
+  0% {
+    opacity: 0.65;
+    transform: translate(-50%, -50%) scale(0.55);
+  }
+  65% {
+    opacity: 0.22;
+    transform: translate(-50%, -50%) scale(1.32);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.55);
+  }
+}
+
+@keyframes vip-ref-dust {
+  0%, 100% {
+    opacity: 0.12;
+    transform: translate3d(0, 0, 0) scale(0.7);
+  }
+  48% {
+    opacity: 1;
+    transform: translate3d(9px, -1.5px, 0) scale(1.22);
+  }
+}
+
+@keyframes vip-ref-texture-scroll {
+  0% {
+    transform: translateX(-60%);
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.78;
+  }
+  100% {
+    transform: translateX(160%);
+    opacity: 0.2;
+  }
+}
+
+@keyframes vip-ref-ember-drift {
+  0% {
+    opacity: 0;
+    transform: translate3d(-12px, 4px, 0) scale(0.45);
+  }
+  22% {
+    opacity: 1;
+    transform: translate3d(14px, -3px, 0) scale(1.15);
+  }
+  70% {
+    opacity: 0.8;
+    transform: translate3d(44px, -8px, 0) scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(68px, -12px, 0) scale(0.25);
+  }
+}
+
+@keyframes vip-ref-core-pulse {
+  0%, 100% {
+    opacity: 0.82;
+    transform: scaleX(0.98) scaleY(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleX(1.03) scaleY(1.06);
+  }
+}
+
+@keyframes vip-ref-laser-run {
+  0% {
+    stroke-dashoffset: 340;
+    opacity: 0.35;
+  }
+  25% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 0.9;
+  }
+  100% {
+    stroke-dashoffset: -340;
+    opacity: 0.3;
+  }
+}
+
+.animate-vip-ref-enter {
+  animation: vip-ref-enter var(--vip-dur, 4.8s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
   will-change: transform, opacity;
-  backface-visibility: hidden;
 }
 
-.animate-vip-sheen-sweep {
-  animation: vip-sheen-sweep 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  will-change: transform;
-}
-
-.animate-vip-bokeh-drift {
-  animation: vip-bokeh-drift 2.1s ease-in-out infinite;
+.animate-vip-ref-sheen {
+  animation: vip-ref-sheen 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   will-change: transform, opacity;
 }
 
-.animate-vip-wing-pulse {
-  animation: vip-wing-pulse 1.6s ease-in-out infinite;
+.animate-vip-ref-flow-dash {
+  stroke-dasharray: 150 320;
+  animation: vip-ref-flow-dash 2s linear infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.animate-vip-ref-flow-dash-slow {
+  stroke-dasharray: 110 260;
+  animation: vip-ref-flow-dash 2.55s linear infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.animate-vip-ref-wave-a {
+  animation: vip-ref-wave-a 2.35s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
-.animate-vip-halo-burst {
-  animation: vip-halo-burst 2.2s ease-out forwards;
+.animate-vip-ref-wave-b {
+  animation: vip-ref-wave-b 2.7s ease-in-out infinite;
   will-change: transform, opacity;
+}
+
+.animate-vip-ref-streak {
+  animation: vip-ref-streak 1.9s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-bokeh {
+  animation: vip-ref-bokeh 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-flare {
+  animation: vip-ref-flare 1.65s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-halo-ring {
+  animation: vip-ref-halo-ring 2s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-dust {
+  animation: vip-ref-dust 1.45s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-texture-scroll {
+  animation: vip-ref-texture-scroll 2.2s linear infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-ember-drift {
+  animation: vip-ref-ember-drift 1.85s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-core-pulse {
+  transform-origin: center;
+  animation: vip-ref-core-pulse 1.9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-vip-ref-laser-run {
+  stroke-dasharray: 120 220;
+  animation: vip-ref-laser-run 1.75s linear infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+@keyframes vip-name-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+@keyframes vip-name-glow-red {
+  0%, 100% {
+    filter: drop-shadow(0 0 3px rgba(239, 68, 68, 0.55));
+  }
+  50% {
+    filter: drop-shadow(0 0 8px rgba(255, 75, 92, 0.95));
+  }
+}
+
+@keyframes vip-name-glow-gold {
+  0%, 100% {
+    filter: drop-shadow(0 0 3px rgba(245, 183, 49, 0.5));
+  }
+  50% {
+    filter: drop-shadow(0 0 9px rgba(253, 224, 71, 0.95));
+  }
+}
+
+@keyframes vip-name-glow-red-gold {
+  0%, 100% {
+    filter: drop-shadow(0 0 3px rgba(220, 38, 38, 0.65)) drop-shadow(0 0 6px rgba(245, 183, 49, 0.55));
+  }
+  50% {
+    filter: drop-shadow(0 0 8px rgba(255, 45, 70, 0.95)) drop-shadow(0 0 11px rgba(253, 224, 71, 0.95));
+  }
+}
+
+/* VIP 1-5: Red on profile, shining glowing red in room */
+.vip-name-red-profile {
+  color: #dc2626;
+}
+
+.vip-name-red-room {
+  background-image: linear-gradient(
+    90deg,
+    #ff3b5c 0%,
+    #ef4444 26%,
+    #fecaca 50%,
+    #ff2e4c 72%,
+    #dc2626 90%,
+    #ff3b5c 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 2.3s linear infinite, vip-name-glow-red 1.9s ease-in-out infinite;
+}
+
+/* VIP 6-8: Golden shining on both profile and room */
+.vip-name-gold-profile {
+  background-image: linear-gradient(
+    90deg,
+    #a16207 0%,
+    #d97706 24%,
+    #facc15 48%,
+    #fde68a 58%,
+    #ca8a04 78%,
+    #a16207 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 2.3s linear infinite, vip-name-glow-gold 2s ease-in-out infinite;
+}
+
+.vip-name-gold-room {
+  background-image: linear-gradient(
+    90deg,
+    #f59e0b 0%,
+    #fde047 26%,
+    #fffbeb 50%,
+    #facc15 74%,
+    #f59e0b 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 2.1s linear infinite, vip-name-glow-gold 1.8s ease-in-out infinite;
+}
+
+/* VIP 9-12: Red & Gold metallic texture shining & glowing on both profile and room */
+.vip-name-redgold-profile {
+  background-image: linear-gradient(
+    108deg,
+    #991b1b 0%,
+    #dc2626 16%,
+    #f59e0b 32%,
+    #fef08a 46%,
+    #b91c1c 60%,
+    #eab308 76%,
+    #dc2626 90%,
+    #991b1b 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 2s linear infinite, vip-name-glow-red-gold 1.75s ease-in-out infinite;
+}
+
+.vip-name-redgold-room {
+  background-image: linear-gradient(
+    108deg,
+    #ff2e4c 0%,
+    #fbbf24 18%,
+    #fffbeb 34%,
+    #ef4444 50%,
+    #fde047 68%,
+    #ff2e4c 84%,
+    #fbbf24 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 1.85s linear infinite, vip-name-glow-red-gold 1.65s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -663,11 +1007,26 @@
   .animate-lux-wipe,
   .animate-lux-star,
   .animate-chest-glow,
-  .animate-vip-entry-slide,
-  .animate-vip-sheen-sweep,
-  .animate-vip-bokeh-drift,
-  .animate-vip-wing-pulse,
-  .animate-vip-halo-burst {
+  .animate-vip-ref-enter,
+  .animate-vip-ref-sheen,
+  .animate-vip-ref-flow-dash,
+  .animate-vip-ref-flow-dash-slow,
+  .animate-vip-ref-wave-a,
+  .animate-vip-ref-wave-b,
+  .animate-vip-ref-streak,
+  .animate-vip-ref-bokeh,
+  .animate-vip-ref-flare,
+  .animate-vip-ref-halo-ring,
+  .animate-vip-ref-dust,
+  .animate-vip-ref-texture-scroll,
+  .animate-vip-ref-ember-drift,
+  .animate-vip-ref-core-pulse,
+  .animate-vip-ref-laser-run,
+  .vip-name-red-room,
+  .vip-name-gold-profile,
+  .vip-name-gold-room,
+  .vip-name-redgold-profile,
+  .vip-name-redgold-room {
     animation: none;
   }
 }

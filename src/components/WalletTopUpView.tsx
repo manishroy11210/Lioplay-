@@ -18,6 +18,8 @@ import { LioCoinIcon } from './LioCoinIcon';
 interface WalletTopUpViewProps {
   user: UserAccount | null;
   transactions: WalletTransaction[];
+  topUpEnabled?: boolean;
+  isSuperAdmin?: boolean;
   onSignIn: () => void;
   onTopUp: (pack: TopUpPack, method: string) => Promise<void>;
   onClaimDaily: () => Promise<void>;
@@ -32,6 +34,8 @@ const PAYMENT_METHODS = [
 export function WalletTopUpView({
   user,
   transactions,
+  topUpEnabled = false,
+  isSuperAdmin: _isSuperAdmin = false,
   onSignIn,
   onTopUp,
   onClaimDaily,
@@ -47,10 +51,18 @@ export function WalletTopUpView({
   const dailyReady = user
     ? !user.lastDailyClaimAt || Date.now() - user.lastDailyClaimAt >= 24 * 60 * 60 * 1000
     : false;
+  const topUpBlocked = !topUpEnabled;
 
   const handleBuy = async () => {
     if (!user) {
       onSignIn();
+      return;
+    }
+    if (topUpBlocked) {
+      setMessage({
+        kind: 'err',
+        text: 'Top-Up & VIP purchase abhi sabhi users ke liye band (OFF) hai.',
+      });
       return;
     }
     setMessage(null);
@@ -184,14 +196,30 @@ export function WalletTopUpView({
         </div>
       )}
 
+      {!topUpEnabled && (
+        <div className="rounded-2xl px-4 py-3.5 text-xs sm:text-sm font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 border bg-[#F45B69]/12 border-[#F45B69]/35 text-[#FFD1D6]">
+          <div>
+            <p className="font-bold text-[#FF8A95]">Coin Top-Up &amp; VIP Purchase Closed (OFF)</p>
+            <p className="text-xs text-[#F5C6CC] font-normal mt-0.5">
+              Abhi sabhi users ke liye coin recharge aur VIP purchase band (OFF) hai. Koi bhi user top-up nahi kar sakta.
+            </p>
+          </div>
+          <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#F45B69]/20 text-[#FFD1D6] self-start sm:self-center shrink-0">
+            ALL USERS OFF
+          </span>
+        </div>
+      )}
+
       {/* Top-Up Packs */}
-      <section className="space-y-4">
+      <section className={`space-y-4 ${topUpBlocked ? 'opacity-65' : ''}`}>
         <div className="flex items-center justify-between">
           <h2 className="font-display text-xl font-bold text-[#F7F5F0] flex items-center gap-2">
             <Sparkles className="w-5 h-5 text-[#F5B731]" />
             Select Recharge Pack
           </h2>
-          <span className="text-xs text-[#A9A4B2]">Bonus coins included</span>
+          <span className="text-xs text-[#A9A4B2]">
+            {topUpEnabled ? 'Bonus coins included' : 'Recharge paused'}
+          </span>
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5">
@@ -281,15 +309,17 @@ export function WalletTopUpView({
             </div>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || topUpBlocked}
               onClick={handleBuy}
-              className="min-h-[48px] px-7 rounded-2xl bg-gradient-to-r from-[#F5B731] to-[#E09F3E] hover:brightness-110 active:scale-[0.98] text-[#140E07] text-sm font-extrabold shadow-lg cursor-pointer transition-transform disabled:opacity-60"
+              className="min-h-[48px] px-7 rounded-2xl bg-gradient-to-r from-[#F5B731] to-[#E09F3E] hover:brightness-110 active:scale-[0.98] text-[#140E07] text-sm font-extrabold shadow-lg cursor-pointer transition-transform disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {busy
-                ? 'Processing...'
-                : user
-                  ? `Add ${(selectedPack.coins + selectedPack.bonusCoins).toLocaleString()} Coins`
-                  : 'Sign In to Add Coins'}
+              {topUpBlocked
+                ? 'Top-Up Temporarily OFF'
+                : busy
+                  ? 'Processing...'
+                  : user
+                    ? `Add ${(selectedPack.coins + selectedPack.bonusCoins).toLocaleString()} Coins`
+                    : 'Sign In to Add Coins'}
             </button>
           </div>
         </div>

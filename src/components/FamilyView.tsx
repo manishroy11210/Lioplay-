@@ -326,8 +326,12 @@ export function FamilyView({
     [extras?.giftPackage],
   );
   const gachaCards = family.gachaCards ?? 1;
-  const weeklyAct = family.weeklyActiveness ?? family.activeness;
-  const weeklyTier = getWeeklyActivenessTier(weeklyAct);
+  const weeklyAct = family.weeklyActiveness ?? 0;
+  const activeWeekTagRaw = family.weeklyTierTag === 'ROYAL' ? 'GOLD' : family.weeklyTierTag;
+  const activeWeekTier =
+    (activeWeekTagRaw && WEEKLY_ACTIVENESS_TIERS.find((t) => t.tag === activeWeekTagRaw)) ||
+    getWeeklyActivenessTier(family.lastWeekActiveness ?? 0);
+  const nextWeekTier = getWeeklyActivenessTier(weeklyAct);
   const chests = family.chests ?? [];
   const taskProgress = family.taskProgress ?? {
     gachaSpins: 0,
@@ -1700,7 +1704,9 @@ export function FamilyView({
                       );
                     })
                     .map((rf) => {
-                      const tier = getWeeklyActivenessTier(rf.weeklyActiveness);
+                      const activeTag =
+                        rf.weeklyTierTag ||
+                        getWeeklyActivenessTier(rf.lastWeekActiveness ?? 0).tag;
                       return (
                         <div
                           key={rf.familyId}
@@ -1726,12 +1732,12 @@ export function FamilyView({
                               <span className="text-sm font-extrabold text-[#1E1E2E] truncate">
                                 {rf.name}
                               </span>
-                              <FamilyTagBadge tag={rf.tag} size="xs" />
-                              <span
-                                className={`px-1.5 py-[1px] rounded-full bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black uppercase`}
-                              >
-                                {rf.weeklyTierTag || tier.tag}
-                              </span>
+                              <FamilyTagBadge
+                                tag={rf.tag}
+                                level={rf.level}
+                                weeklyTag={activeTag}
+                                size="xs"
+                              />
                             </div>
                             <p className="text-[11px] text-[#64748B] truncate mt-0.5">
                               Lv.{rf.level} · Leader: {rf.leaderName} · Weekly: {rf.weeklyActiveness.toLocaleString()}
@@ -2767,13 +2773,7 @@ export function FamilyView({
                     <Shield className="w-3 h-3" />
                     {family.level}
                   </span>
-                  <FamilyTagBadge tag={family.tag} size="sm" glow />
-                  <span
-                    title={`Weekly Tier: ${weeklyTier.label}${weeklyTier.bonusCharm > 0 ? ` (+${weeklyTier.bonusCharm} Charm)` : ''}`}
-                    className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[10px] font-black uppercase tracking-wider shrink-0 shadow-xs`}
-                  >
-                    {weeklyTier.tag}
-                  </span>
+                  <FamilyTagBadge tag={family.tag} level={family.level} weeklyTag={activeWeekTier.tag} size="sm" glow />
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs text-[#9CA3AF] font-medium">
@@ -2841,9 +2841,9 @@ export function FamilyView({
                   <p className="text-lg font-extrabold text-[#1E1E2E] tabular-nums leading-tight">
                     {formatShortNum(weeklyAct)}
                   </p>
-                  <p className="text-[9px] text-[#9CA3AF]">Resets every Mon</p>
+                  <p className="text-[9px] text-[#9CA3AF]">Resets Mon 12 AM</p>
                   <p className="text-[8.5px] font-extrabold text-[#D97706] mt-0.5">
-                    +{weeklyTier.bonusCharm} Charm
+                    Next Wk: {nextWeekTier.label.replace(' Fam', '')}
                   </p>
                 </div>
 
@@ -3104,11 +3104,7 @@ export function FamilyView({
                   <span className="text-xs font-extrabold text-[#FDE68A] tabular-nums">
                     {weeklyAct.toLocaleString()}
                   </span>
-                  <span
-                    className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[9px] font-black uppercase tracking-wider shadow-xs ml-1`}
-                  >
-                    {weeklyTier.tag}
-                  </span>
+                  <FamilyTagBadge tag={family.tag} level={family.level} weeklyTag={activeWeekTier.tag} size="xs" glow />
                 </div>
               </div>
 
@@ -3116,32 +3112,33 @@ export function FamilyView({
               <div className="space-y-1.5 text-left">
                 <div className="flex items-center justify-between text-[11px] font-extrabold text-[#FDE68A]">
                   <span className="flex items-center gap-1">
-                    <span>🏷️</span> All Weekly Tags
+                    <span>🏷️</span> Weekly Tags (Applied Next Mon)
                   </span>
                   <span className="text-[10px] text-[#A5B4FC]">
-                    Current Badge: <b className="text-white">{weeklyTier.tag}</b> (+{weeklyTier.bonusCharm} Charm)
+                    Next Wk Bonus: <b className="text-white">+{nextWeekTier.bonusCharm} Charm</b>
                   </span>
                 </div>
                 <div className="grid grid-cols-5 gap-1.5">
                   {WEEKLY_ACTIVENESS_TIERS.map((tier) => {
                     const isUnlocked = weeklyAct >= tier.minActiveness;
-                    const isCurrent = weeklyTier.id === tier.id;
+                    const isNextWeek = nextWeekTier.id === tier.id;
+                    const isActiveThisWeek = activeWeekTier.id === tier.id;
                     return (
                       <div
                         key={tier.id}
                         className={`flex flex-col items-center justify-between p-2 rounded-xl text-center transition-all ${
-                          isCurrent
+                          isNextWeek
                             ? 'bg-[#312E81] ring-2 ring-[#F5B731] shadow-[0_0_12px_rgba(245,183,49,0.35)]'
-                            : isUnlocked
-                              ? 'bg-[#1E1B4B]/90 border border-[#F5B731]/30'
-                              : 'bg-[#12102E]/60 border border-white/5 opacity-60'
+                            : isActiveThisWeek
+                              ? 'bg-[#1E1B4B]/90 ring-1 ring-[#34D399]'
+                              : isUnlocked
+                                ? 'bg-[#1E1B4B]/90 border border-[#F5B731]/30'
+                                : 'bg-[#12102E]/60 border border-white/5 opacity-60'
                         }`}
                       >
-                        <span
-                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black tracking-wider shadow-xs mb-1`}
-                        >
-                          {tier.tag}
-                        </span>
+                        <div className="mb-1">
+                          <FamilyTagBadge tag={family.tag} tier={tier.badgeTier} size="xs" glow />
+                        </div>
                         <span className="text-[10px] font-bold text-[#FDE68A] leading-tight">
                           {formatShortNum(tier.minActiveness)}+
                         </span>
@@ -3149,8 +3146,10 @@ export function FamilyView({
                           {tier.bonusCharm > 0 ? `+${tier.bonusCharm}` : 'Base'}
                         </span>
                         <span className="text-[8px] font-extrabold mt-1">
-                          {isCurrent ? (
-                            <span className="text-[#34D399]">★ Active</span>
+                          {isNextWeek ? (
+                            <span className="text-[#FDE047]">★ Next Wk</span>
+                          ) : isActiveThisWeek ? (
+                            <span className="text-[#34D399]">● Active</span>
                           ) : isUnlocked ? (
                             <span className="text-[#86EFAC]">✓ Ready</span>
                           ) : (
@@ -3170,13 +3169,14 @@ export function FamilyView({
                     <span>🎖️</span> Family Titles (Leader Selectable)
                   </span>
                   <span className="text-[10px] text-[#A5B4FC]">
-                    Active Title: <b className="text-white">{family.familyTitle || 'Royal King'}</b>
+                    Active Title: <b className="text-white">{family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King'}</b>
                   </span>
                 </div>
                 <div className="grid grid-cols-5 gap-1.5">
                   {FAMILY_TITLE_OPTIONS.map((item) => {
                     const isUnlocked = weeklyAct >= item.minWeeklyActiveness;
-                    const isSelected = (family.familyTitle || 'Royal King') === item.title;
+                    const effectiveTitle = family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King';
+                    const isSelected = effectiveTitle === item.title;
                     return (
                       <div
                         key={item.title}
@@ -3514,7 +3514,13 @@ export function FamilyView({
                         <span className="text-xs text-[#9CA3AF]">(Changing costs 2000 Lio Coin)</span>
                       </div>
                       <div className="mt-2 ml-3">
-                        <FamilyTagBadge tag={family.tag} size="md" glow />
+                        <FamilyTagBadge
+                          tag={family.tag}
+                          level={family.level}
+                          weeklyTag={activeWeekTier.tag}
+                          size="md"
+                          glow
+                        />
                       </div>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[#9CA3AF] shrink-0" />
@@ -3530,7 +3536,7 @@ export function FamilyView({
                       <span className="w-1 h-4 rounded-full bg-[#2DD4BF]" />
                       <span className="text-sm font-bold">Family Title</span>
                       <span className="text-xs font-semibold text-[#D97706]">
-                        ({family.familyTitle || 'Royal King'})
+                        ({family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King'})
                       </span>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[#9CA3AF]" />
@@ -3789,42 +3795,39 @@ export function FamilyView({
                     </p>
                   </div>
                   <div className="text-right">
-                    <p className="text-[10px] text-[#A5B4FC] font-semibold">Active Weekly Tag</p>
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-full bg-gradient-to-r ${weeklyTier.bgClass} ${weeklyTier.textClass} text-[10px] font-black uppercase tracking-wider shadow-xs mt-0.5`}
-                    >
-                      {weeklyTier.tag}
-                    </span>
+                    <p className="text-[10px] text-[#A5B4FC] font-semibold">This Week Tag (Next Wk: {nextWeekTier.label.replace(' Fam', '')})</p>
+                    <div className="mt-0.5 flex justify-end">
+                      <FamilyTagBadge tag={family.tag} level={family.level} weeklyTag={activeWeekTier.tag} size="xs" glow />
+                    </div>
                   </div>
                 </div>
 
                 {/* Section 1: All Weekly Tags with required weekly activeness */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-bold text-[#1E1E2E]">
-                    <span>🏷️ All Weekly Tags</span>
-                    <span className="text-[10px] text-[#6B7280]">Awarded by Weekly Activeness</span>
+                    <span>🏷️ Weekly Tags</span>
+                    <span className="text-[10px] text-[#6B7280]">Unlocked this week → Shows next Mon</span>
                   </div>
                   <div className="grid grid-cols-1 gap-1.5">
                     {WEEKLY_ACTIVENESS_TIERS.map((tier) => {
                       const isUnlocked = weeklyAct >= tier.minActiveness;
-                      const isCurrent = weeklyTier.id === tier.id;
+                      const isNextWeek = nextWeekTier.id === tier.id;
+                      const isActiveThisWeek = activeWeekTier.id === tier.id;
                       return (
                         <div
                           key={tier.id}
                           className={`p-2.5 rounded-xl border flex items-center justify-between transition-all ${
-                            isCurrent
+                            isNextWeek
                               ? 'bg-[#EEF2FF] border-[#6366F1] ring-1 ring-[#6366F1]'
-                              : isUnlocked
-                                ? 'bg-[#F0FDF4] border-[#86EFAC]'
-                                : 'bg-[#F9FAFB] border-[#E5E7EB] opacity-75'
+                              : isActiveThisWeek
+                                ? 'bg-[#ECFDF5] border-[#34D399]'
+                                : isUnlocked
+                                  ? 'bg-[#F0FDF4] border-[#86EFAC]'
+                                  : 'bg-[#F9FAFB] border-[#E5E7EB] opacity-75'
                           }`}
                         >
                           <div className="flex items-center gap-2">
-                            <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-md bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[10px] font-black tracking-wider shadow-xs`}
-                            >
-                              {tier.tag}
-                            </span>
+                            <FamilyTagBadge tag={family.tag} tier={tier.badgeTier} size="xs" glow />
                             <div>
                               <p className="text-xs font-bold text-[#1E1E2E] leading-tight">
                                 {tier.label}
@@ -3839,8 +3842,10 @@ export function FamilyView({
                               {tier.bonusCharm > 0 ? `+${tier.bonusCharm} Charm` : 'Base Tier'}
                             </span>
                             <span className="text-[10px] font-bold">
-                              {isCurrent ? (
-                                <span className="text-[#4F46E5]">★ Current Active</span>
+                              {isNextWeek ? (
+                                <span className="text-[#4F46E5]">★ Next Week Tag</span>
+                              ) : isActiveThisWeek ? (
+                                <span className="text-[#059669]">● Active This Week</span>
                               ) : isUnlocked ? (
                                 <span className="text-[#16A34A]">✓ Unlocked</span>
                               ) : (
@@ -3863,7 +3868,7 @@ export function FamilyView({
                   <div className="grid grid-cols-1 gap-2">
                     {FAMILY_TITLE_OPTIONS.map((item) => {
                       const isUnlocked = weeklyAct >= item.minWeeklyActiveness;
-                      const isSelected = (family.familyTitle || 'Royal King') === item.title;
+                      const isSelected = (family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King') === item.title;
                       return (
                         <button
                           key={item.title}
@@ -4064,7 +4069,9 @@ export function FamilyView({
                   })
                   .map((rf) => {
                     const isCurrent = rf.familyId === myCode;
-                    const tier = getWeeklyActivenessTier(rf.weeklyActiveness);
+                    const activeTag =
+                      rf.weeklyTierTag ||
+                      getWeeklyActivenessTier(rf.lastWeekActiveness ?? 0).tag;
                     return (
                       <div
                         key={rf.familyId}
@@ -4089,12 +4096,12 @@ export function FamilyView({
                             <span className="text-sm font-extrabold text-[#1E1E2E] truncate">
                               {rf.name}
                             </span>
-                            <FamilyTagBadge tag={rf.tag} size="xs" />
-                            <span
-                              className={`px-1.5 py-[1px] rounded-full bg-gradient-to-r ${tier.bgClass} ${tier.textClass} text-[8.5px] font-black uppercase`}
-                            >
-                              {rf.weeklyTierTag || tier.tag}
-                            </span>
+                            <FamilyTagBadge
+                              tag={rf.tag}
+                              level={rf.level}
+                              weeklyTag={activeTag}
+                              size="xs"
+                            />
                           </div>
                           <p className="text-[11px] text-[#64748B] truncate mt-0.5">
                             Lv.{rf.level} · Leader: {rf.leaderName} · Weekly: {rf.weeklyActiveness.toLocaleString()}

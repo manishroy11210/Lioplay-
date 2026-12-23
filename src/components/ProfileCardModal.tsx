@@ -36,8 +36,8 @@ import {
 import { getCountryFlag, WORLD_COUNTRIES } from '../lib/countries';
 import { compressAvatarForCloud, compressImageFile } from '../lib/imagePicker';
 import {
+  getEffectiveVipLevel,
   getFrameRingClass,
-  getVipLevel,
   loadUserBffBonds,
   type UserExtras,
 } from '../lib/shopCatalog';
@@ -49,10 +49,11 @@ import type {
   UserAccount,
   VoiceRoom,
 } from '../types';
+import { getWeeklyActivenessTier } from '../lib/dateKeys';
 import { CharmLevelPill } from './CharmBadge';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftIcon } from './GiftIcon';
-import { VipBadge } from './VipBadge';
+import { getVipNameClass, VipBadge } from './VipBadge';
 
 export type ProfileModalView =
   | 'profile'
@@ -190,7 +191,7 @@ export function ProfileCardModal({
   const tier = getCharmTierInfo(user.charmPoints);
   const shortId = format10DigitId(user.uid);
   const frameClass = getFrameRingClass(extras.equippedFrameId);
-  const vipLevel = extras.vipActive ? getVipLevel(extras.vipGrowth) : 0;
+  const vipLevel = getEffectiveVipLevel(extras);
   const signature = (bio || social.profileMeta.signature || '').trim();
   const gender = social.profileMeta.gender || 'Prefer not to say';
   const region = social.profileMeta.region || 'India';
@@ -493,8 +494,8 @@ export function ProfileCardModal({
                   </label>
 
                   <div className="min-w-0 pb-1 space-y-0.5">
-                    <h2 className="text-[20px] font-extrabold text-[#1E1E2E] leading-tight truncate flex items-center gap-1.5">
-                      <span className="truncate">{user.displayName}</span>
+                    <h2 className="text-[20px] font-extrabold leading-tight truncate flex items-center gap-1.5">
+                      <span className={`truncate ${getVipNameClass(vipLevel, 'profile')}`}>{user.displayName}</span>
                     </h2>
                     <div className="flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3]">
                       <span className="text-sm leading-none">{getCountryFlag(region)}</span>
@@ -541,8 +542,13 @@ export function ProfileCardModal({
                     {inFamily && (
                       <FamilyTagBadge
                         tag={social.family.tag || 'FAMILY'}
+                        level={social.family.level}
+                        weeklyTag={
+                          social.family.weeklyTierTag ||
+                          getWeeklyActivenessTier(social.family.lastWeekActiveness ?? 0).tag
+                        }
                         size="sm"
-                        glow={false}
+                        glow
                         onClick={
                           onOpenFamily
                             ? () => {
@@ -874,7 +880,16 @@ export function ProfileCardModal({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#22C55E] text-white text-[10px] font-extrabold tabular-nums">
                             {social.family.level || 1}
                           </span>
-                          <FamilyTagBadge tag={social.family.tag || 'FAMILY'} size="xs" glow />
+                          <FamilyTagBadge
+                            tag={social.family.tag || 'FAMILY'}
+                            level={social.family.level}
+                            weeklyTag={
+                              social.family.weeklyTierTag ||
+                              getWeeklyActivenessTier(social.family.lastWeekActiveness ?? 0).tag
+                            }
+                            size="xs"
+                            glow
+                          />
                           <span
                             className={`inline-flex items-center gap-1 h-[20px] px-2 rounded-full text-[10px] font-extrabold ${roleBadge.cls}`}
                           >
@@ -1010,7 +1025,7 @@ export function ProfileCardModal({
                   />
                 </div>
                 <div className="min-w-0">
-                  <p className="text-[16px] font-extrabold text-[#1E1E2E] truncate">
+                  <p className={`text-[16px] font-extrabold truncate ${getVipNameClass(vipLevel, 'profile')}`}>
                     {user.displayName}
                   </p>
                   <p className="text-xs text-[#8B8FA3] tabular-nums">
@@ -1951,7 +1966,7 @@ export function ProfileCardModal({
                         <QrCode className="w-24 h-24 text-[#1E1E2E]" />
                       </div>
                       <div>
-                        <p className="text-base font-extrabold text-[#1E1E2E]">{user.displayName}</p>
+                        <p className={`text-base font-extrabold ${getVipNameClass(vipLevel, 'profile')}`}>{user.displayName}</p>
                         <p className="text-xs text-[#8B8FA3] tabular-nums">ID: {shortId}</p>
                       </div>
                       <button

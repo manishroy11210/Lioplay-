@@ -40,9 +40,45 @@ export interface UserAccount {
   charmDateKey?: string;
   dailyCharmPoints?: number;
   yesterdayCharmPoints?: number;
+  vipActive?: boolean;
+  vipLevel?: number;
+  vipExpiresAt?: number | null;
   createdAt?: number;
   updatedAt?: number;
 }
+
+export interface AdminPermissions {
+  manageCoins: boolean;
+  manageRank: boolean;
+  manageVip: boolean;
+  manageBan: boolean;
+  manageRooms: boolean;
+  manageFamilies: boolean;
+  manageSystem: boolean;
+  viewGifts: boolean;
+}
+
+export const ALL_ADMIN_PERMISSIONS: AdminPermissions = {
+  manageCoins: true,
+  manageRank: true,
+  manageVip: true,
+  manageBan: true,
+  manageRooms: true,
+  manageFamilies: true,
+  manageSystem: true,
+  viewGifts: true,
+};
+
+export const DEFAULT_SUB_ADMIN_PERMISSIONS: AdminPermissions = {
+  manageCoins: false,
+  manageRank: false,
+  manageVip: false,
+  manageBan: true,
+  manageRooms: true,
+  manageFamilies: false,
+  manageSystem: false,
+  viewGifts: false,
+};
 
 export interface AdminMember {
   uid: string;
@@ -50,6 +86,7 @@ export interface AdminMember {
   email?: string;
   addedByUid: string;
   addedByEmail?: string;
+  permissions?: AdminPermissions;
   createdAt?: number;
 }
 
@@ -73,6 +110,7 @@ export interface PublicProfile {
   familyRole?: string;
   vipActive?: boolean;
   vipLevel?: number;
+  vipExpiresAt?: number | null;
   vipGrowth?: number;
   vipGrowthDateKey?: string;
   dailyVipGrowth?: number;
@@ -401,6 +439,7 @@ export interface PublicFamily {
   level: number;
   activeness: number;
   weeklyActiveness: number;
+  lastWeekActiveness?: number;
   weekKey?: string;
   weeklyTierTag?: string;
   memberCount?: number;
@@ -435,6 +474,7 @@ export interface AppMeta {
   configId: string;
   forceReloadNonce: number;
   announcement?: string;
+  topUpEnabled?: boolean;
   updatedByUid?: string;
   updatedAt?: number;
 }

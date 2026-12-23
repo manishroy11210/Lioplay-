@@ -6,13 +6,16 @@ import {
   Crown,
   Gift,
   Pin,
+  Power,
   Radio,
   RefreshCw,
   Rocket,
+  RotateCcw,
   Search,
   Shield,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   UserPlus,
@@ -22,6 +25,7 @@ import {
 import {
   adminAdjustPlayer,
   adminDeleteFamily,
+  adminMasterResetAll,
   adminRemoveAllRoomsAndResetCharm,
   adminUpdateFamily,
   adminUpdateRoom,
@@ -33,14 +37,19 @@ import {
   grantAdminAccess,
   publishLiveAppUpdate,
   revokeAdminAccess,
+  setTopUpEnabledConfig,
   SUPER_ADMIN_EMAIL,
+  updateAdminPermissions,
 } from '../lib/firestoreService';
-import type {
-  AdminMember,
-  GiftRecord,
-  PublicFamily,
-  UserAccount,
-  VoiceRoom,
+import {
+  ALL_ADMIN_PERMISSIONS,
+  DEFAULT_SUB_ADMIN_PERMISSIONS,
+  type AdminMember,
+  type AdminPermissions,
+  type GiftRecord,
+  type PublicFamily,
+  type UserAccount,
+  type VoiceRoom,
 } from '../types';
 import { GiftIcon } from './GiftIcon';
 import { LioCoinIcon } from './LioCoinIcon';
@@ -48,22 +57,66 @@ import { LioCoinIcon } from './LioCoinIcon';
 interface AdminPanelProps {
   currentUser: UserAccount;
   isSuperAdmin: boolean;
+  adminPermissions?: AdminPermissions;
+  topUpEnabled?: boolean;
+  onTopUpEnabledChange?: (enabled: boolean) => void;
   liveCounts: Record<string, { speakers: number; listeners: number }>;
   onBack?: () => void;
   onEnterRoom: (room: VoiceRoom) => void;
   onDataChanged: () => void;
+  onMasterReset?: () => void;
 }
 
 type AdminSection = 'players' | 'rooms' | 'families' | 'admins' | 'gifts' | 'system';
 
+const PERMISSION_META: Array<{
+  key: keyof AdminPermissions;
+  label: string;
+  desc: string;
+  short: string;
+}> = [
+  { key: 'manageCoins', label: 'Coin Control', desc: 'Coins add / subtract / set exact', short: 'Coin' },
+  { key: 'manageRank', label: 'Rank & Charm', desc: 'Charm points, level & gifts count', short: 'Rank' },
+  { key: 'manageVip', label: 'VIP Control', desc: 'VIP give, remove, level & days', short: 'VIP' },
+  { key: 'manageBan', label: 'Ban / Unban', desc: 'Players ko ban ya unban karna', short: 'Ban' },
+  { key: 'manageRooms', label: 'Rooms Control', desc: 'Rooms close / reopen & rank points', short: 'Rooms' },
+  { key: 'manageFamilies', label: 'Family Control', desc: 'Families edit & delete', short: 'Family' },
+  { key: 'viewGifts', label: 'Gifts Log', desc: 'Global gifts feed dekhna', short: 'Gifts' },
+  { key: 'manageSystem', label: 'Live Update', desc: 'Notice & auto-update broadcast', short: 'Update' },
+];
+
 export function AdminPanel({
   currentUser,
   isSuperAdmin,
+  adminPermissions,
+  topUpEnabled = false,
+  onTopUpEnabledChange,
   liveCounts,
   onBack,
   onEnterRoom,
   onDataChanged,
+  onMasterReset,
 }: AdminPanelProps) {
+  const perms: AdminPermissions = useMemo(
+    () =>
+      isSuperAdmin
+        ? ALL_ADMIN_PERMISSIONS
+        : adminPermissions ?? DEFAULT_SUB_ADMIN_PERMISSIONS,
+    [isSuperAdmin, adminPermissions],
+  );
+  const canAdjustAny = perms.manageCoins || perms.manageRank || perms.manageVip;
+  const canAccessPlayers = isSuperAdmin || canAdjustAny || perms.manageBan;
+  const allowedSections = useMemo<AdminSection[]>(() => {
+    const list: AdminSection[] = [];
+    if (canAccessPlayers) list.push('players');
+    if (perms.manageRooms) list.push('rooms');
+    if (perms.manageFamilies) list.push('families');
+    if (perms.manageSystem || isSuperAdmin) list.push('system');
+    if (isSuperAdmin) list.push('admins');
+    if (perms.viewGifts) list.push('gifts');
+    return list;
+  }, [canAccessPlayers, perms.manageRooms, perms.manageFamilies, perms.manageSystem, perms.viewGifts, isSuperAdmin]);
+
   const [section, setSection] = useState<AdminSection>('players');
   const [players, setPlayers] = useState<UserAccount[]>([]);
   const [admins, setAdmins] = useState<AdminMember[]>([]);
@@ -106,9 +159,23 @@ export function AdminPanel({
   // Live Update Broadcast
   const [announcementInput, setAnnouncementInput] = useState('');
 
+  // Master Reset All Confirmation Modal
+  const [masterResetOpen, setMasterResetOpen] = useState(false);
+  const [masterResetText, setMasterResetText] = useState('');
+  const [confirmSimpleReset, setConfirmSimpleReset] = useState(false);
+
   // Manual promote by UID
   const [newAdminUid, setNewAdminUid] = useState('');
   const [newAdminName, setNewAdminName] = useState('');
+
+  // Admin Authority Control Modal (Super Admin only)
+  const [permModalTarget, setPermModalTarget] = useState<{
+    mode: 'grant' | 'edit';
+    uid: string;
+    displayName: string;
+    email?: string;
+  } | null>(null);
+  const [permDraft, setPermDraft] = useState<AdminPermissions>(DEFAULT_SUB_ADMIN_PERMISSIONS);
 
   const flash = (msg: string) => {
     setError(null);
@@ -147,6 +214,12 @@ export function AdminPanel({
     loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    if (allowedSections.length > 0 && !allowedSections.includes(section)) {
+      setSection(allowedSections[0]);
+    }
+  }, [allowedSections, section]);
+
   const adminUidSet = useMemo(() => new Set(admins.map((a) => a.uid)), [admins]);
 
   const filteredPlayers = useMemo(() => {
@@ -169,7 +242,7 @@ export function AdminPanel({
     [rooms],
   );
 
-  const openAdjustModal = (p: UserAccount & { vipActive?: boolean; vipLevel?: number }) => {
+  const openAdjustModal = (p: UserAccount) => {
     setAdjustTarget(p);
     setAdjustMode('delta');
     setCoinInput('500');
@@ -178,8 +251,8 @@ export function AdminPanel({
     setGiftsSentInput(String(p.giftsSentCount ?? 0));
     setGiftsReceivedInput(String(p.giftsReceivedCount ?? 0));
     setVipActiveInput(Boolean(p.vipActive));
-    setVipLevelInput(String(p.vipLevel || 1));
-    setVipDaysInput('30');
+    setVipLevelInput(String(p.vipLevel && p.vipLevel >= 1 ? p.vipLevel : 1));
+    setVipDaysInput(p.vipActive ? 'keep' : '30');
     setReasonInput('Owner control adjustment');
   };
 
@@ -231,16 +304,20 @@ export function AdminPanel({
       const res = await adminAdjustPlayer({
         target: adjustTarget,
         mode: adjustMode,
-        coinDelta: adjustMode === 'delta' ? coinVal : 0,
-        charmDelta: adjustMode === 'delta' ? charmVal : 0,
-        exactCoins: adjustMode === 'exact' ? coinVal : undefined,
-        exactCharm: adjustMode === 'exact' ? charmVal : undefined,
-        exactCharmLevel: parsedLevel,
-        exactGiftsSent: parsedSent,
-        exactGiftsReceived: parsedRecv,
-        vipActive: vipActiveInput,
-        vipLevel: Math.max(1, Math.min(12, Math.floor(Number(vipLevelInput) || 1))),
-        vipDays: Number(vipDaysInput) || 0,
+        coinDelta: perms.manageCoins && adjustMode === 'delta' ? coinVal : 0,
+        charmDelta: perms.manageRank && adjustMode === 'delta' ? charmVal : 0,
+        exactCoins: perms.manageCoins && adjustMode === 'exact' ? coinVal : undefined,
+        exactCharm: perms.manageRank && adjustMode === 'exact' ? charmVal : undefined,
+        exactCharmLevel: perms.manageRank ? parsedLevel : undefined,
+        exactGiftsSent: perms.manageRank ? parsedSent : undefined,
+        exactGiftsReceived: perms.manageRank ? parsedRecv : undefined,
+        ...(perms.manageVip
+          ? {
+              vipActive: vipActiveInput,
+              vipLevel: Math.max(1, Math.min(12, Math.floor(Number(vipLevelInput) || 1))),
+              vipDays: vipDaysInput === 'keep' ? undefined : Number(vipDaysInput) || 0,
+            }
+          : {}),
         reason: reasonInput.trim() || 'Admin adjustment',
       });
       setPlayers((prev) =>
@@ -255,6 +332,7 @@ export function AdminPanel({
                 giftsReceivedCount: res.newGiftsReceived,
                 vipActive: res.vipActive,
                 vipLevel: res.vipLevel,
+                vipExpiresAt: res.vipExpiresAt,
               }
             : p,
         ),
@@ -350,7 +428,7 @@ export function AdminPanel({
   };
 
   const handleResetAllRoomsAndCharm = async () => {
-    if (!window.confirm('Kya aap sabhi users ke rooms close aur sabhi users ka charm, points 0 karna chahte hain?')) return;
+    setConfirmSimpleReset(false);
     setBusyId('reset_all');
     try {
       const res = await adminRemoveAllRoomsAndResetCharm();
@@ -359,6 +437,33 @@ export function AdminPanel({
       onDataChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reset rooms and charm.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleMasterResetAll = async () => {
+    if (!isSuperAdmin) return;
+    if (masterResetText.trim().toUpperCase() !== 'RESET') {
+      setError('Confirm karne ke liye box me RESET type karein.');
+      return;
+    }
+    setBusyId('master_reset');
+    setError(null);
+    try {
+      const res = await adminMasterResetAll(currentUser.uid);
+      setMasterResetOpen(false);
+      setMasterResetText('');
+      setRooms([]);
+      setFamilies([]);
+      setGifts([]);
+      flash(
+        `Master Reset Complete! ${res.roomsDeleted} rooms, ${res.familiesDeleted} families, ${res.giftsDeleted} gifts delete hue aur ${res.usersReset} users ke coins, charm, rank & levels reset ho gaye.`,
+      );
+      onMasterReset?.();
+      loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Master Reset fail ho gaya.');
     } finally {
       setBusyId(null);
     }
@@ -377,22 +482,81 @@ export function AdminPanel({
     }
   };
 
-  const handlePromotePlayer = async (player: UserAccount) => {
+  const handleToggleTopUp = async () => {
     if (!isSuperAdmin) return;
-    setBusyId(player.uid);
+    const next = !topUpEnabled;
+    setBusyId('topup_toggle');
     try {
-      const added = await grantAdminAccess({
-        actor: currentUser,
-        target: {
-          uid: player.uid,
-          displayName: player.displayName,
-          email: player.email,
-        },
-      });
-      setAdmins((prev) => (prev.some((a) => a.uid === added.uid) ? prev : [added, ...prev]));
-      flash(`${player.displayName} ab Lio Play Admin hain!`);
+      const saved = await setTopUpEnabledConfig(currentUser.uid, next);
+      onTopUpEnabledChange?.(saved);
+      flash(saved ? 'Top-Up ON kar diya gaya! Users ab recharge kar sakte hain.' : 'Top-Up OFF kar diya gaya! Recharge temporarily band hai.');
     } catch {
-      setError('Could not assign admin role.');
+      setError('Could not update Top-Up status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openGrantAdminModal = (player: UserAccount) => {
+    if (!isSuperAdmin) return;
+    setPermDraft({ ...DEFAULT_SUB_ADMIN_PERMISSIONS });
+    setPermModalTarget({
+      mode: 'grant',
+      uid: player.uid,
+      displayName: player.displayName,
+      email: player.email,
+    });
+  };
+
+  const openEditAdminPermsModal = (admin: AdminMember) => {
+    if (!isSuperAdmin) return;
+    setPermDraft({
+      ...DEFAULT_SUB_ADMIN_PERMISSIONS,
+      ...(admin.permissions ?? {}),
+    });
+    setPermModalTarget({
+      mode: 'edit',
+      uid: admin.uid,
+      displayName: admin.displayName,
+      email: admin.email,
+    });
+  };
+
+  const handleSaveAdminPerms = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !permModalTarget) return;
+    setBusyId(permModalTarget.uid);
+    try {
+      if (permModalTarget.mode === 'grant') {
+        const added = await grantAdminAccess({
+          actor: currentUser,
+          target: {
+            uid: permModalTarget.uid,
+            displayName: permModalTarget.displayName,
+            email: permModalTarget.email,
+          },
+          permissions: permDraft,
+        });
+        setAdmins((prev) =>
+          prev.some((a) => a.uid === added.uid)
+            ? prev.map((a) => (a.uid === added.uid ? added : a))
+            : [added, ...prev],
+        );
+        setNewAdminUid('');
+        setNewAdminName('');
+        flash(`${permModalTarget.displayName} ko selected authority ke sath Admin bana diya gaya!`);
+      } else {
+        const saved = await updateAdminPermissions(permModalTarget.uid, permDraft);
+        setAdmins((prev) =>
+          prev.map((a) =>
+            a.uid === permModalTarget.uid ? { ...a, permissions: saved } : a,
+          ),
+        );
+        flash(`${permModalTarget.displayName} ki admin authority update ho gayi!`);
+      }
+      setPermModalTarget(null);
+    } catch {
+      setError('Could not save admin authority.');
     } finally {
       setBusyId(null);
     }
@@ -412,7 +576,7 @@ export function AdminPanel({
     }
   };
 
-  const handleManualAddAdmin = async (e: React.FormEvent) => {
+  const handleManualAddAdmin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin) return;
     const uid = newAdminUid.trim();
@@ -421,21 +585,12 @@ export function AdminPanel({
       setError('Please enter a valid User UID.');
       return;
     }
-    setBusyId('manual_admin');
-    try {
-      const added = await grantAdminAccess({
-        actor: currentUser,
-        target: { uid, displayName: name },
-      });
-      setAdmins((prev) => (prev.some((a) => a.uid === added.uid) ? prev : [added, ...prev]));
-      setNewAdminUid('');
-      setNewAdminName('');
-      flash(`${name} added as Admin.`);
-    } catch {
-      setError('Failed to add admin by UID.');
-    } finally {
-      setBusyId(null);
-    }
+    setPermDraft({ ...DEFAULT_SUB_ADMIN_PERMISSIONS });
+    setPermModalTarget({
+      mode: 'grant',
+      uid,
+      displayName: name,
+    });
   };
 
   const handleToggleRoomStatus = async (room: VoiceRoom) => {
@@ -485,14 +640,31 @@ export function AdminPanel({
             </p>
           </div>
         </div>
-        <button
-          onClick={loadAll}
-          disabled={loading}
-          className="min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-[#F7F5F0] flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Data
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={handleToggleTopUp}
+              disabled={busyId === 'topup_toggle'}
+              className={`min-h-[42px] px-4 rounded-xl text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 border transition-colors ${
+                topUpEnabled
+                  ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'bg-[#F45B69]/15 border-[#F45B69]/35 text-[#FFB3BB] hover:bg-[#F45B69]/25'
+              }`}
+            >
+              <Power className="w-4 h-4" />
+              Top-Up &amp; VIP: {topUpEnabled ? 'ON' : 'OFF'}
+            </button>
+          )}
+          <button
+            onClick={loadAll}
+            disabled={loading}
+            className="min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-[#F7F5F0] flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh Data
+          </button>
+        </div>
       </section>
 
       {/* KPI Strip */}
@@ -556,28 +728,36 @@ export function AdminPanel({
           { id: 'players' as const, label: `Players (${players.length})`, icon: Users },
           { id: 'rooms' as const, label: `Rooms (${rooms.length})`, icon: Radio },
           { id: 'families' as const, label: `Families (${families.length})`, icon: Shield },
-          { id: 'system' as const, label: 'Live Sync & Update', icon: Rocket },
+          { id: 'system' as const, label: 'Top-Up & Live Sync', icon: Rocket },
           { id: 'admins' as const, label: `Admins (${admins.length + 1})`, icon: ShieldCheck },
           { id: 'gifts' as const, label: `Gifts (${gifts.length})`, icon: Gift },
-        ].map((item) => {
-          const Icon = item.icon;
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => setSection(item.id)}
-              className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                active
-                  ? 'bg-[#F5B731] text-[#140E07]'
-                  : 'bg-[#24191F] text-[#C9C3D1] hover:text-[#F7F5F0]'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {item.label}
-            </button>
-          );
-        })}
+        ]
+          .filter((item) => allowedSections.includes(item.id))
+          .map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setSection(item.id)}
+                className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-[#F5B731] text-[#140E07]'
+                    : 'bg-[#24191F] text-[#C9C3D1] hover:text-[#F7F5F0]'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                {item.label}
+              </button>
+            );
+          })}
       </div>
+
+      {allowedSections.length === 0 && (
+        <div className="rounded-3xl bg-[#24191F] p-8 text-center text-sm text-[#A9A4B2]">
+          Aapko abhi koi specific admin authority assign nahi ki gayi hai. Super Admin se sampark karein.
+        </div>
+      )}
 
       {/* PLAYERS SECTION */}
       {section === 'players' && (
@@ -642,31 +822,50 @@ export function AdminPanel({
                           <span>
                             · Sent {p.giftsSentCount} / Recv {p.giftsReceivedCount}
                           </span>
+                          {p.vipActive && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#F5B731]/20 text-[#FDE68A] text-[10px] font-bold">
+                              VIP{Math.max(1, p.vipLevel || 1)} ·{' '}
+                              {p.vipExpiresAt
+                                ? `${Math.max(0, Math.ceil((p.vipExpiresAt - Date.now()) / 86400000))}d left`
+                                : 'Lifetime'}
+                            </span>
+                          )}
                         </p>
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => openAdjustModal(p)}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-xs font-semibold text-[#F5B731] cursor-pointer"
-                      >
-                        Coins / Points / Rank
-                      </button>
+                      {canAdjustAny && (
+                        <button
+                          onClick={() => openAdjustModal(p)}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-xs font-semibold text-[#F5B731] cursor-pointer"
+                        >
+                          {[
+                            perms.manageCoins ? 'Coins' : null,
+                            perms.manageRank ? 'Rank' : null,
+                            perms.manageVip ? 'VIP' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' / ')}
+                        </button>
+                      )}
 
                       {isSuperAdmin && !isOwnerRow && (
                         isAssignedAdmin ? (
                           <button
-                            onClick={() => handleRevokeAdmin(p.uid, p.displayName)}
+                            onClick={() => {
+                              const found = admins.find((a) => a.uid === p.uid);
+                              if (found) openEditAdminPermsModal(found);
+                            }}
                             disabled={busyId === p.uid}
                             className="min-h-[38px] px-3 rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-xs font-semibold text-[#7DD3FC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           >
-                            <ShieldOff className="w-3.5 h-3.5" />
-                            Remove Admin
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            Authority
                           </button>
                         ) : (
                           <button
-                            onClick={() => handlePromotePlayer(p)}
+                            onClick={() => openGrantAdminModal(p)}
                             disabled={busyId === p.uid}
                             className="min-h-[38px] px-3 rounded-xl bg-[#22C55E]/15 hover:bg-[#22C55E]/25 text-xs font-semibold text-[#86EFAC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           >
@@ -676,7 +875,18 @@ export function AdminPanel({
                         )
                       )}
 
-                      {!isOwnerRow && (
+                      {isSuperAdmin && !isOwnerRow && isAssignedAdmin && (
+                        <button
+                          onClick={() => handleRevokeAdmin(p.uid, p.displayName)}
+                          disabled={busyId === p.uid}
+                          className="min-h-[38px] px-3 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-[#C9C3D1] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <ShieldOff className="w-3.5 h-3.5" />
+                          Remove Admin
+                        </button>
+                      )}
+
+                      {perms.manageBan && !isOwnerRow && (
                         <button
                           onClick={() => handleToggleBan(p)}
                           disabled={busyId === p.uid}
@@ -831,68 +1041,168 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* LIVE SYNC & AUTO UPDATE SECTION */}
+      {/* LIVE SYNC, TOP-UP CONTROL & AUTO UPDATE SECTION */}
       {section === 'system' && (
         <section className="space-y-6">
-          <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4 border border-[#F45B69]/35">
-            <div className="space-y-1">
-              <h2 className="text-base font-bold text-[#F45B69] flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-[#F45B69]" />
-                Remove All Rooms &amp; Reset All Charm to 0
-              </h2>
-              <p className="text-xs text-[#A9A4B2] leading-relaxed">
-                Sabhi users ke rooms close kar do aur sabhi users ka charm, daily/yesterday charm, aur VIP growth points 0 kar do (aapka aur sabka).
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleResetAllRoomsAndCharm}
-              disabled={busyId === 'reset_all'}
-              className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-[#F45B69] to-[#DC2626] text-white text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
-            >
-              <Trash2 className="w-4 h-4" />
-              {busyId === 'reset_all' ? 'Resetting All...' : '🗑️ Remove All Rooms & Reset All Charm to 0'}
-            </button>
-          </div>
-
-          <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4">
+          {/* Top-Up ON/OFF Switch */}
+          <div className={`rounded-3xl bg-[#24191F] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border ${topUpEnabled ? 'border-emerald-400/30' : 'border-[#F45B69]/35'}`}>
             <div className="space-y-1">
               <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
-                <Rocket className="w-4 h-4 text-[#F5B731]" />
-                Push Live Update to Other Phones
+                <Power className={`w-4 h-4 ${topUpEnabled ? 'text-emerald-400' : 'text-[#F45B69]'}`} />
+                Coin Top-Up &amp; VIP Purchase ({topUpEnabled ? 'ON' : 'OFF'})
               </h2>
-              <p className="text-xs text-[#A9A4B2] leading-relaxed">
-                Coins, Rankings aur Points real-time me sabhi phones par bina reload ke update hote hain. Agar koi purana phone ya version hold kar raha ho, toh neeche button dabakar turant sabhi connected phones ko auto-refresh/update signal bhej sakte hain.
+              <p className="text-xs text-[#A9A4B2] leading-relaxed max-w-xl">
+                {topUpEnabled
+                  ? 'Abhi sabhi users wallet se coin recharge (Top-Up) aur VIP purchase kar sakte hain. Sabke liye band karne ke liye OFF karein.'
+                  : 'Coin Top-Up aur VIP purchase abhi sabhi users ke liye band (OFF) hai. Koi bhi user top-up nahi kar sakta — sirf Super Admin panel se coin/VIP de sakte hain ya ise wapas ON kar sakte hain.'}
               </p>
             </div>
+            {isSuperAdmin ? (
+              <button
+                type="button"
+                onClick={handleToggleTopUp}
+                disabled={busyId === 'topup_toggle'}
+                className={`min-h-[44px] px-5 rounded-xl text-xs font-extrabold flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50 ${
+                  topUpEnabled
+                    ? 'bg-[#F45B69] hover:bg-[#DC2626] text-white'
+                    : 'bg-emerald-500 hover:bg-emerald-600 text-[#052014]'
+                }`}
+              >
+                <Power className="w-4 h-4" />
+                {busyId === 'topup_toggle'
+                  ? 'Updating...'
+                  : topUpEnabled
+                    ? 'Turn Top-Up & VIP OFF'
+                    : 'Turn Top-Up & VIP ON'}
+              </button>
+            ) : (
+              <span className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 ${topUpEnabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-[#F45B69]/15 text-[#FFB3BB]'}`}>
+                {topUpEnabled ? 'ON (Owner Controlled)' : 'OFF (Owner Controlled)'}
+              </span>
+            )}
+          </div>
 
-            <form onSubmit={handlePushLiveUpdate} className="space-y-3 max-w-lg">
+          {isSuperAdmin && (
+            <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4 border border-[#F45B69]/35">
               <div className="space-y-1">
-                <label className="text-xs text-[#C9C3D1]" htmlFor="live-announce">
-                  Optional Live Notice (Sabhi users ko dikhega)
-                </label>
-                <input
-                  id="live-announce"
-                  value={announcementInput}
-                  onChange={(e) => setAnnouncementInput(e.target.value)}
-                  maxLength={240}
-                  placeholder="e.g., New Lio Play update live hai!"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#140E12] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
+                <h2 className="text-base font-bold text-[#F45B69] flex items-center gap-2">
+                  <Trash2 className="w-4 h-4 text-[#F45B69]" />
+                  Remove All Rooms &amp; Reset All Charm to 0
+                </h2>
+                <p className="text-xs text-[#A9A4B2] leading-relaxed">
+                  Sabhi users ke rooms close kar do aur sabhi users ka charm, daily/yesterday charm, aur VIP growth points 0 kar do (aapka aur sabka).
+                </p>
+              </div>
+              {confirmSimpleReset ? (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleResetAllRoomsAndCharm}
+                    disabled={busyId === 'reset_all'}
+                    className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-[#F45B69] to-[#DC2626] text-white text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    {busyId === 'reset_all' ? 'Resetting All...' : 'Confirm Close Rooms & Reset Charm'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmSimpleReset(false)}
+                    disabled={busyId === 'reset_all'}
+                    className="min-h-[44px] px-4 rounded-xl bg-white/10 text-[#E7E2EB] text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmSimpleReset(true)}
+                  disabled={busyId === 'reset_all'}
+                  className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-[#F45B69] to-[#DC2626] text-white text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  {busyId === 'reset_all' ? 'Resetting All...' : 'Remove All Rooms & Reset All Charm to 0'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {isSuperAdmin && (
+            <div className="rounded-3xl bg-gradient-to-br from-[#2B1218] to-[#1A0D12] p-5 sm:p-6 space-y-4 border border-red-500/50 shadow-xl">
+              <div className="space-y-1.5">
+                <h2 className="text-base font-extrabold text-red-400 flex items-center gap-2">
+                  <RotateCcw className="w-4 h-4 text-red-400" />
+                  Master Reset All (Ek Click me Sab Reset)
+                </h2>
+                <p className="text-xs text-[#D6C5CC] leading-relaxed">
+                  Ye option sirf Super Admin ke liye hai. Ek baar me sabhi users ka data fresh start par reset ho jayega:
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                  {['Charms → 0', 'Rankings → 0', 'Coins → 0', 'Levels & VIP → Reset', 'All Rooms → Deleted', 'All Families → Deleted'].map((item) => (
+                    <div
+                      key={item}
+                      className="px-2.5 py-1.5 rounded-xl bg-red-500/12 border border-red-500/25 text-[11px] font-bold text-red-200"
+                    >
+                      {item}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMasterResetText('');
+                  setMasterResetOpen(true);
+                }}
+                disabled={busyId === 'master_reset'}
+                className="min-h-[46px] px-5 rounded-xl bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 text-white text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
+              >
+                <RotateCcw className="w-4 h-4" />
+                {busyId === 'master_reset' ? 'Resetting Everything...' : 'Reset All (Charms, Ranking, Coin, Level, Room, Family)'}
+              </button>
+            </div>
+          )}
+
+          {perms.manageSystem && (
+            <div className="rounded-3xl bg-[#24191F] p-5 sm:p-6 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
+                  <Rocket className="w-4 h-4 text-[#F5B731]" />
+                  Push Live Update to Other Phones
+                </h2>
+                <p className="text-xs text-[#A9A4B2] leading-relaxed">
+                  Coins, Rankings aur Points real-time me sabhi phones par bina reload ke update hote hain. Agar koi purana phone ya version hold kar raha ho, toh neeche button dabakar turant sabhi connected phones ko auto-refresh/update signal bhej sakte hain.
+                </p>
               </div>
 
-              <button
-                type="submit"
-                disabled={busyId === 'push_update'}
-                className="min-h-[44px] px-5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <Rocket className="w-4 h-4" />
-                {busyId === 'push_update'
-                  ? 'Syncing...'
-                  : 'Push Live Update to All Phones'}
-              </button>
-            </form>
-          </div>
+              <form onSubmit={handlePushLiveUpdate} className="space-y-3 max-w-lg">
+                <div className="space-y-1">
+                  <label className="text-xs text-[#C9C3D1]" htmlFor="live-announce">
+                    Optional Live Notice (Sabhi users ko dikhega)
+                  </label>
+                  <input
+                    id="live-announce"
+                    value={announcementInput}
+                    onChange={(e) => setAnnouncementInput(e.target.value)}
+                    maxLength={240}
+                    placeholder="e.g., New Lio Play update live hai!"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#140E12] border border-white/10 text-sm text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busyId === 'push_update'}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Rocket className="w-4 h-4" />
+                  {busyId === 'push_update'
+                    ? 'Syncing...'
+                    : 'Push Live Update to All Phones'}
+                </button>
+              </form>
+            </div>
+          )}
         </section>
       )}
 
@@ -951,28 +1261,67 @@ export function AdminPanel({
                 No extra admins assigned yet.
               </p>
             ) : (
-              admins.map((a) => (
-                <div key={a.uid} className="p-5 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-[#F7F5F0] truncate">
-                      {a.displayName}
-                    </p>
-                    <p className="text-xs text-[#A9A4B2] truncate">
-                      {a.email || a.uid}
-                    </p>
+              admins.map((a) => {
+                const aPerms: AdminPermissions = {
+                  ...DEFAULT_SUB_ADMIN_PERMISSIONS,
+                  ...(a.permissions ?? {}),
+                };
+                const activeMeta = PERMISSION_META.filter((m) => aPerms[m.key]);
+                return (
+                  <div
+                    key={a.uid}
+                    className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="min-w-0 space-y-2">
+                      <div>
+                        <p className="text-sm font-semibold text-[#F7F5F0] truncate">
+                          {a.displayName}
+                        </p>
+                        <p className="text-xs text-[#A9A4B2] truncate">
+                          {a.email || a.uid}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeMeta.length === 0 ? (
+                          <span className="px-2 py-0.5 rounded-md bg-white/8 text-[10px] font-semibold text-[#A9A4B2]">
+                            No tasks assigned
+                          </span>
+                        ) : (
+                          activeMeta.map((m) => (
+                            <span
+                              key={m.key}
+                              className="px-2 py-0.5 rounded-md bg-[#F5B731]/15 border border-[#F5B731]/25 text-[10px] font-bold text-[#FDE68A]"
+                            >
+                              {m.short}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                    {isSuperAdmin && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditAdminPermsModal(a)}
+                          disabled={busyId === a.uid}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-xs font-semibold text-[#7DD3FC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          Authority
+                        </button>
+                        <button
+                          onClick={() => handleRevokeAdmin(a.uid, a.displayName)}
+                          disabled={busyId === a.uid}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-xs font-semibold text-[#FFB3BB] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {isSuperAdmin && (
-                    <button
-                      onClick={() => handleRevokeAdmin(a.uid, a.displayName)}
-                      disabled={busyId === a.uid}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#F45B69]/15 hover:bg-[#F45B69]/25 text-xs font-semibold text-[#FFB3BB] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Remove
-                    </button>
-                  )}
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </section>
@@ -1043,215 +1392,254 @@ export function AdminPanel({
               </button>
             </div>
 
-            {/* Mode Switch */}
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#140E12]">
-              <button
-                type="button"
-                onClick={() => {
-                  setAdjustMode('delta');
-                  setCoinInput('500');
-                  setCharmInput('0');
-                }}
-                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
-                  adjustMode === 'delta'
-                    ? 'bg-[#F5B731] text-[#140E07]'
-                    : 'text-[#A9A4B2]'
-                }`}
-              >
-                Add / Subtract (+ / -)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAdjustMode('exact');
-                  setCoinInput(String(adjustTarget.coins));
-                  setCharmInput(String(adjustTarget.charmPoints));
-                }}
-                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
-                  adjustMode === 'exact'
-                    ? 'bg-[#F5B731] text-[#140E07]'
-                    : 'text-[#A9A4B2]'
-                }`}
-              >
-                Set Exact Total
-              </button>
-            </div>
-
-            {/* Quick Coin Presets */}
-            <div className="space-y-1.5">
-              <span className="text-[11px] font-semibold text-[#A9A4B2]">Quick Lio Coin Presets</span>
-              <div className="grid grid-cols-6 gap-1.5">
-                {[500, 5000, 50000, 1000000, 50000000, -50000].map((amt) => (
+            {(perms.manageCoins || perms.manageRank) && (
+              <>
+                {/* Mode Switch */}
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#140E12]">
                   <button
-                    key={amt}
                     type="button"
                     onClick={() => {
-                      if (adjustMode === 'delta') {
-                        setCoinInput(String(amt));
-                      } else {
-                        setCoinInput(String(Math.max(0, adjustTarget.coins + amt)));
-                      }
+                      setAdjustMode('delta');
+                      setCoinInput('500');
+                      setCharmInput('0');
                     }}
-                    className={`py-1.5 rounded-lg text-[10px] font-extrabold cursor-pointer ${
-                      amt > 0
-                        ? 'bg-[#22C55E]/15 text-[#86EFAC]'
-                        : 'bg-[#F45B69]/15 text-[#FFB3BB]'
+                    className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                      adjustMode === 'delta'
+                        ? 'bg-[#F5B731] text-[#140E07]'
+                        : 'text-[#A9A4B2]'
                     }`}
                   >
-                    {amt > 0
-                      ? `+${amt >= 1000000 ? `${amt / 1000000}M` : amt >= 1000 ? `${amt / 1000}K` : amt}`
-                      : `${amt <= -1000000 ? `${amt / 1000000}M` : amt <= -1000 ? `${amt / 1000}K` : amt}`}
+                    Add / Subtract (+ / -)
                   </button>
-                ))}
-              </div>
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustMode('exact');
+                      setCoinInput(String(adjustTarget.coins));
+                      setCharmInput(String(adjustTarget.charmPoints));
+                    }}
+                    className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                      adjustMode === 'exact'
+                        ? 'bg-[#F5B731] text-[#140E07]'
+                        : 'text-[#A9A4B2]'
+                    }`}
+                  >
+                    Set Exact Total
+                  </button>
+                </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-[#C9C3D1]" htmlFor="adj-coins">
-                  {adjustMode === 'exact' ? 'Exact Lio Coin' : 'Lio Coin (+ / -)'}
-                </label>
-                <input
-                  id="adj-coins"
-                  type="number"
-                  value={coinInput}
-                  onChange={(e) => setCoinInput(e.target.value)}
-                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-[#C9C3D1]" htmlFor="adj-charm">
-                  {adjustMode === 'exact' ? 'Exact Rank Points' : 'Rank / Charm (+ / -)'}
-                </label>
-                <input
-                  id="adj-charm"
-                  type="number"
-                  value={charmInput}
-                  onChange={(e) => setCharmInput(e.target.value)}
-                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="space-y-1">
-                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-lvl">
-                  Level (1-100)
-                </label>
-                <input
-                  id="adj-lvl"
-                  type="number"
-                  min={1}
-                  max={100}
-                  placeholder={`Auto (${adjustTarget.charmLevel})`}
-                  value={levelInput}
-                  onChange={(e) => setLevelInput(e.target.value)}
-                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-sent">
-                  Gifts Sent
-                </label>
-                <input
-                  id="adj-sent"
-                  type="number"
-                  min={0}
-                  value={giftsSentInput}
-                  onChange={(e) => setGiftsSentInput(e.target.value)}
-                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-recv">
-                  Gifts Recv
-                </label>
-                <input
-                  id="adj-recv"
-                  type="number"
-                  min={0}
-                  value={giftsReceivedInput}
-                  onChange={(e) => setGiftsReceivedInput(e.target.value)}
-                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                />
-              </div>
-            </div>
-
-            {/* VIP Status & Level Control Section */}
-            <div className="rounded-2xl bg-[#1C1218] border border-[#F5B731]/30 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#F5B731] flex items-center gap-1.5">
-                  <Crown className="w-4 h-4 text-[#F5B731]" />
-                  VIP Status &amp; Level Control
-                </span>
-                <label className="relative inline-flex items-center cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={vipActiveInput}
-                    onChange={(e) => setVipActiveInput(e.target.checked)}
-                    className="sr-only peer"
-                  />
-                  <div className="w-9 h-5 bg-[#33252E] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#F5B731]"></div>
-                  <span className="ml-2 text-xs font-bold text-[#F7F5F0]">
-                    {vipActiveInput ? 'VIP Active' : 'No VIP'}
-                  </span>
-                </label>
-              </div>
-
-              {vipActiveInput && (
-                <div className="grid grid-cols-2 gap-3 pt-1">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-lvl">
-                      VIP Level (1 - 12)
-                    </label>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setVipLevelInput(String(Math.max(1, Number(vipLevelInput || 1) - 1)))}
-                        className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
-                      >
-                        -
-                      </button>
-                      <input
-                        id="adj-vip-lvl"
-                        type="number"
-                        min={1}
-                        max={12}
-                        value={vipLevelInput}
-                        onChange={(e) => setVipLevelInput(e.target.value)}
-                        className="w-full h-10 text-center rounded-xl bg-[#140E12] text-sm font-bold text-[#F5B731] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setVipLevelInput(String(Math.min(12, Number(vipLevelInput || 1) + 1)))}
-                        className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
-                      >
-                        +
-                      </button>
+                {/* Quick Coin Presets */}
+                {perms.manageCoins && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-semibold text-[#A9A4B2]">Quick Lio Coin Presets</span>
+                    <div className="grid grid-cols-6 gap-1.5">
+                      {[500, 5000, 50000, 1000000, 50000000, -50000].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => {
+                            if (adjustMode === 'delta') {
+                              setCoinInput(String(amt));
+                            } else {
+                              setCoinInput(String(Math.max(0, adjustTarget.coins + amt)));
+                            }
+                          }}
+                          className={`py-1.5 rounded-lg text-[10px] font-extrabold cursor-pointer ${
+                            amt > 0
+                              ? 'bg-[#22C55E]/15 text-[#86EFAC]'
+                              : 'bg-[#F45B69]/15 text-[#FFB3BB]'
+                          }`}
+                        >
+                          {amt > 0
+                            ? `+${amt >= 1000000 ? `${amt / 1000000}M` : amt >= 1000 ? `${amt / 1000}K` : amt}`
+                            : `${amt <= -1000000 ? `${amt / 1000000}M` : amt <= -1000 ? `${amt / 1000}K` : amt}`}
+                        </button>
+                      ))}
                     </div>
                   </div>
+                )}
 
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-days">
-                      Duration (Days / Lifetime)
-                    </label>
-                    <select
-                      id="adj-vip-days"
-                      value={vipDaysInput}
-                      onChange={(e) => setVipDaysInput(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl bg-[#140E12] text-xs font-bold text-[#F7F5F0] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
-                    >
-                      <option value="0">♾️ Lifetime / Permanent</option>
-                      <option value="7">7 Days</option>
-                      <option value="15">15 Days</option>
-                      <option value="30">30 Days (1 Month)</option>
-                      <option value="90">90 Days (3 Months)</option>
-                      <option value="365">365 Days (1 Year)</option>
-                    </select>
-                  </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {perms.manageCoins && (
+                    <div className={`space-y-1 ${!perms.manageRank ? 'col-span-2' : ''}`}>
+                      <label className="text-xs text-[#C9C3D1]" htmlFor="adj-coins">
+                        {adjustMode === 'exact' ? 'Exact Lio Coin' : 'Lio Coin (+ / -)'}
+                      </label>
+                      <input
+                        id="adj-coins"
+                        type="number"
+                        value={coinInput}
+                        onChange={(e) => setCoinInput(e.target.value)}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                  )}
+                  {perms.manageRank && (
+                    <div className={`space-y-1 ${!perms.manageCoins ? 'col-span-2' : ''}`}>
+                      <label className="text-xs text-[#C9C3D1]" htmlFor="adj-charm">
+                        {adjustMode === 'exact' ? 'Exact Rank Points' : 'Rank / Charm (+ / -)'}
+                      </label>
+                      <input
+                        id="adj-charm"
+                        type="number"
+                        value={charmInput}
+                        onChange={(e) => setCharmInput(e.target.value)}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#140E12] text-sm text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+
+                {perms.manageRank && (
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-lvl">
+                        Level (1-100)
+                      </label>
+                      <input
+                        id="adj-lvl"
+                        type="number"
+                        min={1}
+                        max={100}
+                        placeholder={`Auto (${adjustTarget.charmLevel})`}
+                        value={levelInput}
+                        onChange={(e) => setLevelInput(e.target.value)}
+                        className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-sent">
+                        Gifts Sent
+                      </label>
+                      <input
+                        id="adj-sent"
+                        type="number"
+                        min={0}
+                        value={giftsSentInput}
+                        onChange={(e) => setGiftsSentInput(e.target.value)}
+                        className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-recv">
+                        Gifts Recv
+                      </label>
+                      <input
+                        id="adj-recv"
+                        type="number"
+                        min={0}
+                        value={giftsReceivedInput}
+                        onChange={(e) => setGiftsReceivedInput(e.target.value)}
+                        className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#140E12] text-xs text-[#F7F5F0] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* VIP Status & Level Control Section */}
+            {perms.manageVip && (
+              <div className="rounded-2xl bg-[#1C1218] border border-[#F5B731]/30 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#F5B731] flex items-center gap-1.5">
+                    <Crown className="w-4 h-4 text-[#F5B731]" />
+                    VIP Status &amp; Level Control
+                  </span>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={vipActiveInput}
+                      onChange={(e) => setVipActiveInput(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-[#33252E] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#F5B731]"></div>
+                    <span className="ml-2 text-xs font-bold text-[#F7F5F0]">
+                      {vipActiveInput ? 'VIP Active' : 'No VIP'}
+                    </span>
+                  </label>
+                </div>
+
+                {vipActiveInput && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-lvl">
+                        VIP Level (1 - 12)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setVipLevelInput(String(Math.max(1, Number(vipLevelInput || 1) - 1)))}
+                          className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
+                        >
+                          -
+                        </button>
+                        <input
+                          id="adj-vip-lvl"
+                          type="number"
+                          min={1}
+                          max={12}
+                          value={vipLevelInput}
+                          onChange={(e) => setVipLevelInput(e.target.value)}
+                          className="w-full h-10 text-center rounded-xl bg-[#140E12] text-sm font-bold text-[#F5B731] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setVipLevelInput(String(Math.min(12, Number(vipLevelInput || 1) + 1)))}
+                          className="w-9 h-10 rounded-xl bg-[#2C1D26] text-[#F5B731] font-bold text-sm flex items-center justify-center cursor-pointer hover:bg-[#3D2634]"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#C9C3D1]" htmlFor="adj-vip-days">
+                        Duration (Days / Lifetime)
+                      </label>
+                      <select
+                        id="adj-vip-days"
+                        value={vipDaysInput}
+                        onChange={(e) => setVipDaysInput(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl bg-[#140E12] text-xs font-bold text-[#F7F5F0] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      >
+                        {adjustTarget.vipActive && (
+                          <option value="keep">
+                            Keep Current (
+                            {adjustTarget.vipExpiresAt
+                              ? `${Math.max(0, Math.ceil((adjustTarget.vipExpiresAt - Date.now()) / 86400000))}d left`
+                              : 'Lifetime'}
+                            )
+                          </option>
+                        )}
+                        <option value="0">Lifetime / Permanent</option>
+                        <option value="7">7 Days</option>
+                        <option value="15">15 Days</option>
+                        <option value="30">30 Days (1 Month)</option>
+                        <option value="90">90 Days (3 Months)</option>
+                        <option value="365">365 Days (1 Year)</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+                {vipActiveInput && adjustTarget.vipActive && (
+                  <p className="text-[11px] text-[#A9A4B2]">
+                    Current expiry:{' '}
+                    <span className="text-[#FDE68A] font-semibold">
+                      {adjustTarget.vipExpiresAt
+                        ? new Date(adjustTarget.vipExpiresAt).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : 'Lifetime / Permanent'}
+                    </span>
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="space-y-1">
               <label className="text-xs text-[#C9C3D1]" htmlFor="adj-reason">
@@ -1444,6 +1832,218 @@ export function AdminPanel({
               Save Family Changes
             </button>
           </form>
+        </div>
+      )}
+      {/* Admin Authority / Task Assignment Modal (Super Admin Only) */}
+      {isSuperAdmin && permModalTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPermModalTarget(null)}
+        >
+          <form
+            onSubmit={handleSaveAdminPerms}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-[#22171D] border border-[#38BDF8]/35 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#F7F5F0]">
+                  {permModalTarget.mode === 'grant' ? 'Assign Admin Authority' : 'Edit Admin Authority'}
+                </h3>
+                <p className="text-xs text-[#A9A4B2] mt-0.5">
+                  {permModalTarget.displayName} · choose exact tasks this admin can perform.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPermModalTarget(null)}
+                aria-label="Close"
+                className="w-8 h-8 rounded-xl bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quick Presets */}
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPermDraft({ ...ALL_ADMIN_PERMISSIONS })}
+                className="px-2.5 py-1 rounded-lg bg-[#22C55E]/15 text-[#86EFAC] text-[11px] font-bold cursor-pointer"
+              >
+                All On
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setPermDraft({
+                    manageCoins: false,
+                    manageRank: false,
+                    manageVip: false,
+                    manageBan: true,
+                    manageRooms: false,
+                    manageFamilies: false,
+                    manageSystem: false,
+                    viewGifts: false,
+                  })
+                }
+                className="px-2.5 py-1 rounded-lg bg-[#F45B69]/15 text-[#FFB3BB] text-[11px] font-bold cursor-pointer"
+              >
+                Ban Only
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setPermDraft({
+                    manageCoins: true,
+                    manageRank: false,
+                    manageVip: true,
+                    manageBan: false,
+                    manageRooms: false,
+                    manageFamilies: false,
+                    manageSystem: false,
+                    viewGifts: false,
+                  })
+                }
+                className="px-2.5 py-1 rounded-lg bg-[#F5B731]/15 text-[#FDE68A] text-[11px] font-bold cursor-pointer"
+              >
+                Coin + VIP
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setPermDraft({
+                    manageCoins: false,
+                    manageRank: false,
+                    manageVip: false,
+                    manageBan: false,
+                    manageRooms: false,
+                    manageFamilies: false,
+                    manageSystem: false,
+                    viewGifts: false,
+                  })
+                }
+                className="px-2.5 py-1 rounded-lg bg-white/8 text-[#C9C3D1] text-[11px] font-bold cursor-pointer"
+              >
+                Clear All
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {PERMISSION_META.map((item) => {
+                const enabled = Boolean(permDraft[item.key]);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() =>
+                      setPermDraft((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                    }
+                    className={`w-full px-3.5 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                      enabled
+                        ? 'bg-[#F5B731]/12 border-[#F5B731]/40'
+                        : 'bg-[#160F15] border-white/8 hover:border-white/20'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#F7F5F0]">{item.label}</p>
+                      <p className="text-[11px] text-[#A9A4B2]">{item.desc}</p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold shrink-0 ${
+                        enabled
+                          ? 'bg-[#F5B731] text-[#140E07]'
+                          : 'bg-white/10 text-[#A9A4B2]'
+                      }`}
+                    >
+                      {enabled ? 'ALLOWED' : 'OFF'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="text-[11px] text-[#A9A4B2]">
+              Note: Top-Up ON/OFF aur Admin Authority control sirf Super Admin (Owner) ke paas hi rahega.
+            </p>
+
+            <button
+              type="submit"
+              disabled={busyId === permModalTarget.uid}
+              className="w-full min-h-[46px] rounded-xl bg-[#F5B731] text-[#140E07] text-sm font-bold cursor-pointer disabled:opacity-50"
+            >
+              {busyId === permModalTarget.uid
+                ? 'Saving...'
+                : permModalTarget.mode === 'grant'
+                  ? 'Make Admin with Selected Tasks'
+                  : 'Save Admin Authority'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* MASTER RESET ALL CONFIRMATION MODAL */}
+      {masterResetOpen && isSuperAdmin && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-[#1D1014] border border-red-500/45 p-5 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold text-red-400 flex items-center gap-2">
+                  <RotateCcw className="w-4 h-4" />
+                  Confirm Master Reset All
+                </h3>
+                <p className="text-xs text-[#D6C5CC] mt-1 leading-relaxed">
+                  Ye action wapas nahi hoga! Sabhi users ke charms, rankings, coins, levels (Charm &amp; VIP), rooms (aur chats), families, aur gift history delete/reset ho jayengi.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMasterResetOpen(false);
+                  setMasterResetText('');
+                }}
+                aria-label="Close confirmation"
+                className="w-8 h-8 rounded-full bg-white/8 hover:bg-white/15 flex items-center justify-center text-[#D6C5CC] shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="master-reset-confirm" className="text-xs font-semibold text-[#F7F5F0]">
+                Confirm karne ke liye neeche <span className="text-red-400 font-extrabold">RESET</span> likhein:
+              </label>
+              <input
+                id="master-reset-confirm"
+                value={masterResetText}
+                onChange={(e) => setMasterResetText(e.target.value)}
+                placeholder="Type RESET"
+                autoComplete="off"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#12090C] border border-red-500/35 text-sm font-bold text-[#F7F5F0] placeholder-[#7B656D] focus:outline-none focus:ring-2 focus:ring-red-500/60"
+              />
+            </div>
+
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMasterResetOpen(false);
+                  setMasterResetText('');
+                }}
+                className="flex-1 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-[#E7E2EB] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleMasterResetAll}
+                disabled={busyId === 'master_reset' || masterResetText.trim().toUpperCase() !== 'RESET'}
+                className="flex-1 min-h-[44px] rounded-xl bg-gradient-to-r from-red-600 to-rose-700 text-xs font-extrabold text-white cursor-pointer disabled:opacity-40"
+              >
+                {busyId === 'master_reset' ? 'Resetting...' : 'Confirm Reset All'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

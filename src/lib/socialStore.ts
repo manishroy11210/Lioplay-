@@ -1,4 +1,4 @@
-import { getCurrentWeekKey, getWeeklyActivenessTier } from './dateKeys';
+import { getCurrentWeekKey, getPreviousWeekKey, getTodayDateKey, getWeeklyActivenessTier } from './dateKeys';
 
 export interface FamilyMemberRole {
   uid: string;
@@ -93,7 +93,9 @@ export interface FamilyState {
   level: number;
   activeness: number;
   weeklyActiveness?: number;
+  lastWeekActiveness?: number;
   weekKey?: string;
+  weeklyTierTag?: string;
   growthPoints?: number;
   treasuryCoins: number;
   familyCoins?: number; // silver Family Lio Coin
@@ -194,26 +196,23 @@ export interface SocialStoreData {
   lastResetDay: string;
 }
 
-function getTodayKey(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-}
-
 export function createDefaultSocialStore(displayName?: string): SocialStoreData {
-  const today = getTodayKey();
+  const today = getTodayDateKey();
   const weekKey = getCurrentWeekKey();
   return {
     family: {
       joined: false,
       familyId: '01',
-      name: `${displayName ? `${displayName.split(' ')[0]}'s ` : ''}Royal Pride`,
+      name: `${displayName ? `${displayName.split(' ')[0]}'s ` : ''}Lio Pride`,
       tag: 'LIO',
       motto: 'Voices together, loyalty forever.',
       announcement: 'Welcome to our Lio Play Family! Donate daily, complete quests, protect our Barrier & unlock weekly Activeness chests.',
       level: 1,
       activeness: 0,
       weeklyActiveness: 0,
+      lastWeekActiveness: 0,
       weekKey,
+      weeklyTierTag: 'RISING',
       growthPoints: 0,
       treasuryCoins: 0,
       familyCoins: 0,
@@ -283,10 +282,22 @@ export function loadSocialStore(uid: string, displayName?: string): SocialStoreD
     const raw = window.localStorage.getItem(`lio_play_social_${uid}`);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SocialStoreData>;
-    const today = getTodayKey();
+    const today = getTodayDateKey();
     const weekKey = getCurrentWeekKey();
+    const prevWeekKey = getPreviousWeekKey();
+    const savedWeek = parsed.family?.weekKey;
+    const isSameWeek = !savedWeek || savedWeek === weekKey;
+    const isPrevWeek = Boolean(savedWeek && savedWeek === prevWeekKey);
     const isNewDay = parsed.lastResetDay !== today;
-    const isNewWeek = Boolean(parsed.family?.weekKey && parsed.family.weekKey !== weekKey);
+    const isNewWeek = Boolean(savedWeek && savedWeek !== weekKey);
+    const nextLastWeekAct = isSameWeek
+      ? (parsed.family?.lastWeekActiveness ?? 0)
+      : isPrevWeek
+        ? (parsed.family?.weeklyActiveness ?? 0)
+        : 0;
+    const nextWeeklyTierTag = isSameWeek
+      ? (parsed.family?.weeklyTierTag || getWeeklyActivenessTier(nextLastWeekAct).tag)
+      : getWeeklyActivenessTier(nextLastWeekAct).tag;
 
     return {
       family: {
@@ -315,7 +326,9 @@ export function loadSocialStore(uid: string, displayName?: string): SocialStoreD
         weeklyActiveness: isNewWeek
           ? 0
           : (parsed.family?.weeklyActiveness ?? parsed.family?.activeness ?? 0),
+        lastWeekActiveness: nextLastWeekAct,
         weekKey,
+        weeklyTierTag: nextWeeklyTierTag,
         growthPoints: parsed.family?.growthPoints ?? 0,
         weeklyRank:
           parsed.family?.weeklyRank && parsed.family.weeklyRank !== 342
@@ -423,7 +436,13 @@ export function getAllRankedFamilies(
       const fid = rf.familyId || '01';
       const isFreshWeek = !rf.weekKey || rf.weekKey === currentWeek;
       const score = isFreshWeek ? (rf.weeklyActiveness ?? 0) : 0;
-      const tier = getWeeklyActivenessTier(score);
+      const prevWeek = getPreviousWeekKey();
+      const rolledTag =
+        isFreshWeek
+          ? (rf.weeklyTierTag || getWeeklyActivenessTier(0).tag)
+          : rf.weekKey === prevWeek
+            ? getWeeklyActivenessTier(rf.weeklyActiveness ?? 0).tag
+            : 'RISING';
       byFamilyId.set(fid, {
         id: `fam_${fid}`,
         familyId: fid,
@@ -432,7 +451,7 @@ export function getAllRankedFamilies(
         level: rf.level,
         activeness: score,
         totalActiveness: rf.activeness ?? score,
-        weeklyTierTag: rf.weeklyTierTag || tier.tag,
+        weeklyTierTag: rolledTag,
         iconUrl: rf.iconUrl,
         isMine: false,
       });
@@ -449,7 +468,8 @@ export function getAllRankedFamilies(
       const f = parsed.family;
       if (!f || !f.joined) continue;
       const fid = f.familyId && !/^O\d+$/.test(f.familyId) ? f.familyId : '01';
-      const score = f.weeklyActiveness ?? f.activeness ?? 0;
+      const isFreshLocalWeek = !f.weekKey || f.weekKey === currentWeek;
+      const score = isFreshLocalWeek ? (f.weeklyActiveness ?? 0) : 0;
       const prev = byFamilyId.get(fid);
       if (!prev || score > prev.activeness) {
         byFamilyId.set(fid, {
@@ -459,6 +479,7 @@ export function getAllRankedFamilies(
           tag: f.tag,
           level: f.level,
           activeness: score,
+          weeklyTierTag: prev?.weeklyTierTag || f.weeklyTierTag || 'RISING',
           iconUrl: f.iconUrl,
           isMine: false,
         });
@@ -471,7 +492,14 @@ export function getAllRankedFamilies(
   if (myFamily.joined) {
     const myFid =
       myFamily.familyId && !/^O\d+$/.test(myFamily.familyId) ? myFamily.familyId : '01';
-    const myScore = myFamily.weeklyActiveness ?? myFamily.activeness ?? 0;
+    const isMyFreshWeek = !myFamily.weekKey || myFamily.weekKey === currentWeek;
+    const myScore = isMyFreshWeek ? (myFamily.weeklyActiveness ?? 0) : 0;
+    const myActiveTag =
+      isMyFreshWeek
+        ? (myFamily.weeklyTierTag || getWeeklyActivenessTier(myFamily.lastWeekActiveness ?? 0).tag)
+        : myFamily.weekKey === getPreviousWeekKey()
+          ? getWeeklyActivenessTier(myFamily.weeklyActiveness ?? 0).tag
+          : 'RISING';
     byFamilyId.set(myFid, {
       id: `fam_${myFid}`,
       familyId: myFid,
@@ -479,6 +507,7 @@ export function getAllRankedFamilies(
       tag: myFamily.tag,
       level: myFamily.level,
       activeness: myScore,
+      weeklyTierTag: myActiveTag,
       iconUrl: myFamily.iconUrl,
       isMine: true,
     });

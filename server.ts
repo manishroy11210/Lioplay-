@@ -1153,8 +1153,8 @@ async function startServer() {
           clientId,
         );
 
-        // Broadcast VIP room entry effect + chat notice to EVERY member in the room (including entering VIP)
-        if (vipLevel >= 1) {
+        // Broadcast VIP room entry effect + chat notice for VIP 2+ (VIP 1 has no entry animation)
+        if (vipLevel >= 2) {
           const entryId = `vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           broadcast(room, {
             type: 'vip:entry',
@@ -1519,7 +1519,8 @@ async function startServer() {
 
       if (type === 'vip:announce') {
         const lvl = Math.max(0, Math.min(12, Math.floor(Number(msg.vipLevel) || sender.vipLevel || 0)));
-        if (lvl >= 1) {
+        if (lvl >= 2) {
+          const prevLvl = sender.vipLevel || 0;
           sender.vipLevel = lvl;
           const entryId = `vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           broadcast(room, {
@@ -1533,6 +1534,20 @@ async function startServer() {
               timestamp: Date.now(),
             },
           });
+          if (lvl !== prevLvl || msg.showChat !== false) {
+            broadcast(room, {
+              type: 'chat:message',
+              message: {
+                id: `vipmsg_${entryId}`,
+                senderUid: sender.userId,
+                senderName: sender.displayName,
+                senderVipLevel: lvl,
+                text: `VIP${lvl} arrived in the room ✨`,
+                kind: 'system',
+                createdAt: Date.now(),
+              },
+            });
+          }
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         }
         return;

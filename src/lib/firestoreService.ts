@@ -2,6 +2,7 @@ import type { User } from '@firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -20,6 +21,7 @@ import {
 import { getCharmLevel } from './catalog';
 import {
   getCurrentWeekKey,
+  getPreviousWeekKey,
   getTodayDateKey,
   getWeeklyActivenessTier,
   getYesterdayDateKey,
@@ -27,9 +29,12 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { rollReceiverLuckyGift, type LuckyGiftOutcome } from './giftLuck';
 import type { FamilyState } from './socialStore';
-import type {
-  AdminMember,
-  AppMeta,
+import {
+  ALL_ADMIN_PERMISSIONS,
+  DEFAULT_SUB_ADMIN_PERMISSIONS,
+  type AdminMember,
+  type AdminPermissions,
+  type AppMeta,
   AuctionState,
   GiftDefinition,
   GiftRecord,
@@ -169,8 +174,33 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     familyLevel: typeof data.familyLevel === 'number' ? data.familyLevel : undefined,
     familyWeeklyTag: typeof data.familyWeeklyTag === 'string' ? data.familyWeeklyTag : undefined,
     familyRole: typeof data.familyRole === 'string' ? data.familyRole : undefined,
-    vipActive: Boolean(data.vipActive),
-    vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    vipActive:
+      data.vipActive === true ||
+      data.vipActive === 'true' ||
+      (data.vipActive === undefined &&
+        Number.isFinite(Number(data.vipLevel)) &&
+        Number(data.vipLevel) >= 1),
+    vipLevel: (() => {
+      const parsed = Number(data.vipLevel);
+      return Number.isFinite(parsed) && parsed >= 0
+        ? Math.min(12, Math.floor(parsed))
+        : undefined;
+    })(),
+    vipExpiresAt: (() => {
+      const raw = data.vipExpiresAt;
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+      if (typeof raw === 'string') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > 0) return n;
+        const t = Date.parse(raw);
+        if (Number.isFinite(t) && t > 0) return t;
+      }
+      if (raw && typeof raw === 'object' && 'toMillis' in raw && typeof (raw as { toMillis?: unknown }).toMillis === 'function') {
+        const ms = (raw as { toMillis: () => number }).toMillis();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      return null;
+    })(),
     vipGrowth: typeof data.vipGrowth === 'number' ? Math.max(0, data.vipGrowth) : 0,
     vipGrowthDateKey: typeof data.vipGrowthDateKey === 'string' ? data.vipGrowthDateKey : undefined,
     dailyVipGrowth: typeof data.dailyVipGrowth === 'number' ? Math.max(0, data.dailyVipGrowth) : 0,
@@ -714,6 +744,29 @@ export function subscribeToRoomMessages(
       console.warn('Room chat sync paused:', error.message);
     },
   );
+}
+
+export async function deleteAllRoomMessages(roomId: string): Promise<number> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) return 0;
+  let totalDeleted = 0;
+  try {
+    const colRef = collection(db, 'rooms', safeRoomId, 'messages');
+    for (let pass = 0; pass < 5; pass++) {
+      const snap = await getDocs(query(colRef, limit(400)));
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      for (const msgDoc of snap.docs) {
+        batch.delete(msgDoc.ref);
+      }
+      await batch.commit();
+      totalDeleted += snap.size;
+      if (snap.size < 400) break;
+    }
+  } catch (error) {
+    console.warn('Could not clear room messages:', error instanceof Error ? error.message : error);
+  }
+  return totalDeleted;
 }
 
 export async function postRoomMessage(
@@ -1484,6 +1537,11 @@ export async function processDemoTopUp(
   const txId = makeSafeId('topup');
   const safeMethod = clampStr(paymentMethod, 30);
 
+  const metaSnap = await getDoc(doc(db, 'systemConfig', 'appMeta'));
+  if (!metaSnap.exists() || metaSnap.data()?.topUpEnabled !== true) {
+    throw new Error('Top-Up abhi sabhi users ke liye band (OFF) hai.');
+  }
+
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', user.uid), {
@@ -1915,28 +1973,105 @@ export function isSuperAdminUser(user: User | null): boolean {
   );
 }
 
+export function normalizeAdminPermissions(raw: unknown): AdminPermissions {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_SUB_ADMIN_PERMISSIONS };
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    manageCoins: Boolean(r.manageCoins),
+    manageRank: Boolean(r.manageRank),
+    manageVip: Boolean(r.manageVip),
+    manageBan: Boolean(r.manageBan),
+    manageRooms: Boolean(r.manageRooms),
+    manageFamilies: Boolean(r.manageFamilies),
+    manageSystem: Boolean(r.manageSystem),
+    viewGifts: Boolean(r.viewGifts),
+  };
+}
+
 export async function checkIsAdminUser(user: User | null): Promise<{
   isAdmin: boolean;
   isSuperAdmin: boolean;
+  permissions: AdminPermissions;
 }> {
-  if (!user) return { isAdmin: false, isSuperAdmin: false };
+  if (!user) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+    };
+  }
   if (isSuperAdminUser(user)) {
-    return { isAdmin: true, isSuperAdmin: true };
+    return {
+      isAdmin: true,
+      isSuperAdmin: true,
+      permissions: { ...ALL_ADMIN_PERMISSIONS },
+    };
   }
   try {
     const snap = await getDoc(doc(db, 'admins', user.uid));
-    return { isAdmin: snap.exists(), isSuperAdmin: false };
+    if (!snap.exists()) {
+      return {
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+      };
+    }
+    const data = snap.data() as Record<string, unknown>;
+    return {
+      isAdmin: true,
+      isSuperAdmin: false,
+      permissions: normalizeAdminPermissions(data.permissions),
+    };
   } catch {
-    return { isAdmin: false, isSuperAdmin: false };
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+    };
   }
 }
 
 export async function fetchAllPlayersAdmin(): Promise<UserAccount[]> {
   try {
     const q = query(collection(db, 'users'), where('uid', '!=', ''), limit(100));
-    const snap = await getDocs(q);
+    const [snap, pubSnap] = await Promise.all([
+      getDocs(q),
+      getDocs(query(collection(db, 'publicProfiles'), where('charmPoints', '>=', 0), limit(300))).catch(
+        () => null,
+      ),
+    ]);
+    const pubMap = new Map<string, { vipActive: boolean; vipLevel: number; vipExpiresAt: number | null }>();
+    if (pubSnap) {
+      for (const d of pubSnap.docs) {
+        const pd = d.data() as Record<string, unknown>;
+        const mapped = mapPublicProfile(pd);
+        const exp = mapped.vipExpiresAt ?? null;
+        const isExpired = exp !== null && exp <= Date.now();
+        const isActive = Boolean(mapped.vipActive) && !isExpired;
+        pubMap.set(String(pd.uid || d.id), {
+          vipActive: isActive,
+          vipLevel: isActive
+            ? Math.max(1, Math.min(12, Math.floor(Number(mapped.vipLevel || 1))))
+            : 0,
+          vipExpiresAt: isActive ? exp : null,
+        });
+      }
+    }
     return snap.docs
-      .map((d) => mapUserDoc(d.data() as Record<string, unknown>))
+      .map((d) => {
+        const acc = mapUserDoc(d.data() as Record<string, unknown>);
+        const vipInfo = pubMap.get(acc.uid);
+        return vipInfo
+          ? {
+              ...acc,
+              vipActive: vipInfo.vipActive,
+              vipLevel: vipInfo.vipLevel,
+              vipExpiresAt: vipInfo.vipExpiresAt,
+            }
+          : acc;
+      })
       .sort((a, b) => (b.charmPoints || 0) - (a.charmPoints || 0));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'users');
@@ -1955,6 +2090,7 @@ export async function fetchAllAdmins(): Promise<AdminMember[]> {
         email: typeof data.email === 'string' ? data.email : undefined,
         addedByUid: String(data.addedByUid || ''),
         addedByEmail: typeof data.addedByEmail === 'string' ? data.addedByEmail : undefined,
+        permissions: normalizeAdminPermissions(data.permissions),
         createdAt: tsToMs(data.createdAt),
       };
     });
@@ -1966,13 +2102,18 @@ export async function fetchAllAdmins(): Promise<AdminMember[]> {
 export async function grantAdminAccess(params: {
   actor: UserAccount;
   target: { uid: string; displayName: string; email?: string };
+  permissions?: AdminPermissions;
 }): Promise<AdminMember> {
   const safeUid = params.target.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
   const safeName = clampStr(params.target.displayName || 'Admin', 50);
+  const safePermissions = normalizeAdminPermissions(
+    params.permissions ?? DEFAULT_SUB_ADMIN_PERMISSIONS,
+  );
   const payload: Record<string, unknown> = {
     uid: safeUid,
     displayName: safeName,
     addedByUid: params.actor.uid,
+    permissions: safePermissions,
     createdAt: serverTimestamp(),
   };
   if (params.target.email) payload.email = clampStr(params.target.email, 160);
@@ -1988,11 +2129,54 @@ export async function grantAdminAccess(params: {
       email: params.target.email,
       addedByUid: params.actor.uid,
       addedByEmail: params.actor.email,
+      permissions: safePermissions,
       createdAt: Date.now(),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `admins/${safeUid}`);
   }
+}
+
+export async function updateAdminPermissions(
+  targetUid: string,
+  permissions: AdminPermissions,
+): Promise<AdminPermissions> {
+  const safeUid = targetUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const safePermissions = normalizeAdminPermissions(permissions);
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admins', safeUid), { permissions: safePermissions });
+    await batch.commit();
+    return safePermissions;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `admins/${safeUid}`);
+  }
+}
+
+export function subscribeToAdminRecord(
+  uid: string,
+  onData: (admin: { exists: boolean; permissions: AdminPermissions }) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'admins', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({
+          exists: false,
+          permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+        });
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      onData({
+        exists: true,
+        permissions: normalizeAdminPermissions(data.permissions),
+      });
+    },
+    (error) => {
+      console.warn('Admin permissions live sync paused:', error.message);
+    },
+  );
 }
 
 export async function revokeAdminAccess(targetUid: string): Promise<void> {
@@ -2028,6 +2212,7 @@ export async function adminAdjustPlayer(params: {
   banned: boolean;
   vipActive: boolean;
   vipLevel: number;
+  vipExpiresAt: number | null;
 }> {
   const isExact = params.mode === 'exact';
   const newCoins = Math.max(
@@ -2063,17 +2248,29 @@ export async function adminAdjustPlayer(params: {
       : params.target.giftsReceivedCount;
   const nextBanned = params.banned !== undefined ? params.banned : Boolean(params.target.banned);
 
+  const shouldUpdateVip =
+    params.vipActive !== undefined ||
+    params.vipLevel !== undefined ||
+    params.vipDays !== undefined;
   const nextVipActive = params.vipActive !== undefined ? params.vipActive : Boolean(params.target.vipActive);
-  const safeVipLevel = Math.max(1, Math.min(12, Math.floor(params.vipLevel !== undefined ? params.vipLevel : (params.target.vipLevel || 1))));
-  const vipExpiresAt = params.vipDays !== undefined && params.vipDays > 0
-    ? Date.now() + params.vipDays * 24 * 60 * 60 * 1000
-    : (params.vipDays === 0 ? null : (params.target.vipExpiresAt ?? null));
+  const safeVipLevel = nextVipActive
+    ? Math.max(1, Math.min(12, Math.floor(params.vipLevel !== undefined ? params.vipLevel : (params.target.vipLevel || 1))))
+    : 0;
+  const nextVipExpiresAt = !nextVipActive
+    ? null
+    : params.vipDays !== undefined && params.vipDays > 0
+      ? Date.now() + params.vipDays * 24 * 60 * 60 * 1000
+      : params.vipDays === 0
+        ? null
+        : (params.target.vipExpiresAt ?? null);
 
   const coinDiff = Math.max(-1000000, Math.min(1000000, newCoins - params.target.coins));
   const charmDiff = Math.max(-1000000, Math.min(1000000, newCharm - params.target.charmPoints));
   const txId = makeSafeId('adm');
 
   try {
+    const pubRef = doc(db, 'publicProfiles', params.target.uid);
+    const pubSnap = await getDoc(pubRef).catch(() => null);
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', params.target.uid), {
       coins: newCoins,
@@ -2084,17 +2281,43 @@ export async function adminAdjustPlayer(params: {
       banned: nextBanned,
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'publicProfiles', params.target.uid), {
+    const pubPayload: Record<string, unknown> = {
       charmPoints: newCharm,
       charmLevel: newLevel,
       giftsSentCount: newGiftsSent,
       giftsReceivedCount: newGiftsReceived,
       banned: nextBanned,
-      vipActive: nextVipActive,
-      vipLevel: nextVipActive ? safeVipLevel : 0,
-      vipExpiresAt: nextVipActive ? vipExpiresAt : null,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (shouldUpdateVip) {
+      pubPayload.vipActive = nextVipActive;
+      pubPayload.vipLevel = safeVipLevel;
+      pubPayload.vipExpiresAt = nextVipExpiresAt;
+    }
+    if (pubSnap && !pubSnap.exists()) {
+      const basePub: Record<string, unknown> = {
+        uid: params.target.uid,
+        displayName: clampStr(params.target.displayName || 'Member', 50),
+        bio: 'Hanging out on Lio Play',
+        charmPoints: newCharm,
+        charmLevel: newLevel,
+        giftsSentCount: newGiftsSent,
+        giftsReceivedCount: newGiftsReceived,
+        banned: nextBanned,
+        updatedAt: serverTimestamp(),
+      };
+      if (params.target.photoURL) {
+        basePub.photoURL = clampStr(params.target.photoURL, 60000);
+      }
+      if (shouldUpdateVip) {
+        basePub.vipActive = nextVipActive;
+        basePub.vipLevel = safeVipLevel;
+        basePub.vipExpiresAt = nextVipExpiresAt;
+      }
+      batch.set(pubRef, basePub, { merge: true });
+    } else {
+      batch.update(pubRef, pubPayload);
+    }
     if (coinDiff !== 0 || charmDiff !== 0) {
       batch.set(doc(db, 'users', params.target.uid, 'transactions', txId), {
         txId,
@@ -2116,6 +2339,7 @@ export async function adminAdjustPlayer(params: {
       banned: nextBanned,
       vipActive: nextVipActive,
       vipLevel: safeVipLevel,
+      vipExpiresAt: nextVipExpiresAt,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${params.target.uid}`);
@@ -2222,6 +2446,141 @@ export async function adminRemoveAllRoomsAndResetCharm(): Promise<{ roomsClosed:
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'rooms/publicProfiles');
     return { roomsClosed: 0, profilesReset: 0 };
+  }
+}
+
+async function deleteCollectionChunked(colRef: ReturnType<typeof collection>, maxPasses = 10): Promise<number> {
+  let total = 0;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const snap = await getDocs(query(colRef, limit(400)));
+    if (snap.empty) break;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+    total += snap.size;
+    if (snap.size < 400) break;
+  }
+  return total;
+}
+
+export async function adminMasterResetAll(actorUid: string): Promise<{
+  roomsDeleted: number;
+  familiesDeleted: number;
+  profilesReset: number;
+  usersReset: number;
+  giftsDeleted: number;
+}> {
+  try {
+    const [roomsSnap, familiesSnap, profilesSnap, usersSnap] = await Promise.all([
+      getDocs(collection(db, 'rooms')),
+      getDocs(collection(db, 'families')),
+      getDocs(collection(db, 'publicProfiles')),
+      getDocs(collection(db, 'users')),
+    ]);
+
+    // 1. Delete room subcollections (messages, presence, roomAdmins) while room docs still exist
+    for (const rDoc of roomsSnap.docs) {
+      const rid = rDoc.id;
+      await Promise.allSettled([
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'messages')),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'presence')),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'roomAdmins')),
+      ]);
+    }
+
+    // 2. Delete all rooms & all families in chunked batches
+    const docsToDelete: Array<typeof roomsSnap.docs[number]['ref']> = [
+      ...roomsSnap.docs.map((d) => d.ref),
+      ...familiesSnap.docs.map((d) => d.ref),
+    ];
+    for (let i = 0; i < docsToDelete.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const ref of docsToDelete.slice(i, i + 400)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+
+    // 3. Delete all gift history records so rankings stay clean
+    let giftsDeleted = 0;
+    try {
+      giftsDeleted = await deleteCollectionChunked(collection(db, 'gifts'), 15);
+    } catch (giftErr) {
+      console.warn('Gift cleanup partial:', giftErr instanceof Error ? giftErr.message : giftErr);
+    }
+
+    // 4. Reset all publicProfiles (charm, ranking, level, VIP, gift stats, family link)
+    const updates: Array<{ ref: typeof profilesSnap.docs[number]['ref']; payload: Record<string, unknown> }> = [];
+    for (const pDoc of profilesSnap.docs) {
+      updates.push({
+        ref: pDoc.ref,
+        payload: {
+          charmPoints: 0,
+          charmLevel: 1,
+          dailyCharmPoints: 0,
+          yesterdayCharmPoints: 0,
+          giftsSentCount: 0,
+          giftsReceivedCount: 0,
+          vipActive: false,
+          vipLevel: 0,
+          vipExpiresAt: null,
+          vipGrowth: 0,
+          dailyVipGrowth: 0,
+          yesterdayVipGrowth: 0,
+          celebrityDates: [],
+          vipCelebrityDates: [],
+          familyId: deleteField(),
+          familyTag: deleteField(),
+          familyName: deleteField(),
+          familyLevel: deleteField(),
+          familyWeeklyTag: deleteField(),
+          familyRole: deleteField(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 5. Reset all users (coins, top-up totals, charm, level, gift counts)
+    for (const uDoc of usersSnap.docs) {
+      updates.push({
+        ref: uDoc.ref,
+        payload: {
+          coins: 0,
+          totalTopUpCoins: 0,
+          charmPoints: 0,
+          charmLevel: 1,
+          dailyCharmPoints: 0,
+          yesterdayCharmPoints: 0,
+          giftsSentCount: 0,
+          giftsReceivedCount: 0,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    for (let i = 0; i < updates.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const item of updates.slice(i, i + 400)) {
+        batch.update(item.ref, item.payload);
+      }
+      await batch.commit();
+    }
+
+    // 6. Push live reload signal so all connected devices refresh cleanly
+    await publishLiveAppUpdate(actorUid, 'Sabhi data reset kar diya gaya hai (Super Admin).').catch(() => {});
+
+    return {
+      roomsDeleted: roomsSnap.size,
+      familiesDeleted: familiesSnap.size,
+      profilesReset: profilesSnap.size,
+      usersReset: usersSnap.size,
+      giftsDeleted,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'masterResetAll');
+    throw error;
   }
 }
 
@@ -2568,12 +2927,30 @@ export async function isWelcomeRedPacketClaimed(uid: string): Promise<boolean> {
   }
 }
 
+function normalizeWeeklyTag(tag: unknown): string {
+  if (typeof tag !== 'string' || !tag.trim()) return '';
+  const upper = tag.trim().toUpperCase();
+  return upper === 'ROYAL' ? 'GOLD' : upper;
+}
+
 function mapPublicFamily(data: Record<string, unknown>): PublicFamily {
   const currentWeek = getCurrentWeekKey();
+  const prevWeek = getPreviousWeekKey();
   const docWeek = typeof data.weekKey === 'string' ? data.weekKey : currentWeek;
-  const effectiveWeekly =
-    docWeek === currentWeek ? Number(data.weeklyActiveness ?? 0) : 0;
-  const tier = getWeeklyActivenessTier(effectiveWeekly);
+  const rawWeekly = Math.max(0, Number(data.weeklyActiveness ?? 0));
+  const effectiveWeekly = docWeek === currentWeek ? rawWeekly : 0;
+  const lastWeekAct =
+    docWeek === currentWeek
+      ? Math.max(0, Number(data.lastWeekActiveness ?? 0))
+      : docWeek === prevWeek
+        ? rawWeekly
+        : 0;
+  const activeTag =
+    docWeek === currentWeek
+      ? normalizeWeeklyTag(data.weeklyTierTag) || getWeeklyActivenessTier(lastWeekAct).tag
+      : docWeek === prevWeek
+        ? getWeeklyActivenessTier(rawWeekly).tag
+        : 'RISING';
   return {
     familyId: String(data.familyId || '01'),
     name: String(data.name || 'Family'),
@@ -2584,11 +2961,9 @@ function mapPublicFamily(data: Record<string, unknown>): PublicFamily {
     level: Number(data.level || 1),
     activeness: Number(data.activeness || 0),
     weeklyActiveness: effectiveWeekly,
+    lastWeekActiveness: lastWeekAct,
     weekKey: docWeek,
-    weeklyTierTag:
-      typeof data.weeklyTierTag === 'string' && docWeek === currentWeek
-        ? data.weeklyTierTag
-        : tier.tag,
+    weeklyTierTag: activeTag,
     memberCount: typeof data.memberCount === 'number' ? data.memberCount : 1,
     growthPoints: Number(data.growthPoints || 0),
     treasuryCoins: Number(data.treasuryCoins || 0),
@@ -2611,6 +2986,8 @@ export async function syncUserFamilyBadgeToProfile(
     level?: number;
     role?: string;
     weeklyActiveness?: number;
+    lastWeekActiveness?: number;
+    weeklyTierTag?: string;
     joined: boolean;
   },
 ): Promise<void> {
@@ -2630,14 +3007,16 @@ export async function syncUserFamilyBadgeToProfile(
       await batch.commit();
       return;
     }
-    const tier = getWeeklyActivenessTier(family.weeklyActiveness ?? 0);
+    const activeTag =
+      normalizeWeeklyTag(family.weeklyTierTag) ||
+      getWeeklyActivenessTier(family.lastWeekActiveness ?? 0).tag;
     const batch = writeBatch(db);
     batch.update(pubRef, {
       familyId: clampStr(family.familyId || '01', 40),
       familyTag: clampStr((family.tag || 'LIO').toUpperCase(), 10),
       familyName: clampStr(family.name || 'Family', 40),
       familyLevel: Math.max(1, Math.min(12, Math.floor(family.level || 1))),
-      familyWeeklyTag: tier.tag,
+      familyWeeklyTag: activeTag,
       familyRole: clampStr(family.role || 'Member', 20),
       updatedAt: serverTimestamp(),
     });
@@ -2650,8 +3029,9 @@ export async function syncUserFamilyBadgeToProfile(
 export async function syncUserVipBadgeToProfile(
   uid: string,
   vip: {
-    vipActive: boolean;
-    vipLevel: number;
+    vipActive?: boolean;
+    vipLevel?: number;
+    vipExpiresAt?: number | null;
     vipGrowth?: number;
     vipGrowthDateKey?: string;
     dailyVipGrowth?: number;
@@ -2662,34 +3042,57 @@ export async function syncUserVipBadgeToProfile(
 ): Promise<void> {
   try {
     const pubRef = doc(db, 'publicProfiles', uid);
-    const safeLevel = vip.vipActive ? Math.max(1, Math.min(12, Math.floor(vip.vipLevel || 1))) : 0;
     const payload: Record<string, unknown> = {
-      vipActive: Boolean(vip.vipActive && safeLevel >= 1),
-      vipLevel: safeLevel,
       updatedAt: serverTimestamp(),
     };
+    let hasFields = false;
+    if (typeof vip.vipActive === 'boolean') {
+      const safeLevel = vip.vipActive
+        ? Math.max(1, Math.min(12, Math.floor(vip.vipLevel || 1)))
+        : 0;
+      payload.vipActive = Boolean(vip.vipActive && safeLevel >= 1);
+      payload.vipLevel = safeLevel;
+      hasFields = true;
+    } else if (typeof vip.vipLevel === 'number' && Number.isFinite(vip.vipLevel)) {
+      payload.vipLevel = Math.max(0, Math.min(12, Math.floor(vip.vipLevel)));
+      hasFields = true;
+    }
+    if (vip.vipExpiresAt !== undefined) {
+      payload.vipExpiresAt =
+        typeof vip.vipExpiresAt === 'number' && Number.isFinite(vip.vipExpiresAt) && vip.vipExpiresAt > 0
+          ? Math.floor(vip.vipExpiresAt)
+          : null;
+      hasFields = true;
+    }
     if (typeof vip.vipGrowth === 'number' && Number.isFinite(vip.vipGrowth)) {
       payload.vipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.vipGrowth)));
+      hasFields = true;
     }
     if (typeof vip.vipGrowthDateKey === 'string') {
       payload.vipGrowthDateKey = clampStr(vip.vipGrowthDateKey, 16);
+      hasFields = true;
     }
     if (typeof vip.dailyVipGrowth === 'number' && Number.isFinite(vip.dailyVipGrowth)) {
       payload.dailyVipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.dailyVipGrowth)));
+      hasFields = true;
     }
     if (typeof vip.yesterdayVipGrowth === 'number' && Number.isFinite(vip.yesterdayVipGrowth)) {
       payload.yesterdayVipGrowth = Math.max(0, Math.min(1000000000, Math.floor(vip.yesterdayVipGrowth)));
+      hasFields = true;
     }
     if (Array.isArray(vip.celebrityDates)) {
       payload.celebrityDates = vip.celebrityDates
         .filter((d) => typeof d === 'string' && d.length <= 16)
         .slice(0, 31);
+      hasFields = true;
     }
     if (Array.isArray(vip.vipCelebrityDates)) {
       payload.vipCelebrityDates = vip.vipCelebrityDates
         .filter((d) => typeof d === 'string' && d.length <= 16)
         .slice(0, 31);
+      hasFields = true;
     }
+    if (!hasFields) return;
     const batch = writeBatch(db);
     batch.update(pubRef, payload);
     await batch.commit();
@@ -2765,27 +3168,46 @@ export async function syncFamilyToFirestore(
       .slice(0, 40) || '01';
   const ref = doc(db, 'families', familyId);
   const currentWeek = getCurrentWeekKey();
+  const prevWeek = getPreviousWeekKey();
   const isNewWeek = Boolean(fam.weekKey && fam.weekKey !== currentWeek);
   const nextWeekly = isNewWeek
     ? 0
     : Math.max(0, Math.min(100000000, Math.floor(fam.weeklyActiveness ?? 0)));
-  const tier = getWeeklyActivenessTier(nextWeekly);
 
   try {
     const existingSnap = await getDoc(ref);
+    let lastWeekAct =
+      fam.weekKey === prevWeek
+        ? Math.max(0, Math.min(100000000, Math.floor(fam.weeklyActiveness ?? 0)))
+        : fam.weekKey && fam.weekKey !== currentWeek
+          ? 0
+          : Math.max(0, Math.min(100000000, Math.floor(fam.lastWeekActiveness ?? 0)));
+    let activeTag =
+      fam.weekKey === prevWeek
+        ? getWeeklyActivenessTier(lastWeekAct).tag
+        : fam.weekKey && fam.weekKey !== currentWeek
+          ? 'RISING'
+          : normalizeWeeklyTag(fam.weeklyTierTag) || getWeeklyActivenessTier(lastWeekAct).tag;
+
     if (existingSnap.exists()) {
       const existingData = existingSnap.data() as Record<string, unknown>;
+      const mappedExisting = mapPublicFamily(existingData);
       // If another member (not leader) updated their local state, contribute weekly reset/badge safely
       if (existingData.leaderUid && existingData.leaderUid !== user.uid) {
         await syncUserFamilyBadgeToProfile(user.uid, {
           joined: true,
           familyId,
-          name: String(existingData.name || fam.name),
-          tag: String(existingData.tag || fam.tag),
-          level: Number(existingData.level || fam.level || 1),
-          weeklyActiveness: Number(existingData.weeklyActiveness || 0),
+          name: mappedExisting.name,
+          tag: mappedExisting.tag,
+          level: mappedExisting.level,
+          lastWeekActiveness: mappedExisting.lastWeekActiveness,
+          weeklyTierTag: mappedExisting.weeklyTierTag,
         });
         return;
+      }
+      if (existingData.weekKey === currentWeek || existingData.weekKey === prevWeek) {
+        lastWeekAct = mappedExisting.lastWeekActiveness ?? lastWeekAct;
+        activeTag = mappedExisting.weeklyTierTag || activeTag;
       }
     }
     const payload: Record<string, unknown> = {
@@ -2798,8 +3220,9 @@ export async function syncFamilyToFirestore(
       level: Math.max(1, Math.min(12, Math.floor(fam.level || 1))),
       activeness: Math.max(0, Math.min(100000000, Math.floor(fam.activeness || 0))),
       weeklyActiveness: nextWeekly,
+      lastWeekActiveness: lastWeekAct,
       weekKey: currentWeek,
-      weeklyTierTag: tier.tag,
+      weeklyTierTag: activeTag,
       growthPoints: Math.max(0, Math.min(100000000, Math.floor(fam.growthPoints || 0))),
       treasuryCoins: Math.max(0, Math.min(100000000, Math.floor(fam.treasuryCoins || 0))),
       familyCoins: Math.max(0, Math.min(100000000, Math.floor(fam.familyCoins || 0))),
@@ -2823,7 +3246,8 @@ export async function syncFamilyToFirestore(
       name: String(payload.name),
       tag: String(payload.tag),
       level: Number(payload.level),
-      weeklyActiveness: nextWeekly,
+      lastWeekActiveness: lastWeekAct,
+      weeklyTierTag: activeTag,
     });
   } catch {
     // Non-blocking sync
@@ -2846,7 +3270,8 @@ export async function joinFamilyInFirestore(
         name: target.name,
         tag: target.tag,
         level: target.level,
-        weeklyActiveness: target.weeklyActiveness,
+        lastWeekActiveness: target.lastWeekActiveness,
+        weeklyTierTag: target.weeklyTierTag,
       });
       return target;
     }
@@ -2858,8 +3283,9 @@ export async function joinFamilyInFirestore(
       memberCount: nextMemberCount,
       activeness: mapped.activeness,
       weeklyActiveness: mapped.weeklyActiveness,
+      lastWeekActiveness: mapped.lastWeekActiveness ?? 0,
       weekKey: currentWeek,
-      weeklyTierTag: getWeeklyActivenessTier(mapped.weeklyActiveness).tag,
+      weeklyTierTag: mapped.weeklyTierTag || 'RISING',
       growthPoints: mapped.growthPoints,
       treasuryCoins: mapped.treasuryCoins,
       updatedAt: serverTimestamp(),
@@ -2871,7 +3297,8 @@ export async function joinFamilyInFirestore(
       name: mapped.name,
       tag: mapped.tag,
       level: mapped.level,
-      weeklyActiveness: mapped.weeklyActiveness,
+      lastWeekActiveness: mapped.lastWeekActiveness,
+      weeklyTierTag: mapped.weeklyTierTag,
     });
     return { ...mapped, memberCount: nextMemberCount };
   } catch (err) {
@@ -2882,7 +3309,8 @@ export async function joinFamilyInFirestore(
       name: target.name,
       tag: target.tag,
       level: target.level,
-      weeklyActiveness: target.weeklyActiveness,
+      lastWeekActiveness: target.lastWeekActiveness,
+      weeklyTierTag: target.weeklyTierTag,
     });
     return target;
   }
@@ -2901,8 +3329,9 @@ export async function leaveFamilyInFirestore(uid: string, familyId: string): Pro
           memberCount: Math.max(0, (mapped.memberCount || 1) - 1),
           activeness: mapped.activeness,
           weeklyActiveness: mapped.weeklyActiveness,
+          lastWeekActiveness: mapped.lastWeekActiveness ?? 0,
           weekKey: getCurrentWeekKey(),
-          weeklyTierTag: getWeeklyActivenessTier(mapped.weeklyActiveness).tag,
+          weeklyTierTag: mapped.weeklyTierTag || 'RISING',
           growthPoints: mapped.growthPoints,
           treasuryCoins: mapped.treasuryCoins,
           updatedAt: serverTimestamp(),
@@ -2953,8 +3382,9 @@ export async function contributeFamilyActivityInFirestore(
     batch.update(ref, {
       activeness: nextAct,
       weeklyActiveness: nextWeekly,
+      lastWeekActiveness: mapped.lastWeekActiveness ?? 0,
       weekKey: currentWeek,
-      weeklyTierTag: getWeeklyActivenessTier(nextWeekly).tag,
+      weeklyTierTag: mapped.weeklyTierTag || 'RISING',
       growthPoints: nextGrowth,
       treasuryCoins: nextFund,
       updatedAt: serverTimestamp(),
@@ -3257,6 +3687,7 @@ export async function adminUpdateFamily(
     }
     if (typeof updates.weeklyActiveness === 'number') {
       payload.weeklyActiveness = Math.max(0, Math.min(100000000, Math.floor(updates.weeklyActiveness)));
+      payload.weekKey = getCurrentWeekKey();
     }
     if (typeof updates.growthPoints === 'number') {
       payload.growthPoints = Math.max(0, Math.min(100000000, Math.floor(updates.growthPoints)));
@@ -3319,6 +3750,32 @@ export async function publishLiveAppUpdate(
   }
 }
 
+export async function setTopUpEnabledConfig(
+  actorUid: string,
+  enabled: boolean,
+): Promise<boolean> {
+  try {
+    const metaRef = doc(db, 'systemConfig', 'appMeta');
+    const existingSnap = await getDoc(metaRef).catch(() => null);
+    const existingData = existingSnap?.exists()
+      ? (existingSnap.data() as Record<string, unknown>)
+      : null;
+    const payload: Record<string, unknown> = {
+      configId: 'appMeta',
+      forceReloadNonce: Number(existingData?.forceReloadNonce || 0),
+      topUpEnabled: Boolean(enabled),
+      updatedByUid: actorUid,
+      updatedAt: serverTimestamp(),
+    };
+    const batch = writeBatch(db);
+    batch.set(metaRef, payload, { merge: true });
+    await batch.commit();
+    return Boolean(enabled);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'systemConfig/appMeta');
+  }
+}
+
 export function subscribeToUserAccount(
   uid: string,
   onData: (account: UserAccount) => void,
@@ -3336,6 +3793,23 @@ export function subscribeToUserAccount(
   );
 }
 
+export function subscribeToPublicProfile(
+  uid: string,
+  onData: (profile: PublicProfile) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'publicProfiles', uid),
+    (snap) => {
+      if (snap.exists()) {
+        onData(mapPublicProfile(snap.data() as Record<string, unknown>));
+      }
+    },
+    (error) => {
+      console.warn('Public profile live sync paused:', error.message);
+    },
+  );
+}
+
 export function subscribeToLeaderboard(
   onData: (profiles: PublicProfile[]) => void,
 ): Unsubscribe {
@@ -3343,7 +3817,7 @@ export function subscribeToLeaderboard(
     collection(db, 'publicProfiles'),
     where('charmPoints', '>=', 0),
     orderBy('charmPoints', 'desc'),
-    limit(100),
+    limit(250),
   );
   return onSnapshot(
     q,
@@ -3407,6 +3881,7 @@ export function subscribeToAppMeta(
         configId: String(data.configId || 'appMeta'),
         forceReloadNonce: Number(data.forceReloadNonce || 0),
         announcement: typeof data.announcement === 'string' ? data.announcement : undefined,
+        topUpEnabled: data.topUpEnabled === true,
         updatedByUid: typeof data.updatedByUid === 'string' ? data.updatedByUid : undefined,
         updatedAt: tsToMs(data.updatedAt),
       });

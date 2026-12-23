@@ -9,7 +9,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { getVipLevel, type UserExtras } from '../lib/shopCatalog';
+import { getEffectiveVipLevel, getVipLevel, type UserExtras } from '../lib/shopCatalog';
 import {
   getAllRankedFamilies,
   getMyFamilyWeeklyRank,
@@ -22,7 +22,6 @@ import {
   getEffectiveDailyVipGrowth,
   getEffectiveYesterdayCharm,
   getEffectiveYesterdayVipGrowth,
-  getWeeklyActivenessTier,
   getYesterdayDateKey,
 } from '../lib/dateKeys';
 import { syncUserVipBadgeToProfile } from '../lib/firestoreService';
@@ -41,6 +40,7 @@ interface RankingViewProps {
   rooms: VoiceRoom[];
   remoteFamilies?: PublicFamily[];
   liveCounts?: Record<string, { speakers: number; listeners: number }>;
+  dayKey?: string;
   initialCategory?: RankingCategory;
   onBack: () => void;
   onOpenRooms: () => void;
@@ -673,7 +673,13 @@ function PodiumRibbonCard({
                         {entry.familyLevel}
                       </span>
                     ) : null}
-                    <FamilyTagBadge tag={entry.familyTag} size="xs" glow />
+                    <FamilyTagBadge
+                      tag={entry.familyTag}
+                      level={entry.familyLevel}
+                      weeklyTag={entry.weeklyTierTag}
+                      size="xs"
+                      glow
+                    />
                   </div>
                 )}
                 <div className="flex flex-col items-center leading-tight mt-0.5">
@@ -731,6 +737,7 @@ export function RankingView({
   rooms,
   remoteFamilies = [],
   liveCounts = {},
+  dayKey = '',
   initialCategory = 'popularity',
   onBack,
   onOpenRooms,
@@ -829,12 +836,10 @@ export function RankingView({
       : undefined;
 
     syncUserVipBadgeToProfile(user.uid, {
-      vipActive: Boolean(extras.vipActive),
-      vipLevel: extras.vipActive ? getVipLevel(extras.vipGrowth) : 0,
       celebrityDates: nextCharmDates,
       vipCelebrityDates: nextVipDates,
     }).catch(() => {});
-  }, [user, leaderboard, yesterdayTop1Global, yesterdayTop1Vip, extras.vipActive, extras.vipGrowth]);
+  }, [user, leaderboard, yesterdayTop1Global, yesterdayTop1Vip]);
 
   const topCelebrityUidSet = useMemo(() => {
     const top = [...leaderboard]
@@ -975,8 +980,13 @@ export function RankingView({
           getEffectiveYesterdayVipGrowth(extras),
           remoteSelf ? getEffectiveYesterdayVipGrowth(remoteSelf) : 0,
         );
-        const vipActive = Boolean(extras.vipActive || remoteSelf?.vipActive);
-        const vipLevel = vipActive ? Math.max(1, getVipLevel(totalGrowth)) : 0;
+        const vipActive = Boolean(remoteSelf?.vipActive ?? extras.vipActive);
+        const vipLevel = vipActive
+          ? Math.max(
+              1,
+              remoteSelf?.vipLevel ?? getEffectiveVipLevel({ ...extras, vipActive, vipGrowth: totalGrowth }),
+            )
+          : 0;
 
         seenUids.add(user.uid);
         candidates.push({
@@ -1156,7 +1166,7 @@ export function RankingView({
       name: f.name,
       familyTag: f.tag,
       familyLevel: f.level,
-      weeklyTierTag: f.weeklyTierTag || getWeeklyActivenessTier(f.activeness).tag,
+      weeklyTierTag: f.weeklyTierTag || 'RISING',
       scoreValue: f.activeness,
       photoURL: f.iconUrl,
     }));
@@ -1168,6 +1178,7 @@ export function RankingView({
     rooms,
     remoteFamilies,
     liveCounts,
+    dayKey,
     user,
     extras,
     social,
@@ -1673,12 +1684,13 @@ export function RankingView({
                                 <VipBadge level={item.vipLevel} size="xs" glow />
                               ) : null}
                               {item.familyTag && (
-                                <FamilyTagBadge tag={item.familyTag} size="xs" glow />
-                              )}
-                              {item.weeklyTierTag && (
-                                <span className="px-1.5 py-[1px] rounded-full bg-gradient-to-r from-[#F59E0B] to-[#EC4899] text-[8.5px] font-black text-white uppercase tracking-wider">
-                                  {item.weeklyTierTag}
-                                </span>
+                                <FamilyTagBadge
+                                  tag={item.familyTag}
+                                  level={item.familyLevel}
+                                  weeklyTag={item.weeklyTierTag}
+                                  size="xs"
+                                  glow
+                                />
                               )}
                             </div>
                           )}
@@ -1699,12 +1711,13 @@ export function RankingView({
                                   {item.familyLevel}
                                 </span>
                               ) : null}
-                              <FamilyTagBadge tag={item.familyTag} size="xs" glow />
-                              {item.weeklyTierTag && (
-                                <span className="px-1.5 py-[1px] rounded-full bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-[8.5px] font-black text-[#3B1E02] uppercase tracking-wider">
-                                  {item.weeklyTierTag}
-                                </span>
-                              )}
+                              <FamilyTagBadge
+                                tag={item.familyTag}
+                                level={item.familyLevel}
+                                weeklyTag={item.weeklyTierTag}
+                                size="xs"
+                                glow
+                              />
                             </div>
                           )}
                         </div>

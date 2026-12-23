@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { COVER_IMAGES, format10DigitId } from '../lib/catalog';
+import { getWeeklyActivenessTier } from '../lib/dateKeys';
 import {
   fetchFriendConnections,
   findProfilesByQuery,
@@ -950,7 +951,16 @@ export function ChatsView({
                         <p className="text-sm font-extrabold text-[#1E1E2E] truncate">
                           {social.family.name}
                         </p>
-                        <FamilyTagBadge tag={social.family.tag || 'FAM'} size="xs" glow />
+                        <FamilyTagBadge
+                          tag={social.family.tag || 'FAM'}
+                          level={social.family.level}
+                          weeklyTag={
+                            social.family.weeklyTierTag ||
+                            getWeeklyActivenessTier(social.family.lastWeekActiveness ?? 0).tag
+                          }
+                          size="xs"
+                          glow
+                        />
                         <span className="px-1.5 py-0.5 rounded bg-[#F59E0B] text-white text-[9px] font-extrabold shrink-0">
                           Family
                         </span>
@@ -1236,7 +1246,16 @@ export function ChatsView({
                   <p className="text-[15px] font-extrabold text-[#F7F5F0] truncate">
                     {fam.name}
                   </p>
-                  <FamilyTagBadge tag={fam.tag || 'FAM'} size="xs" glow />
+                  <FamilyTagBadge
+                    tag={fam.tag || 'FAM'}
+                    level={fam.level}
+                    weeklyTag={
+                      fam.weeklyTierTag ||
+                      getWeeklyActivenessTier(fam.lastWeekActiveness ?? 0).tag
+                    }
+                    size="xs"
+                    glow
+                  />
                   <span className="px-2 py-0.5 rounded-md border border-[#F5B731]/70 bg-[#F5B731]/15 text-[#FFE6A3] text-[10px] font-extrabold shrink-0 leading-none">
                     Family
                   </span>

@@ -31,9 +31,10 @@ import { COVER_IMAGES, format10DigitId, getCharmTierInfo, GIFTS } from '../lib/c
 import { getCountryFlag } from '../lib/countries';
 import {
   fetchPublicMomentsByUid,
-  fetchPublicProfileByUid,
   fetchPublicUserGiftsReceived,
+  subscribeToPublicProfile,
 } from '../lib/firestoreService';
+import { getEffectiveVipLevel } from '../lib/shopCatalog';
 import {
   fetchFriendConnections,
   getRelationshipWithUser,
@@ -51,12 +52,13 @@ import type {
 import { CharmLevelPill } from './CharmBadge';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { GiftIcon } from './GiftIcon';
-import { VipBadge } from './VipBadge';
+import { getVipNameClass, VipBadge } from './VipBadge';
 
 export interface RoomMemberTarget {
   uid: string;
   displayName: string;
   photoURL?: string;
+  vipLevel?: number;
 }
 
 type MemberProfileView = 'profile' | 'moments' | 'giftwall' | 'bff' | 'guard' | 'stats';
@@ -183,13 +185,12 @@ export function RoomMemberProfileModal({
   }, [initialFullView, target.uid]);
 
   useEffect(() => {
-    let alive = true;
     setFetchedProfile(null);
-    fetchPublicProfileByUid(target.uid).then((prof) => {
-      if (alive && prof) setFetchedProfile(prof);
+    const unsub = subscribeToPublicProfile(target.uid, (prof) => {
+      setFetchedProfile(prof);
     });
     return () => {
-      alive = false;
+      unsub();
     };
   }, [target.uid]);
 
@@ -211,8 +212,27 @@ export function RoomMemberProfileModal({
     };
   }, [fullView, target.uid]);
 
-  const resolvedProfile = fetchedProfile || publicProfile || undefined;
+  const resolvedProfile =
+    fetchedProfile ||
+    publicProfile ||
+    leaderboard.find((p) => p.uid === target.uid) ||
+    undefined;
   const isMe = target.uid === currentUser.uid;
+  const effectiveVipLevel = useMemo(() => {
+    if (resolvedProfile) {
+      const exp =
+        typeof resolvedProfile.vipExpiresAt === 'number' && resolvedProfile.vipExpiresAt > 0
+          ? resolvedProfile.vipExpiresAt
+          : null;
+      const isExpired = !isOwner && exp !== null && exp <= Date.now();
+      if (isExpired) return 0;
+      return getEffectiveVipLevel(resolvedProfile);
+    }
+    if (typeof target.vipLevel === 'number' && target.vipLevel >= 1) {
+      return Math.min(12, Math.floor(target.vipLevel));
+    }
+    return 0;
+  }, [resolvedProfile, isOwner, target.vipLevel]);
   const shortId = format10DigitId(target.uid);
   const avatar = resolvedProfile?.photoURL || target.photoURL || LION_LOGO;
   const name = resolvedProfile?.displayName || target.displayName || 'Member';
@@ -561,7 +581,7 @@ export function RoomMemberProfileModal({
                       />
                     </div>
                     <div className="min-w-0 pb-1 space-y-0.5 flex-1">
-                      <h2 className="text-[20px] font-extrabold text-[#1E1E2E] leading-tight truncate">
+                      <h2 className={`text-[20px] font-extrabold leading-tight truncate ${getVipNameClass(effectiveVipLevel, 'profile')}`}>
                         {name}
                       </h2>
                       <div className="flex items-center gap-1.5 text-xs font-medium text-[#8B8FA3]">
@@ -594,8 +614,8 @@ export function RoomMemberProfileModal({
                         Lv.{Math.max(1, tier.current.level)}
                       </span>
                       <CharmLevelPill charmPoints={charmPoints} size="xs" />
-                      {resolvedProfile?.vipActive && (resolvedProfile?.vipLevel || 0) >= 1 && (
-                        <VipBadge level={resolvedProfile.vipLevel!} size="sm" />
+                      {effectiveVipLevel >= 1 && (
+                        <VipBadge level={effectiveVipLevel} size="sm" />
                       )}
                       {isCelebrity && (
                         <span className="inline-flex items-center gap-1 h-[22px] px-2 rounded-md bg-gradient-to-r from-[#FDE68A] via-[#F59E0B] to-[#D97706] text-[#3B1E02] text-[10.5px] font-extrabold shadow-xs">
@@ -606,8 +626,10 @@ export function RoomMemberProfileModal({
                       {inFamily && (
                         <FamilyTagBadge
                           tag={resolvedProfile?.familyTag || 'FAMILY'}
+                          level={resolvedProfile?.familyLevel ?? matchedFamily?.level}
+                          weeklyTag={resolvedProfile?.familyWeeklyTag || matchedFamily?.weeklyTierTag}
                           size="sm"
-                          glow={false}
+                          glow
                         />
                       )}
                     </div>
@@ -626,11 +648,6 @@ export function RoomMemberProfileModal({
                           <Copy className="w-3.5 h-3.5 text-[#A0A4B8]" />
                         )}
                       </button>
-                      {isOwner && (
-                        <span className="px-2 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#B45309]">
-                          Owner
-                        </span>
-                      )}
                       {activeLiveRoom ? (
                         <button
                           type="button"
@@ -980,6 +997,8 @@ export function RoomMemberProfileModal({
                             </span>
                             <FamilyTagBadge
                               tag={resolvedProfile?.familyTag || matchedFamily?.tag || 'FAMILY'}
+                              level={resolvedProfile?.familyLevel ?? matchedFamily?.level}
+                              weeklyTag={resolvedProfile?.familyWeeklyTag || matchedFamily?.weeklyTierTag}
                               size="xs"
                               glow
                             />
@@ -1295,7 +1314,7 @@ export function RoomMemberProfileModal({
                     className="w-14 h-14 rounded-full object-cover shadow-xs shrink-0"
                   />
                   <div className="min-w-0">
-                    <p className="text-[16px] font-extrabold text-[#1E1E2E] truncate">{name}</p>
+                    <p className={`text-[16px] font-extrabold truncate ${getVipNameClass(effectiveVipLevel, 'profile')}`}>{name}</p>
                     <p className="text-xs text-[#8B8FA3] tabular-nums">
                       Total Guards: {guardRanking.length}
                     </p>
@@ -1459,7 +1478,7 @@ export function RoomMemberProfileModal({
           <button
             type="button"
             onClick={handleOpenMainProfile}
-            className="text-[20px] font-extrabold text-[#1E1E2E] hover:text-[#6366F1] transition-colors cursor-pointer max-w-full truncate block mx-auto"
+            className={`text-[20px] font-extrabold hover:opacity-85 transition-opacity cursor-pointer max-w-full truncate block mx-auto ${getVipNameClass(effectiveVipLevel, 'profile')}`}
           >
             {name}
           </button>
@@ -1477,11 +1496,6 @@ export function RoomMemberProfileModal({
                 <Copy className="w-3.5 h-3.5" />
               )}
             </button>
-            {isOwner && (
-              <span className="px-1.5 py-[1px] rounded bg-[#F5B731]/20 border border-[#F5B731]/80 text-[10px] font-extrabold text-[#B45309]">
-                Owner
-              </span>
-            )}
           </div>
 
           {activeLiveRoom && (
@@ -1495,14 +1509,20 @@ export function RoomMemberProfileModal({
 
           <div className="flex items-center justify-center gap-2 flex-wrap pt-0.5">
             <CharmLevelPill charmPoints={charmPoints} size="xs" />
-            {resolvedProfile?.vipActive && (resolvedProfile?.vipLevel || 0) >= 1 && (
-              <VipBadge level={resolvedProfile.vipLevel!} size="sm" />
+            {effectiveVipLevel >= 1 && (
+              <VipBadge level={effectiveVipLevel} size="sm" />
             )}
             <span className="inline-flex items-center h-[22px] px-2 rounded-md bg-gradient-to-r from-[#A855F7] to-[#EC4899] text-white text-[10px] font-extrabold tabular-nums">
               Lv.{Math.max(1, tier.current.level)}
             </span>
             {resolvedProfile?.familyTag && (
-              <FamilyTagBadge tag={resolvedProfile.familyTag} size="xs" glow={false} />
+              <FamilyTagBadge
+                tag={resolvedProfile.familyTag}
+                level={resolvedProfile.familyLevel ?? matchedFamily?.level}
+                weeklyTag={resolvedProfile.familyWeeklyTag || matchedFamily?.weeklyTierTag}
+                size="xs"
+                glow
+              />
             )}
           </div>
         </div>

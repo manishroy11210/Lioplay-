@@ -64,6 +64,7 @@ import {
 } from '../lib/catalog';
 import {
   createRoomMessageId,
+  deleteAllRoomMessages,
   fetchRoomAdmins,
   grantRoomAdmin,
   postRoomMessage,
@@ -136,7 +137,7 @@ import {
   type RoomChestProgress,
   type RoomDailyTaskId,
 } from './RoomTreasureBoxModal';
-import { VipBadge } from './VipBadge';
+import { getVipNameClass, VipBadge } from './VipBadge';
 import { getVipEntryTheme, VipEntryBanner, type VipEntryEvent } from './VipEntryBanner';
 
 interface VoiceRoomViewProps {
@@ -320,22 +321,33 @@ export function VoiceRoomView({
     return {
       tag: social.family.tag,
       level: social.family.level,
-      weeklyTag: getWeeklyActivenessTier(social.family.weeklyActiveness).tag,
+      weeklyTag:
+        social.family.weeklyTierTag ||
+        getWeeklyActivenessTier(social.family.lastWeekActiveness ?? 0).tag,
       vipLevel: safeVip,
     };
   }, [social?.family, vipActive, vipLevel]);
 
   const [vipEntries, setVipEntries] = useState<VipEntryEvent[]>([]);
+  const recentVipEntryAtRef = useRef<Map<string, number>>(new Map());
   const pushVipEntry = useCallback(
     (entry: VipEntryEvent) => {
-      if (!entry || entry.vipLevel < 1) return;
+      if (!entry || entry.vipLevel < 2) return;
+      const safeLvl = Math.max(2, Math.min(12, Math.floor(entry.vipLevel)));
+      const normalized: VipEntryEvent = { ...entry, vipLevel: safeLvl };
+      const dedupeKey = `${normalized.userId}:${safeLvl}`;
+      const now = Date.now();
+      const lastAt = recentVipEntryAtRef.current.get(dedupeKey) || 0;
+      if (now - lastAt < 7000) return;
+      recentVipEntryAtRef.current.set(dedupeKey, now);
+
       setVipEntries((prev) => {
-        if (prev.some((e) => e.id === entry.id)) return prev;
-        return [...prev.slice(-2), entry];
+        if (prev.some((e) => e.id === normalized.id)) return prev;
+        return [...prev.slice(-2), normalized];
       });
-      const durMs = Math.round(getVipEntryTheme(entry.vipLevel).durationSec * 1000) + 150;
+      const durMs = Math.round(getVipEntryTheme(safeLvl).durationSec * 1000) + 250;
       window.setTimeout(() => {
-        setVipEntries((prev) => prev.filter((e) => e.id !== entry.id));
+        setVipEntries((prev) => prev.filter((e) => e.id !== normalized.id));
       }, durMs);
     },
     [],
@@ -728,6 +740,7 @@ export function VoiceRoomView({
     triggerRoomGame,
     broadcastChat,
     broadcastGift,
+    announceVipEntry,
     awardRoomUserTag,
   } = useVoiceRoomSocket({
     roomId: room.roomId,
@@ -774,6 +787,7 @@ export function VoiceRoomView({
       } else if (action === 'lifted') {
         showNotice(`You were lifted to Seat ${seatIndex || 1} by ${byName}.`);
       } else if (action === 'kicked') {
+        void deleteAllRoomMessages(room.roomId);
         setMessages([]);
         onToast?.(`You were kicked from "${currentTitle}" by ${byName}.`);
         onBack();
@@ -792,9 +806,18 @@ export function VoiceRoomView({
 
   useEffect(() => {
     let active = true;
+    let hadCloudMessages = false;
     setMessages([]);
     const unsubMessages = subscribeToRoomMessages(room.roomId, (cloudHistory) => {
-      if (!active || cloudHistory.length === 0) return;
+      if (!active) return;
+      if (cloudHistory.length === 0) {
+        if (hadCloudMessages) {
+          hadCloudMessages = false;
+          setMessages([]);
+        }
+        return;
+      }
+      hadCloudMessages = true;
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
         const incoming = cloudHistory.filter(
@@ -1170,6 +1193,7 @@ export function VoiceRoomView({
 
   const handleExitRoom = useCallback(() => {
     void removeRoomPresence(room.roomId, user.uid);
+    void deleteAllRoomMessages(room.roomId);
     if (isHost) {
       void setRoomOwnerOnline(room.roomId, false);
     }
@@ -1705,6 +1729,60 @@ export function VoiceRoomView({
     vipLevel,
   ]);
 
+  // Announce my VIP entry to all other room users when socket initializes or VIP loads/upgrades after room:join
+  const announcedVipRef = useRef<{ roomId: string; level: number }>({ roomId: '', level: 0 });
+  useEffect(() => {
+    const safeVip = vipActive && vipLevel >= 2 ? Math.max(2, Math.min(12, Math.floor(vipLevel))) : 0;
+    if (!connected || !roomInitReceived) return;
+    if (announcedVipRef.current.roomId !== room.roomId) {
+      announcedVipRef.current = { roomId: room.roomId, level: safeVip };
+      if (safeVip >= 2) {
+        announceVipEntry(safeVip);
+      }
+      return;
+    }
+    if (safeVip >= 2 && safeVip !== announcedVipRef.current.level) {
+      announcedVipRef.current = { roomId: room.roomId, level: safeVip };
+      announceVipEntry(safeVip);
+    }
+  }, [connected, roomInitReceived, room.roomId, vipActive, vipLevel, announceVipEntry]);
+
+  // Fallback for OTHER users joining with VIP (via Firestore presence + live profileMap) if WS vip:entry was missed
+  const seenPresenceUidsRef = useRef<Set<string>>(new Set());
+  const presenceSeededRef = useRef<string>('');
+  useEffect(() => {
+    if (!cloudPresenceLoaded) return;
+    const cutoff = Date.now() - 180_000;
+    const active = cloudPresence.filter((p) => p.uid === user.uid || p.lastActiveAt >= cutoff);
+    if (presenceSeededRef.current !== room.roomId) {
+      presenceSeededRef.current = room.roomId;
+      seenPresenceUidsRef.current = new Set(active.map((p) => p.uid));
+      return;
+    }
+    const nextSeen = new Set<string>();
+    for (const p of active) {
+      nextSeen.add(p.uid);
+      if (p.uid === user.uid) continue;
+      if (seenPresenceUidsRef.current.has(p.uid)) continue;
+      const prof = profileMap.get(p.uid);
+      const effectiveVip = Math.max(
+        p.vipLevel || 0,
+        prof?.vipActive ? prof.vipLevel || 0 : 0,
+      );
+      if (effectiveVip >= 2) {
+        pushVipEntry({
+          id: `vip_pres_${p.uid}_${Date.now()}`,
+          userId: p.uid,
+          displayName: p.displayName || prof?.displayName || 'VIP Member',
+          photoURL: p.photoURL || prof?.photoURL,
+          vipLevel: Math.min(12, Math.floor(effectiveVip)),
+          timestamp: Date.now(),
+        });
+      }
+    }
+    seenPresenceUidsRef.current = nextSeen;
+  }, [cloudPresence, cloudPresenceLoaded, room.roomId, user.uid, profileMap, pushVipEntry]);
+
   // Clean up my presence doc when leaving or closing tab
   useEffect(() => {
     const onBeforeUnload = () => {
@@ -1951,6 +2029,18 @@ export function VoiceRoomView({
   const selectedSeatLocked =
     selectedSeatIndex !== null ? roomState.lockedSeats.includes(selectedSeatIndex) : false;
 
+  const getUserVipLevel = (uid?: string | null): number => {
+    if (!uid) return 0;
+    if (uid === user.uid) return vipActive && vipLevel >= 1 ? Math.min(12, Math.floor(vipLevel)) : 0;
+    const cp = cloudPresence.find((item) => item.uid === uid);
+    if (cp?.vipLevel && cp.vipLevel >= 1) return Math.min(12, Math.floor(cp.vipLevel));
+    const prof = profileMap.get(uid);
+    if (prof?.vipActive && prof.vipLevel && prof.vipLevel >= 1) return Math.min(12, Math.floor(prof.vipLevel));
+    const pt = roomState.participants.find((item) => item.userId === uid);
+    if (pt?.vipLevel && pt.vipLevel >= 1) return Math.min(12, Math.floor(pt.vipLevel));
+    return 0;
+  };
+
   const renderHostSeat = (compact = false) => (
     <div className="flex flex-col items-center justify-center shrink-0">
       {isHost && ownerSeatExited && !hostSeat ? (
@@ -2071,17 +2161,13 @@ export function VoiceRoomView({
               </div>
               <div className="flex items-center justify-center gap-1 max-w-[116px]">
                 <p
-                  className={`text-[10px] font-bold truncate transition-colors ${
-                    isHostSpeaking ? 'text-[#FDE68A]' : 'text-[#F5B731]'
-                  }`}
+                  className={`text-[10px] font-bold truncate transition-colors ${getVipNameClass(
+                    getUserVipLevel(hostSeat?.userId || room.hostUid),
+                    'room',
+                  )}`}
                 >
                   {hostSeat?.displayName || ownerPresence?.displayName || room.hostName || 'Owner Seat'}
                 </p>
-                {(hostSeat ? isOwnerBadgeUser(hostSeat.userId) : ownerIsOnlineHere) && (
-                  <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
-                    Owner
-                  </span>
-                )}
                 {hostSeat && roomState.userTags?.[hostSeat.userId] && (
                   <RelationshipTagPill
                     tagId={roomState.userTags[hostSeat.userId].tagId}
@@ -2204,16 +2290,11 @@ export function VoiceRoomView({
           {(seat || isLocked) && (
             <p
               className={`text-[10px] font-semibold truncate text-center leading-tight transition-colors ${
-                isSeatSpeaking ? 'text-[#FDE68A]' : 'text-[#F7F5F0]'
+                seat ? getVipNameClass(getUserVipLevel(seat.userId), 'room') : 'text-white'
               }`}
             >
               {seat ? seat.displayName : 'Locked'}
             </p>
-          )}
-          {seat && isOwnerBadgeUser(seat.userId) && (
-            <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[7px] font-extrabold text-[#FFE6A3] shrink-0">
-              Owner
-            </span>
           )}
           {seat && roomState.userTags?.[seat.userId] && (
             <RelationshipTagPill
@@ -2311,6 +2392,8 @@ export function VoiceRoomView({
                 {(g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag) && (
                   <FamilyTagBadge
                     tag={g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag}
+                    level={g.senderFamilyLevel ?? profileMap.get(g.senderUid)?.familyLevel}
+                    weeklyTag={g.senderWeeklyTag || profileMap.get(g.senderUid)?.familyWeeklyTag}
                     size="xs"
                   />
                 )}
@@ -3095,16 +3178,11 @@ export function VoiceRoomView({
                         {(ownerSideSeat || ownerSideSeatLocked) && (
                           <p
                             className={`text-[10px] font-semibold truncate transition-colors ${
-                              isOwnerSideSpeaking ? 'text-[#FDE68A]' : 'text-[#FFE6A3]'
+                              ownerSideSeat ? getVipNameClass(getUserVipLevel(ownerSideSeat.userId), 'room') : 'text-white'
                             }`}
                           >
                             {ownerSideSeat ? ownerSideSeat.displayName : 'Locked'}
                           </p>
-                        )}
-                        {ownerSideSeat && isOwnerBadgeUser(ownerSideSeat.userId) && (
-                          <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
-                            Owner
-                          </span>
                         )}
                         {ownerSideSeat && roomState.userTags?.[ownerSideSeat.userId] && (
                           <RelationshipTagPill
@@ -3243,9 +3321,12 @@ export function VoiceRoomView({
         )}
       </section>
 
-      {/* LIVE VIP ROOM ENTRY SWEEP BANNER (Exact Screenrecording_20261221_180310 Position) */}
+      {/* LIVE VIP ROOM ENTRY BANNER (Exact Sweeping Comet Template — Color by Tier) */}
       {vipEntries.length > 0 && (
-        <div className="pointer-events-none fixed inset-x-0 z-40 flex flex-col items-center gap-1.5 px-3 py-3 overflow-x-hidden overflow-y-visible" style={{ top: 'calc(54% - 48px)' }}>
+        <div
+          className="pointer-events-none fixed inset-x-0 z-[60] flex flex-col items-center gap-2 px-1 py-2 overflow-x-hidden overflow-y-visible"
+          style={{ top: 'calc(50% - 54px)' }}
+        >
           {vipEntries.map((entry) => (
             <VipEntryBanner key={entry.id} entry={entry} mode="live" />
           ))}
@@ -3271,6 +3352,8 @@ export function VoiceRoomView({
             {messages.map((m) => {
               const senderProf = profileMap.get(m.senderUid);
               const familyTag = m.senderFamilyTag || senderProf?.familyTag;
+              const familyLevel = m.senderFamilyLevel ?? senderProf?.familyLevel;
+              const familyWeeklyTag = m.senderWeeklyTag || senderProf?.familyWeeklyTag;
               const senderVipLevel =
                 m.senderVipLevel ||
                 (m.senderUid === user.uid && vipActive ? vipLevel : undefined) ||
@@ -3320,16 +3403,18 @@ export function VoiceRoomView({
                             m.senderName.charAt(0).toUpperCase()
                           )}
                         </div>
-                        <span className="text-[12.5px] font-extrabold text-[#F8FAFC] drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
+                        <span className={`text-[12.5px] font-extrabold ${senderVipLevel >= 1 ? '' : 'drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]'} ${getVipNameClass(senderVipLevel, 'room')}`}>
                           {m.senderName}
                         </span>
                       </button>
                       {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
-                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
-                      {isOwnerBadgeUser(m.senderUid) && (
-                        <span className="px-1.5 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8.5px] font-extrabold text-[#FFE6A3]">
-                          Owner
-                        </span>
+                      {familyTag && (
+                        <FamilyTagBadge
+                          tag={familyTag}
+                          level={familyLevel}
+                          weeklyTag={familyWeeklyTag}
+                          size="xs"
+                        />
                       )}
                     </div>
 
@@ -3399,23 +3484,17 @@ export function VoiceRoomView({
                             photoURL: senderProf?.photoURL,
                           })
                         }
-                        className={`font-bold shrink-0 cursor-pointer hover:underline ${
-                          senderVipLevel >= 11
-                            ? 'text-[#FEF08A]'
-                            : senderVipLevel >= 7
-                              ? 'text-[#FDBA74]'
-                              : senderVipLevel >= 1
-                                ? 'text-[#A5F3FC]'
-                                : 'text-[#93C5FD]'
-                        }`}
+                        className={`font-bold shrink-0 cursor-pointer hover:underline ${getVipNameClass(senderVipLevel, 'room')}`}
                       >
                         {m.senderName}
                       </button>
-                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
-                      {isOwnerBadgeUser(m.senderUid) && (
-                        <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3] shrink-0">
-                          Owner
-                        </span>
+                      {familyTag && (
+                        <FamilyTagBadge
+                          tag={familyTag}
+                          level={familyLevel}
+                          weeklyTag={familyWeeklyTag}
+                          size="xs"
+                        />
                       )}
                       <span className="break-words">{senderVipLevel >= 1 && m.text.startsWith('VIP') ? ` ${m.text}` : `: ${m.text}`}</span>
                     </>
@@ -3431,25 +3510,19 @@ export function VoiceRoomView({
                           })
                         }
                         className={`font-bold cursor-pointer hover:underline ${
-                          m.kind === 'gift'
-                            ? 'text-[#FB7185]'
-                            : senderVipLevel >= 11
-                              ? 'text-[#FEF08A]'
-                              : senderVipLevel >= 6
-                                ? 'text-[#FBBF24]'
-                                : senderVipLevel >= 1
-                                  ? 'text-[#FB7185]'
-                                  : 'text-[#F5B731]'
+                          m.kind === 'gift' ? 'text-[#FB7185]' : getVipNameClass(senderVipLevel, 'room')
                         }`}
                       >
                         {m.senderName}
                       </button>
                       {senderVipLevel >= 1 && <VipBadge level={senderVipLevel} size="xs" glow />}
-                      {familyTag && <FamilyTagBadge tag={familyTag} size="xs" />}
-                      {isOwnerBadgeUser(m.senderUid) && (
-                        <span className="px-1 py-[1px] rounded bg-[#F5B731]/25 border border-[#F5B731]/75 text-[8px] font-extrabold text-[#FFE6A3]">
-                          Owner
-                        </span>
+                      {familyTag && (
+                        <FamilyTagBadge
+                          tag={familyTag}
+                          level={familyLevel}
+                          weeklyTag={familyWeeklyTag}
+                          size="xs"
+                        />
                       )}
                       <span className="break-words">: {m.text}</span>
                     </span>
@@ -4795,7 +4868,9 @@ export function VoiceRoomView({
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <p className="font-display text-sm font-bold text-[#F7F5F0] truncate">
+                    <p className={`font-display text-sm font-bold truncate ${
+                      selectedSeatOccupant ? getVipNameClass(getUserVipLevel(selectedSeatOccupant.userId), 'room') : 'text-white'
+                    }`}>
                       {selectedSeatOccupant
                         ? selectedSeatOccupant.displayName
                         : selectedSeatLocked
@@ -6081,21 +6156,21 @@ export function VoiceRoomView({
                               person.displayName.charAt(0).toUpperCase()
                             )}
                           </div>
-                          <span className="text-xs font-semibold text-[#18181B] truncate">
+                          <span className={`text-xs font-semibold truncate ${getVipNameClass(getUserVipLevel(person.uid), 'profile')}`}>
                             {person.displayName}
                           </span>
                         </div>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
-                            person.role === 'Owner'
-                              ? 'bg-[#FEF3C7] text-[#B45309]'
-                              : person.role === 'Admin'
+                        {person.role !== 'Owner' && (
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                              person.role === 'Admin'
                                 ? 'bg-[#E0F2FE] text-[#0284C7]'
                                 : 'bg-white text-[#71717A]'
-                          }`}
-                        >
-                          {person.role}
-                        </span>
+                            }`}
+                          >
+                            {person.role}
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -6390,7 +6465,13 @@ export function VoiceRoomView({
       )}
       {profileTarget && (
         <RoomMemberProfileModal
-          target={profileTarget}
+          target={{
+            ...profileTarget,
+            vipLevel:
+              profileTarget.vipLevel ??
+              (profileTarget.uid === user.uid && vipActive ? vipLevel : undefined) ??
+              roomState.participants.find((p) => p.userId === profileTarget.uid)?.vipLevel,
+          }}
           currentUser={user}
           room={room}
           rooms={allRooms}

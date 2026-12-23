@@ -230,8 +230,33 @@ function parsePublicProfileDoc(id: string, data: Record<string, unknown>): Publi
     familyLevel: typeof data.familyLevel === 'number' ? data.familyLevel : undefined,
     familyWeeklyTag:
       typeof data.familyWeeklyTag === 'string' && data.familyWeeklyTag ? data.familyWeeklyTag : undefined,
-    vipActive: Boolean(data.vipActive),
-    vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+    vipActive:
+      data.vipActive === true ||
+      data.vipActive === 'true' ||
+      (data.vipActive === undefined &&
+        Number.isFinite(Number(data.vipLevel)) &&
+        Number(data.vipLevel) >= 1),
+    vipLevel: (() => {
+      const parsed = Number(data.vipLevel);
+      return Number.isFinite(parsed) && parsed >= 0
+        ? Math.min(12, Math.floor(parsed))
+        : undefined;
+    })(),
+    vipExpiresAt: (() => {
+      const raw = data.vipExpiresAt;
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+      if (typeof raw === 'string') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > 0) return n;
+        const t = Date.parse(raw);
+        if (Number.isFinite(t) && t > 0) return t;
+      }
+      if (raw && typeof raw === 'object' && 'toMillis' in raw && typeof (raw as { toMillis?: unknown }).toMillis === 'function') {
+        const ms = (raw as { toMillis: () => number }).toMillis();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      return null;
+    })(),
     vipGrowth: typeof data.vipGrowth === 'number' ? Math.max(0, data.vipGrowth) : 0,
     vipGrowthDateKey: typeof data.vipGrowthDateKey === 'string' ? data.vipGrowthDateKey : undefined,
     dailyVipGrowth: typeof data.dailyVipGrowth === 'number' ? Math.max(0, data.dailyVipGrowth) : 0,

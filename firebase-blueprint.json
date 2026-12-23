@@ -10,6 +10,19 @@
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "addedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "addedByEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "permissions": {
+          "type": "object",
+          "properties": {
+            "manageCoins": { "type": "boolean" },
+            "manageRank": { "type": "boolean" },
+            "manageVip": { "type": "boolean" },
+            "manageBan": { "type": "boolean" },
+            "manageRooms": { "type": "boolean" },
+            "manageFamilies": { "type": "boolean" },
+            "manageSystem": { "type": "boolean" },
+            "viewGifts": { "type": "boolean" }
+          }
+        },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "addedByUid", "createdAt"]
@@ -283,6 +296,7 @@
         "configId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "forceReloadNonce": { "type": "number" },
         "announcement": { "type": "string", "maxLength": 500 },
+        "topUpEnabled": { "type": "boolean" },
         "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

@@ -1,12 +1,21 @@
 /**
- * Shared UTC date/week keys and multiplayer helper utilities so every player
- * across devices sees consistent Today / Yesterday rankings, Weekly Family
- * Activeness resets, weekly tier tags/charm bonuses, and room gift cards.
+ * Shared IST (UTC+5:30) date/week keys and multiplayer helper utilities so every player
+ * sees consistent Today / Yesterday resets at 12:00 AM midnight (Raat ke 12 baje),
+ * Monday weekly Family Activeness resets, and next-week Family Activity tag rollovers.
  */
 
+const APP_TZ_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+function getAppShiftedDate(date = new Date(), offsetDays = 0): Date {
+  const shifted = new Date(date.getTime() + APP_TZ_OFFSET_MS);
+  if (offsetDays !== 0) {
+    shifted.setUTCDate(shifted.getUTCDate() + offsetDays);
+  }
+  return shifted;
+}
+
 export function getUtcDateKey(offsetDays = 0): string {
-  const now = new Date();
-  now.setUTCDate(now.getUTCDate() + offsetDays);
+  const now = getAppShiftedDate(new Date(), offsetDays);
   const y = now.getUTCFullYear();
   const m = String(now.getUTCMonth() + 1).padStart(2, '0');
   const d = String(now.getUTCDate()).padStart(2, '0');
@@ -21,9 +30,10 @@ export function getYesterdayDateKey(): string {
   return getUtcDateKey(-1);
 }
 
-/** ISO week key (Monday–Sunday) e.g. "2026-W52" */
+/** ISO week key (Monday–Sunday, IST 12:00 AM rollover) e.g. "2026-W52" */
 export function getCurrentWeekKey(date = new Date()): string {
-  const target = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const shifted = getAppShiftedDate(date, 0);
+  const target = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()));
   const dayNr = (target.getUTCDay() + 6) % 7;
   target.setUTCDate(target.getUTCDate() - dayNr + 3);
   const firstThursday = target.valueOf();
@@ -35,10 +45,13 @@ export function getCurrentWeekKey(date = new Date()): string {
   return `${target.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
+export function getPreviousWeekKey(date = new Date()): string {
+  return getCurrentWeekKey(new Date(date.getTime() - 7 * 86400000));
+}
+
 export function formatShortDayMonth(dateKeyOrOffset: string | number): string {
   if (typeof dateKeyOrOffset === 'number') {
-    const dt = new Date();
-    dt.setUTCDate(dt.getUTCDate() + dateKeyOrOffset);
+    const dt = getAppShiftedDate(new Date(), dateKeyOrOffset);
     return `${dt.getUTCDate()}/${dt.getUTCMonth() + 1}`;
   }
   const parts = dateKeyOrOffset.split('-');
@@ -143,6 +156,7 @@ export interface WeeklyTierInfo {
   id: 'starter' | 'active' | 'elite' | 'royal' | 'mythic';
   label: string;
   tag: string;
+  badgeTier: 'brown' | 'blue' | 'red' | 'gold' | 'mythic';
   bonusCharm: number;
   minActiveness: number;
   bgClass: string;
@@ -154,45 +168,50 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     id: 'mythic',
     label: 'Mythic Fam',
     tag: 'MYTHIC',
+    badgeTier: 'mythic',
     bonusCharm: 2500,
     minActiveness: 120000,
-    bgClass: 'from-[#F59E0B] via-[#EC4899] to-[#7C3AED]',
+    bgClass: 'from-[#6D28D9] via-[#85458A] to-[#B57C46]',
     textClass: 'text-white',
   },
   {
     id: 'royal',
-    label: 'Royal Fam',
-    tag: 'ROYAL',
+    label: 'Golden Fam',
+    tag: 'GOLD',
+    badgeTier: 'gold',
     bonusCharm: 1200,
     minActiveness: 60000,
-    bgClass: 'from-[#FDE047] via-[#F59E0B] to-[#D97706]',
-    textClass: 'text-[#3B1E02]',
+    bgClass: 'from-[#4E3510] via-[#7B531C] to-[#B6873F]',
+    textClass: 'text-white',
   },
   {
     id: 'elite',
     label: 'Elite Fam',
     tag: 'ELITE',
+    badgeTier: 'red',
     bonusCharm: 600,
     minActiveness: 24000,
-    bgClass: 'from-[#38BDF8] to-[#2563EB]',
+    bgClass: 'from-[#DC2626] to-[#EF4444]',
     textClass: 'text-white',
   },
   {
     id: 'active',
     label: 'Active Fam',
     tag: 'ACTIVE',
+    badgeTier: 'blue',
     bonusCharm: 250,
     minActiveness: 8000,
-    bgClass: 'from-[#34D399] to-[#059669]',
+    bgClass: 'from-[#3898EC] to-[#256DD8]',
     textClass: 'text-white',
   },
   {
     id: 'starter',
     label: 'Rising Fam',
     tag: 'RISING',
+    badgeTier: 'brown',
     bonusCharm: 0,
     minActiveness: 0,
-    bgClass: 'from-[#94A3B8] to-[#64748B]',
+    bgClass: 'from-[#944D30] to-[#73351C]',
     textClass: 'text-white',
   },
 ];

@@ -20,7 +20,8 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isSuperAdmin() || (isSignedIn() && request.auth.uid == 'QKmvnOAcNOXxuLs2SZO18spPDq23');
+      return isSuperAdmin()
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function isOwner(uid) {
@@ -55,14 +56,31 @@ service cloud.firestore {
       return !(field in data) || data[field] == null || data[field] is bool;
     }
 
+    function isValidAdminPermissions(perms) {
+      return perms is map
+        && perms.keys().hasOnly([
+          'manageCoins', 'manageRank', 'manageVip', 'manageBan',
+          'manageRooms', 'manageFamilies', 'manageSystem', 'viewGifts'
+        ])
+        && isOptionalBool(perms, 'manageCoins')
+        && isOptionalBool(perms, 'manageRank')
+        && isOptionalBool(perms, 'manageVip')
+        && isOptionalBool(perms, 'manageBan')
+        && isOptionalBool(perms, 'manageRooms')
+        && isOptionalBool(perms, 'manageFamilies')
+        && isOptionalBool(perms, 'manageSystem')
+        && isOptionalBool(perms, 'viewGifts');
+    }
+
     function isValidAdminDoc(data, adminUid) {
       return data.keys().hasAll(['uid', 'displayName', 'addedByUid', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'addedByUid', 'addedByEmail', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'addedByUid', 'addedByEmail', 'permissions', 'createdAt'])
         && data.uid is string && data.uid == adminUid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
         && isOptionalString(data, 'email', 160)
         && data.addedByUid is string && data.addedByUid == request.auth.uid && isValidId(data.addedByUid)
         && isOptionalString(data, 'addedByEmail', 160)
+        && (!('permissions' in data) || isValidAdminPermissions(data.permissions))
         && data.createdAt is timestamp;
     }
 
@@ -427,7 +445,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'familyId', 'name', 'tag', 'motto', 'leaderUid', 'leaderName',
-          'level', 'activeness', 'weeklyActiveness', 'weekKey', 'weeklyTierTag', 'memberCount',
+          'level', 'activeness', 'weeklyActiveness', 'lastWeekActiveness', 'weekKey', 'weeklyTierTag', 'memberCount',
           'growthPoints', 'treasuryCoins', 'familyCoins', 'barrier',
           'crestColorFrom', 'crestColorTo', 'iconUrl', 'weeklyRankOverride', 'updatedAt'
         ])
@@ -440,6 +458,7 @@ service cloud.firestore {
         && data.level is number && data.level >= 1 && data.level <= 12
         && data.activeness is number && data.activeness >= 0 && data.activeness <= 1000000000
         && data.weeklyActiveness is number && data.weeklyActiveness >= 0 && data.weeklyActiveness <= 1000000000
+        && (!('lastWeekActiveness' in data) || (data.lastWeekActiveness is number && data.lastWeekActiveness >= 0 && data.lastWeekActiveness <= 1000000000))
         && isOptionalString(data, 'weekKey', 16)
         && isOptionalString(data, 'weeklyTierTag', 16)
         && (!('memberCount' in data) || (data.memberCount is number && data.memberCount >= 0 && data.memberCount <= 500))
@@ -482,10 +501,11 @@ service cloud.firestore {
 
     function isValidAppMeta(data, configId) {
       return data.keys().hasAll(['configId', 'forceReloadNonce', 'updatedAt'])
-        && data.keys().hasOnly(['configId', 'forceReloadNonce', 'announcement', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['configId', 'forceReloadNonce', 'announcement', 'topUpEnabled', 'updatedByUid', 'updatedAt'])
         && data.configId is string && data.configId == configId && isValidRoomId(data.configId)
         && data.forceReloadNonce is number && data.forceReloadNonce >= 0 && data.forceReloadNonce <= 5000000000000
         && isOptionalString(data, 'announcement', 500)
+        && isOptionalBool(data, 'topUpEnabled')
         && isOptionalString(data, 'updatedByUid', 128)
         && data.updatedAt is timestamp;
     }
@@ -515,13 +535,20 @@ service cloud.firestore {
 
     // 0. Assigned Admins (Managed exclusively by Super Admin owner)
     match /admins/{adminUid} {
-      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isSuperAdmin());
+      allow list: if isSuperAdmin()
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
       allow create: if isValidId(adminUid)
         && isSuperAdmin()
         && isValidAdminDoc(incoming(), adminUid)
         && incoming().createdAt == request.time;
-      allow update: if false;
+      allow update: if isValidId(adminUid)
+        && isSuperAdmin()
+        && isValidAdminDoc(incoming(), adminUid)
+        && incoming().uid == existing().uid
+        && incoming().addedByUid == existing().addedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'permissions']);
       allow delete: if isValidId(adminUid) && isSuperAdmin();
     }
 
@@ -557,7 +584,10 @@ service cloud.firestore {
           && isSignedIn()
           && (isOwner(userId) || isAdmin())
           && isValidTransaction(incoming(), userId, txId)
-          && (isAdmin() || incoming().type != 'admin_adjust');
+          && (isAdmin() || incoming().type != 'admin_adjust')
+          && (incoming().type != 'topup'
+            || (exists(/databases/$(database)/documents/systemConfig/appMeta)
+              && get(/databases/$(database)/documents/systemConfig/appMeta).data.topUpEnabled == true));
         allow update, delete: if false;
       }
     }
@@ -633,9 +663,9 @@ service cloud.firestore {
             && incoming().charmTotal <= existing().charmTotal + 10000000
             && incoming().diff(existing()).affectedKeys().hasOnly(['charmTotal', 'updatedAt']))
         );
-      allow delete: if false;
+      allow delete: if isValidRoomId(roomId) && isSignedIn() && isSuperAdmin();
 
-      // Room chat messages & gift logs
+      // Room chat messages & gift logs (cleared on exit or by Super Admin reset)
       match /messages/{messageId} {
         allow get: if isValidRoomId(roomId) && isValidRoomId(messageId)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
@@ -646,7 +676,11 @@ service cloud.firestore {
           && isValidRoomMessage(incoming(), roomId, messageId)
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId));
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidRoomId(roomId)
+          && isValidRoomId(messageId)
+          && isSignedIn()
+          && (isAdmin() || exists(/databases/$(database)/documents/rooms/$(roomId)));
       }
 
       // Room-level admins assigned by the room owner
@@ -664,7 +698,7 @@ service cloud.firestore {
         allow delete: if isValidRoomId(roomId)
           && isValidId(adminUid)
           && isSignedIn()
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+          && (isSuperAdmin() || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid);
       }
 
       // Real-time room presence (owner & members synced across all servers/devices)
@@ -676,7 +710,7 @@ service cloud.firestore {
           && isOwner(userId)
           && isValidRoomPresence(incoming(), roomId, userId)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
-        allow delete: if isValidRoomId(roomId) && isValidId(userId) && isOwner(userId);
+        allow delete: if isValidRoomId(roomId) && isValidId(userId) && (isOwner(userId) || isSuperAdmin());
       }
     }
 
@@ -720,7 +754,7 @@ service cloud.firestore {
         && incoming().claimedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['rewardClaimed', 'claimedAt'])
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastLuckyGiftId == giftId;
-      allow delete: if false;
+      allow delete: if isValidRoomId(giftId) && isSignedIn() && isSuperAdmin();
     }
 
     // 5. Member Help & Support Tickets
@@ -812,7 +846,7 @@ service cloud.firestore {
               && incoming().treasuryCoins <= existing().treasuryCoins
               && incoming().treasuryCoins >= existing().treasuryCoins - 500)
           || (incoming().diff(existing()).affectedKeys().hasOnly([
-                'memberCount', 'activeness', 'weeklyActiveness', 'weekKey', 'weeklyTierTag',
+                'memberCount', 'activeness', 'weeklyActiveness', 'lastWeekActiveness', 'weekKey', 'weeklyTierTag',
                 'growthPoints', 'treasuryCoins', 'updatedAt'
               ])
               && (!('memberCount' in incoming()) || incoming().memberCount <= 500)
@@ -860,18 +894,20 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. System Live Sync & App Update Config (Managed by Admins)
+    // 8. System Live Sync & App Update Config (Managed by Admins; Top-Up toggle by Super Admin only)
     match /systemConfig/{configId} {
       allow get: if isValidRoomId(configId);
       allow list: if false;
       allow create: if isValidRoomId(configId)
         && isSignedIn()
         && isAdmin()
+        && (isSuperAdmin() || !('topUpEnabled' in incoming()))
         && isValidAppMeta(incoming(), configId)
         && incoming().updatedAt == request.time;
       allow update: if isValidRoomId(configId)
         && isSignedIn()
         && isAdmin()
+        && (isSuperAdmin() || !incoming().diff(existing()).affectedKeys().hasAny(['topUpEnabled']))
         && isValidAppMeta(incoming(), configId)
         && (!('configId' in existing()) || incoming().configId == existing().configId)
         && incoming().updatedAt == request.time;

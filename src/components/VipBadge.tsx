@@ -430,3 +430,29 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
     </span>
   );
 }
+
+/**
+ * Returns the exact VIP name color/shimmer/glow class for a user's VIP level.
+ * - Without VIP (0): black on light profiles, white in rooms / dark surfaces
+ * - VIP 1–5: red (profile) / shining red (room & dark)
+ * - VIP 6–8: shining golden (both profile & room)
+ * - VIP 9–12: animated red & gold glowing texture (both profile & room)
+ */
+export function getVipNameClass(
+  vipLevel: number | undefined | null,
+  surface: 'room' | 'profile' | 'dark-profile' = 'room',
+): string {
+  const lvl = Number.isFinite(Number(vipLevel)) ? Math.floor(Number(vipLevel)) : 0;
+  const isLightProfile = surface === 'profile';
+
+  if (lvl >= 9) {
+    return isLightProfile ? 'vip-name-redgold-profile' : 'vip-name-redgold-room';
+  }
+  if (lvl >= 6) {
+    return isLightProfile ? 'vip-name-gold-profile' : 'vip-name-gold-room';
+  }
+  if (lvl >= 1) {
+    return isLightProfile ? 'vip-name-red-profile' : 'vip-name-red-room';
+  }
+  return isLightProfile ? 'text-black' : 'text-white';
+}
