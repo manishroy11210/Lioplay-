@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, type CSSProperties } from 'react';
 
 export type VipBadgeSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
@@ -55,7 +55,7 @@ function getTierStyle(level: number): TierStyle {
       textTo: '#FEF08A',
       textStroke: '#7C2D12',
       sparkle: '#A5F3FC',
-      shadowRgba: 'rgba(245, 158, 11, 0.36)',
+      shadowRgba: 'rgba(245, 158, 11, 0.56)',
       hasCrown: true,
       wingComplexity: 6,
     };
@@ -77,7 +77,7 @@ function getTierStyle(level: number): TierStyle {
       textTo: '#FFE4E6',
       textStroke: '#881337',
       sparkle: '#FEF08A',
-      shadowRgba: 'rgba(244, 63, 94, 0.32)',
+      shadowRgba: 'rgba(244, 63, 94, 0.52)',
       hasCrown: false,
       wingComplexity: 5,
     };
@@ -99,7 +99,7 @@ function getTierStyle(level: number): TierStyle {
       textTo: '#FAE8FF',
       textStroke: '#581C87',
       sparkle: '#67E8F9',
-      shadowRgba: 'rgba(192, 132, 252, 0.3)',
+      shadowRgba: 'rgba(192, 132, 252, 0.5)',
       hasCrown: false,
       wingComplexity: 4,
     };
@@ -121,7 +121,7 @@ function getTierStyle(level: number): TierStyle {
       textTo: '#FEF9C3',
       textStroke: '#92400E',
       sparkle: '#FDE047',
-      shadowRgba: 'rgba(250, 204, 21, 0.3)',
+      shadowRgba: 'rgba(250, 204, 21, 0.5)',
       hasCrown: false,
       wingComplexity: 3,
     };
@@ -143,7 +143,7 @@ function getTierStyle(level: number): TierStyle {
       textTo: '#E0F2FE',
       textStroke: '#075985',
       sparkle: '#A5F3FC',
-      shadowRgba: 'rgba(56, 189, 248, 0.28)',
+      shadowRgba: 'rgba(56, 189, 248, 0.48)',
       hasCrown: false,
       wingComplexity: 2,
     };
@@ -164,13 +164,13 @@ function getTierStyle(level: number): TierStyle {
     textTo: '#E0F2FE',
     textStroke: '#065F46',
     sparkle: '#A7F3D0',
-    shadowRgba: 'rgba(52, 211, 153, 0.26)',
+    shadowRgba: 'rgba(52, 211, 153, 0.45)',
     hasCrown: false,
     wingComplexity: 1,
   };
 }
 
-export function VipBadge({ level, size = 'sm', glow = false, className = '' }: VipBadgeProps) {
+export function VipBadge({ level, size = 'sm', glow = true, className = '' }: VipBadgeProps) {
   const rawId = useId();
   const uid = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
   const safeLvl = Math.max(1, Math.min(12, Math.floor(level)));
@@ -179,17 +179,21 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
 
   const label = `V${safeLvl}`;
   const isTwoDigit = safeLvl >= 10;
+  const badgeStyle: CSSProperties & { '--vip-glow-color'?: string } = {
+    width: dim.w,
+    height: dim.h,
+    '--vip-glow-color': st.shadowRgba,
+    filter: glow
+      ? undefined
+      : `drop-shadow(0 1px 2px ${st.shadowRgba}) drop-shadow(0 1px 1px rgba(0,0,0,0.2))`,
+  };
 
   return (
     <span
-      className={`inline-flex items-center justify-center shrink-0 select-none leading-none align-middle ${className}`}
-      style={{
-        width: dim.w,
-        height: dim.h,
-        filter: glow
-          ? `drop-shadow(0 1px 3px ${st.shadowRgba}) drop-shadow(0 1px 1px rgba(0,0,0,0.22))`
-          : 'drop-shadow(0 1px 1px rgba(0,0,0,0.2))',
-      }}
+      className={`inline-flex items-center justify-center shrink-0 select-none leading-none align-middle ${
+        glow ? 'animate-vip-badge-glow' : ''
+      } ${className}`}
+      style={badgeStyle}
       aria-label={`VIP ${safeLvl}`}
       title={`VIP ${safeLvl}`}
     >
@@ -204,30 +208,43 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
         <defs>
           {/* Chubby 3D metallic outer bevel */}
           <linearGradient id={`${uid}_rim`} x1="16" y1="6" x2="52" y2="44" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor={st.rimLight} />
-            <stop offset="48%" stopColor={st.rimMid} />
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="22%" stopColor={st.rimLight} />
+            <stop offset="56%" stopColor={st.rimMid} />
             <stop offset="100%" stopColor={st.rimDark} />
           </linearGradient>
-          {/* Puffy radial dome core for 3D inflated look */}
-          <radialGradient id={`${uid}_core`} cx="50%" cy="35%" r="60%">
-            <stop offset="0%" stopColor={st.coreTop} />
-            <stop offset="55%" stopColor={st.coreMid} />
+          {/* Puffy radial dome core for 3D inflated jewel look */}
+          <radialGradient id={`${uid}_core`} cx="48%" cy="32%" r="62%">
+            <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
+            <stop offset="18%" stopColor={st.coreTop} />
+            <stop offset="58%" stopColor={st.coreMid} />
             <stop offset="100%" stopColor={st.coreBot} />
           </radialGradient>
           <linearGradient id={`${uid}_wingL`} x1="2" y1="10" x2="26" y2="34" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor={st.wingLight} />
-            <stop offset="55%" stopColor={st.wingMid} />
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="28%" stopColor={st.wingLight} />
+            <stop offset="62%" stopColor={st.wingMid} />
             <stop offset="100%" stopColor={st.wingDark} />
           </linearGradient>
           <linearGradient id={`${uid}_wingR`} x1="66" y1="10" x2="42" y2="34" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor={st.wingLight} />
-            <stop offset="55%" stopColor={st.wingMid} />
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="28%" stopColor={st.wingLight} />
+            <stop offset="62%" stopColor={st.wingMid} />
             <stop offset="100%" stopColor={st.wingDark} />
           </linearGradient>
           <linearGradient id={`${uid}_txt`} x1="34" y1="16" x2="34" y2="36" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor={st.textFrom} />
             <stop offset="100%" stopColor={st.textTo} />
           </linearGradient>
+          <linearGradient id={`${uid}_sheen`} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0" />
+            <stop offset="44%" stopColor="#FFFFFF" stopOpacity="0.72" />
+            <stop offset="56%" stopColor="#FFFFFF" stopOpacity="0.72" />
+            <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+          </linearGradient>
+          <clipPath id={`${uid}_shieldClip`}>
+            <path d="M34 6.5 Q45 8.5 52.5 14 Q54 23 52 31.5 Q44 39.5 34 43.5 Q24 39.5 16 31.5 Q14 23 15.5 14 Q23 8.5 34 6.5 Z" />
+          </clipPath>
         </defs>
 
         {/* Plump Rounded Feathered Wings by Tier */}
@@ -323,8 +340,8 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
               strokeWidth="1.15"
               strokeLinejoin="round"
             />
-            <path d="M16 19 Q8 14 9 20 Q12 22 15 22 Z" fill="#FEF08A" opacity="0.88" />
-            <path d="M52 19 Q60 14 59 20 Q56 22 53 22 Z" fill="#FEF08A" opacity="0.88" />
+            <path d="M16 19 Q8 14 9 20 Q12 22 15 22 Z" fill="#FEF08A" opacity="0.92" />
+            <path d="M52 19 Q60 14 59 20 Q56 22 53 22 Z" fill="#FEF08A" opacity="0.92" />
           </>
         )}
 
@@ -344,8 +361,8 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
               strokeWidth="1.2"
               strokeLinejoin="round"
             />
-            <path d="M18 18 Q7 11 8 18 Q12 23 16 24 Z" fill="#FEF08A" opacity="0.9" />
-            <path d="M50 18 Q61 11 60 18 Q56 23 52 24 Z" fill="#FEF08A" opacity="0.9" />
+            <path d="M18 18 Q7 11 8 18 Q12 23 16 24 Z" fill="#FEF08A" opacity="0.94" />
+            <path d="M50 18 Q61 11 60 18 Q56 23 52 24 Z" fill="#FEF08A" opacity="0.94" />
           </>
         )}
 
@@ -359,9 +376,9 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
               strokeWidth="1.2"
               strokeLinejoin="round"
             />
-            <circle cx="34" cy="2.6" r="1.8" fill="#FFFFFF" />
-            <circle cx="25.5" cy="4.8" r="1.2" fill="#FEF9C3" />
-            <circle cx="42.5" cy="4.8" r="1.2" fill="#FEF9C3" />
+            <circle cx="34" cy="2.6" r="1.9" fill="#FFFFFF" />
+            <circle cx="25.5" cy="4.8" r="1.3" fill="#FEF9C3" />
+            <circle cx="42.5" cy="4.8" r="1.3" fill="#FEF9C3" />
           </g>
         ) : safeLvl >= 7 ? (
           <path
@@ -386,17 +403,39 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
         <path
           d="M34 10.5 Q43 12 48.5 16.5 Q50 23.5 48.2 29.8 Q41.5 36.2 34 39.2 Q26.5 36.2 19.8 29.8 Q18 23.5 19.5 16.5 Q25 12 34 10.5 Z"
           fill={`url(#${uid}_core)`}
-          stroke="rgba(255,255,255,0.65)"
-          strokeWidth="1"
+          stroke="rgba(255,255,255,0.82)"
+          strokeWidth="1.05"
           strokeLinejoin="round"
         />
 
         {/* Chubby Top 3D Pillow Gloss Highlight */}
         <path
-          d="M22.5 16.5 Q34 11.2 45.5 16.5 Q34 22.5 22.5 16.5 Z"
-          fill="rgba(255,255,255,0.42)"
+          d="M21.5 16.5 Q34 10.5 46.5 16.5 Q34 22.8 21.5 16.5 Z"
+          fill="rgba(255,255,255,0.52)"
         />
-        <ellipse cx="26.5" cy="14.2" rx="3.4" ry="1.3" transform="rotate(-18 26.5 14.2)" fill="rgba(255,255,255,0.68)" />
+        <ellipse cx="26.5" cy="14" rx="3.8" ry="1.45" transform="rotate(-18 26.5 14)" fill="rgba(255,255,255,0.82)" />
+
+        {/* Animated Diagonal Metallic Sheen Sweep Clipped to Shield */}
+        <g clipPath={`url(#${uid}_shieldClip)`}>
+          <g className="animate-vip-badge-sheen">
+            <rect
+              x="0"
+              y="-6"
+              width="14"
+              height="62"
+              transform="skewX(-22)"
+              fill={`url(#${uid}_sheen)`}
+            />
+            <rect
+              x="16.5"
+              y="-6"
+              width="4.5"
+              height="62"
+              transform="skewX(-22)"
+              fill="rgba(255,255,255,0.55)"
+            />
+          </g>
+        </g>
 
         {/* Bold Puffy V1..V12 Typography */}
         <text
@@ -417,14 +456,26 @@ export function VipBadge({ level, size = 'sm', glow = false, className = '' }: V
         </text>
 
         {/* Bottom Pearl Gem */}
-        <circle cx="34" cy="40.5" r={safeLvl >= 9 ? 2.3 : 1.7} fill={st.sparkle} stroke={st.textStroke} strokeWidth="0.7" />
+        <circle cx="34" cy="40.5" r={safeLvl >= 9 ? 2.4 : 1.8} fill={st.sparkle} stroke={st.textStroke} strokeWidth="0.7" />
+        <circle cx="33.4" cy="39.9" r="0.7" fill="#FFFFFF" />
 
-        {/* Crisp Sparkles on Tier 3+ */}
-        {safeLvl >= 3 && (
-          <>
-            <path d="M13 10.5 L14.2 7.5 L15.4 10.5 L18.4 11.7 L15.4 12.9 L14.2 15.9 L13 12.9 L10 11.7 Z" fill={st.sparkle} />
-            <path d="M54 29 L54.9 26.6 L55.8 29 L58.2 29.9 L55.8 30.8 L54.9 33.2 L54 30.8 L51.6 29.9 Z" fill={st.sparkle} />
-          </>
+        {/* Twinkling Crisp Star Sparkles across all VIP Badges */}
+        <path
+          d="M13 10.5 L14.2 7.5 L15.4 10.5 L18.4 11.7 L15.4 12.9 L14.2 15.9 L13 12.9 L10 11.7 Z"
+          fill="#FFFFFF"
+          className="animate-vip-badge-sparkle"
+        />
+        <path
+          d="M54 29 L54.9 26.6 L55.8 29 L58.2 29.9 L55.8 30.8 L54.9 33.2 L54 30.8 L51.6 29.9 Z"
+          fill={st.sparkle}
+          className="animate-vip-badge-sparkle-delay"
+        />
+        {safeLvl >= 5 && (
+          <path
+            d="M51.5 11.5 L52.2 9.4 L52.9 11.5 L55 12.2 L52.9 12.9 L52.2 15 L51.5 12.9 L49.4 12.2 Z"
+            fill="#FFFFFF"
+            className="animate-vip-badge-sparkle"
+          />
         )}
       </svg>
     </span>

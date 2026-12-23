@@ -171,7 +171,7 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     badgeTier: 'mythic',
     bonusCharm: 2500,
     minActiveness: 120000,
-    bgClass: 'from-[#6D28D9] via-[#85458A] to-[#B57C46]',
+    bgClass: 'from-[#7C3AED] via-[#6226C5] to-[#441796]',
     textClass: 'text-white',
   },
   {
@@ -181,7 +181,7 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     badgeTier: 'gold',
     bonusCharm: 1200,
     minActiveness: 60000,
-    bgClass: 'from-[#4E3510] via-[#7B531C] to-[#B6873F]',
+    bgClass: 'from-[#866927] via-[#664E1B] to-[#44330F]',
     textClass: 'text-white',
   },
   {
@@ -191,7 +191,7 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     badgeTier: 'red',
     bonusCharm: 600,
     minActiveness: 24000,
-    bgClass: 'from-[#DC2626] to-[#EF4444]',
+    bgClass: 'from-[#F43A2A] via-[#DF2820] to-[#BD1A15]',
     textClass: 'text-white',
   },
   {
@@ -201,7 +201,7 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     badgeTier: 'blue',
     bonusCharm: 250,
     minActiveness: 8000,
-    bgClass: 'from-[#3898EC] to-[#256DD8]',
+    bgClass: 'from-[#349AE8] via-[#2884D8] to-[#1D6EC4]',
     textClass: 'text-white',
   },
   {
@@ -211,7 +211,7 @@ export const WEEKLY_ACTIVENESS_TIERS: WeeklyTierInfo[] = [
     badgeTier: 'brown',
     bonusCharm: 0,
     minActiveness: 0,
-    bgClass: 'from-[#944D30] to-[#73351C]',
+    bgClass: 'from-[#CC7853] via-[#B46342] to-[#944B2E]',
     textClass: 'text-white',
   },
 ];
