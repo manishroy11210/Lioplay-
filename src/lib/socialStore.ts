@@ -122,7 +122,9 @@ export interface FamilyState {
   crestColorFrom: string;
   crestColorTo: string;
   iconUrl?: string;
-  role?: 'Leader' | 'Deputy' | 'Admin' | 'Member';
+  role?: 'Leader' | 'Co-Leader' | 'Elite' | 'Deputy' | 'Admin' | 'Member';
+  leaderUid?: string;
+  memberRoles?: Record<string, 'Leader' | 'Co-Leader' | 'Elite' | 'Member'>;
   news: FamilyNewsItem[];
 }
 

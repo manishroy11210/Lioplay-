@@ -481,7 +481,7 @@ service cloud.firestore {
         && data.quantity is number && data.quantity >= 1 && data.quantity <= 10
         && data.coinCost is number && data.coinCost >= 1 && data.coinCost <= 10000000
         && data.charmAwarded is number && data.charmAwarded >= 1 && data.charmAwarded <= 10000000
-        && (!('receiverLuckPct' in data) || (data.receiverLuckPct is number && data.receiverLuckPct >= 0 && data.receiverLuckPct <= 200))
+        && (!('receiverLuckPct' in data) || (data.receiverLuckPct is number && data.receiverLuckPct >= 0 && data.receiverLuckPct <= 70))
         && (!('receiverRewardCoins' in data) || (data.receiverRewardCoins is number && data.receiverRewardCoins >= 0 && data.receiverRewardCoins <= 30000000))
         && isOptionalBool(data, 'rewardClaimed')
         && isOptionalTimestamp(data, 'claimedAt')
@@ -834,28 +834,27 @@ service cloud.firestore {
 
     // 4. Gift Records with Atomic Lucky Receiver Reward Claiming
     match /gifts/{giftId} {
-      allow get: if isValidRoomId(giftId) && isSignedIn();
+      allow get: if isSignedIn();
       allow list: if isSignedIn() && (
         resource.data.coinCost >= 0
         || resource.data.senderUid == request.auth.uid
         || resource.data.recipientUid == request.auth.uid
       );
-      allow create: if isValidRoomId(giftId)
-        && isSignedIn()
+      allow create: if isSignedIn()
         && isValidGiftRecord(incoming(), giftId)
         && incoming().createdAt == request.time
         && (incoming().roomId == 'family_chat' || exists(/databases/$(database)/documents/rooms/$(incoming().roomId)))
         && (!('rewardClaimed' in incoming()) || incoming().rewardClaimed == false)
         && !('claimedAt' in incoming())
         && (!('receiverRewardCoins' in incoming())
-          || (incoming().coinCost > 100 && incoming().receiverRewardCoins >= 0 && incoming().receiverRewardCoins <= incoming().coinCost * 3)
+          || (incoming().coinCost > 100 && incoming().receiverRewardCoins >= 0 && incoming().receiverRewardCoins <= incoming().coinCost)
           || (incoming().coinCost <= 100 && incoming().receiverRewardCoins == 0))
         && (!('receiverLuckPct' in incoming())
           || incoming().coinCost > 100
           || incoming().receiverLuckPct == 0)
+        && (!('receiverLuckPct' in incoming()) || incoming().receiverLuckPct <= 70)
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins >= incoming().coinCost;
-      allow update: if isValidRoomId(giftId)
-        && isSignedIn()
+      allow update: if isSignedIn()
         && isValidGiftRecord(incoming(), giftId)
         && existing().recipientUid == request.auth.uid
         && existing().rewardClaimed == false
@@ -872,7 +871,7 @@ service cloud.firestore {
         && incoming().claimedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['rewardClaimed', 'claimedAt'])
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastLuckyGiftId == giftId;
-      allow delete: if isValidRoomId(giftId) && isSignedIn() && isSuperAdmin();
+      allow delete: if isSignedIn() && isSuperAdmin();
     }
 
     // 5. Member Help & Support Tickets

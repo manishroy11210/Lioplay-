@@ -418,16 +418,16 @@ export function getCharmLevel(charmPoints: number): number {
 }
 
 export const ROOM_LEVEL_TIERS: RoomLevelTier[] = [
-  { level: 1, name: 'Starter Lounge', minCharm: 0, maxCharm: 500, maxAdmins: 2 },
-  { level: 2, name: 'Lively Stage', minCharm: 500, maxCharm: 1500, maxAdmins: 4 },
-  { level: 3, name: 'Rising Club', minCharm: 1500, maxCharm: 3500, maxAdmins: 6 },
-  { level: 4, name: 'Silver Mehfil', minCharm: 3500, maxCharm: 7500, maxAdmins: 8 },
-  { level: 5, name: 'Golden Courtyard', minCharm: 7500, maxCharm: 15000, maxAdmins: 10 },
-  { level: 6, name: 'Emerald Hall', minCharm: 15000, maxCharm: 30000, maxAdmins: 12 },
-  { level: 7, name: 'Ruby Pavilion', minCharm: 30000, maxCharm: 60000, maxAdmins: 14 },
-  { level: 8, name: 'Diamond Dome', minCharm: 60000, maxCharm: 120000, maxAdmins: 16 },
-  { level: 9, name: 'Imperial Arena', minCharm: 120000, maxCharm: 250000, maxAdmins: 18 },
-  { level: 10, name: 'Royal Empire', minCharm: 250000, maxCharm: 1000000, maxAdmins: 20 },
+  { level: 1, name: 'Starter Lounge', minCharm: 0, maxCharm: 8000, maxAdmins: 2 },
+  { level: 2, name: 'Lively Stage', minCharm: 8000, maxCharm: 16000, maxAdmins: 4 },
+  { level: 3, name: 'Rising Club', minCharm: 16000, maxCharm: 32000, maxAdmins: 6 },
+  { level: 4, name: 'Silver Mehfil', minCharm: 32000, maxCharm: 64000, maxAdmins: 8 },
+  { level: 5, name: 'Golden Courtyard', minCharm: 64000, maxCharm: 128000, maxAdmins: 10 },
+  { level: 6, name: 'Emerald Hall', minCharm: 128000, maxCharm: 256000, maxAdmins: 12 },
+  { level: 7, name: 'Ruby Pavilion', minCharm: 256000, maxCharm: 512000, maxAdmins: 14 },
+  { level: 8, name: 'Diamond Dome', minCharm: 512000, maxCharm: 1024000, maxAdmins: 16 },
+  { level: 9, name: 'Imperial Arena', minCharm: 1024000, maxCharm: 3088000, maxAdmins: 18 },
+  { level: 10, name: 'Royal Empire', minCharm: 3088000, maxCharm: 100000000, maxAdmins: 20 },
 ];
 
 export function getRoomLevelInfo(charmTotal: number): {

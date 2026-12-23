@@ -17,8 +17,8 @@ export function rollReceiverLuckyGift(totalCoinCost: number): LuckyGiftOutcome {
     };
   }
 
-  // Random percentage between 1% and 200%
-  const pct = Math.floor(Math.random() * 200) + 1;
+  // Random percentage between 1% and 70%
+  const pct = Math.floor(Math.random() * 70) + 1;
   const rewardCoins = Math.max(1, Math.round((totalCoinCost * pct) / 100));
   const shortLabel = `${pct}%`;
   const label = `${pct}% Lucky Return`;

@@ -42,6 +42,7 @@ import {
   WEEKLY_ACTIVENESS_MILESTONES,
   formatShortNum,
   getFamilyLevelRow,
+  getFamilyRoleQuota,
   getNextFamilyLevelRow,
   type ChestKind,
   type FamilyGiftOption,
@@ -349,7 +350,16 @@ export function FamilyView({
     [family, remoteFamilies],
   );
 
-  const isLeader = Boolean(family.role === 'Leader');
+  const effectiveLeaderUid = useMemo(() => {
+    if (family.leaderUid) return family.leaderUid;
+    if (family.role === 'Leader' && user?.uid) return user.uid;
+    return null;
+  }, [family.leaderUid, family.role, user?.uid]);
+
+  const isLeader = Boolean(
+    family.role === 'Leader' ||
+    (Boolean(user?.uid) && Boolean(effectiveLeaderUid) && user?.uid === effectiveLeaderUid)
+  );
 
   const handleOpenEdit = (field: 'crest' | 'name' | 'intro' | 'tag' | 'title') => {
     if (!isLeader) {
@@ -1515,35 +1525,228 @@ export function FamilyView({
   };
 
   // Filtered Members List (prioritize real members matching this family's familyId)
-  const membersList = useMemo(() => {
-    const q = memberSearch.trim().toLowerCase();
+  const [memberRoleOverrides, setMemberRoleOverrides] = useState<Record<string, 'Leader' | 'Co-Leader' | 'Elite' | 'Member'>>({});
+  const [roleManagementOpen, setRoleManagementOpen] = useState(false);
+  const [roleManageSearch, setRoleManageSearch] = useState('');
+  const [transferTarget, setTransferTarget] = useState<{ uid: string; displayName: string } | null>(null);
+
+  const roleQuota = useMemo(() => getFamilyRoleQuota(family.level), [family.level]);
+
+  const allFamilyMembers = useMemo(() => {
     const famId = family.familyId;
     const realFamMembers = famId ? leaderboard.filter((m) => m.familyId === famId) : [];
-    const base =
-      realFamMembers.length > 0
-        ? realFamMembers
-        : leaderboard;
-    return base
-      .filter((m) => m.displayName.toLowerCase().includes(q))
-      .map((m, idx) => ({
+    const base = realFamMembers.length > 0 ? realFamMembers : leaderboard;
+
+    // Leader UID determination (Family me sirf 1 leader hoga):
+    const actualLeaderUid =
+      effectiveLeaderUid ||
+      Object.keys(memberRoleOverrides).find((k) => memberRoleOverrides[k] === 'Leader') ||
+      (family.memberRoles && Object.keys(family.memberRoles).find((k) => family.memberRoles?.[k] === 'Leader')) ||
+      (base[0]?.uid ?? null);
+
+    const savedRoles = family.memberRoles || {};
+
+    const mapped = base.map((m, idx) => {
+      const score =
+        memberMetric === 'coin'
+          ? m.charmPoints + (memberRankTab === 'send' ? 120 : memberRankTab === 'receive' ? 90 : 200)
+          : Math.floor(m.charmPoints / 4);
+      return {
         ...m,
-        roleLabel:
-          m.uid === user?.uid
-            ? (family.role || 'Leader')
-            : idx === 0
-              ? 'Leader'
-              : idx === 1
-                ? 'Deputy'
-                : idx <= 3
-                  ? 'Admin'
-                  : 'Member',
-        score:
-          memberMetric === 'coin'
-            ? m.charmPoints + (memberRankTab === 'send' ? 120 : memberRankTab === 'receive' ? 90 : 200)
-            : Math.floor(m.charmPoints / 4),
-      }))
-      .sort((a, b) => b.score - a.score);
-  }, [leaderboard, memberSearch, memberMetric, memberRankTab, user?.uid, family.role, family.familyId]);
+        score,
+        baseIndex: idx,
+      };
+    }).sort((a, b) => b.score - a.score);
+
+    // Track assigned counts for non-leader roles
+    let coLeaderAssigned = 0;
+    let eliteAssigned = 0;
+
+    // First pass: account for explicit assignments
+    mapped.forEach((m) => {
+      if (m.uid === actualLeaderUid) return;
+      const explicit = memberRoleOverrides[m.uid] || savedRoles[m.uid];
+      if (explicit === 'Co-Leader') coLeaderAssigned++;
+      if (explicit === 'Elite') eliteAssigned++;
+    });
+
+    return mapped.map((m) => {
+      if (m.uid === actualLeaderUid) {
+        return {
+          ...m,
+          roleLabel: 'Leader' as const,
+        };
+      }
+
+      const explicit = memberRoleOverrides[m.uid] || savedRoles[m.uid];
+      if (explicit && explicit !== 'Leader') {
+        return {
+          ...m,
+          roleLabel: explicit,
+        };
+      }
+
+      // Default role fallback up to level quota
+      if (coLeaderAssigned < roleQuota.maxCoLeaders) {
+        coLeaderAssigned++;
+        return {
+          ...m,
+          roleLabel: 'Co-Leader' as const,
+        };
+      }
+
+      if (eliteAssigned < roleQuota.maxElites) {
+        eliteAssigned++;
+        return {
+          ...m,
+          roleLabel: 'Elite' as const,
+        };
+      }
+
+      return {
+        ...m,
+        roleLabel: 'Member' as const,
+      };
+    });
+  }, [
+    leaderboard,
+    memberMetric,
+    memberRankTab,
+    family.familyId,
+    family.memberRoles,
+    effectiveLeaderUid,
+    memberRoleOverrides,
+    roleQuota.maxCoLeaders,
+    roleQuota.maxElites,
+  ]);
+
+  const coLeaderCount = useMemo(
+    () => allFamilyMembers.filter((m) => m.roleLabel === 'Co-Leader').length,
+    [allFamilyMembers]
+  );
+  const eliteCount = useMemo(
+    () => allFamilyMembers.filter((m) => m.roleLabel === 'Elite').length,
+    [allFamilyMembers]
+  );
+
+  const membersList = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    if (!q) return allFamilyMembers;
+    return allFamilyMembers.filter((m) => m.displayName.toLowerCase().includes(q));
+  }, [allFamilyMembers, memberSearch]);
+
+  const roleManageFiltered = useMemo(() => {
+    const q = roleManageSearch.trim().toLowerCase();
+    if (!q) return allFamilyMembers;
+    return allFamilyMembers.filter((m) => m.displayName.toLowerCase().includes(q));
+  }, [allFamilyMembers, roleManageSearch]);
+
+  const handleSetRole = (
+    targetUid: string,
+    targetName: string,
+    nextRole: 'Co-Leader' | 'Elite' | 'Member',
+  ) => {
+    if (!isLeader) {
+      onToast('Only the Family Leader can appoint Co-Leaders or Elites.');
+      return;
+    }
+    const currentMember = allFamilyMembers.find((m) => m.uid === targetUid);
+    const currentRole = currentMember?.roleLabel;
+    if (currentRole === nextRole) return;
+
+    if (nextRole === 'Co-Leader') {
+      if (roleQuota.maxCoLeaders === 0) {
+        onToast(`Level ${family.level} family me Co-Leader nahi ban sakte. (Level 2+ required)`);
+        return;
+      }
+      if (coLeaderCount >= roleQuota.maxCoLeaders && currentRole !== 'Co-Leader') {
+        onToast(`Co-Leader quota full (${coLeaderCount}/${roleQuota.maxCoLeaders}) for Level ${family.level}!`);
+        return;
+      }
+    }
+
+    if (nextRole === 'Elite') {
+      if (eliteCount >= roleQuota.maxElites && currentRole !== 'Elite') {
+        onToast(`Elite quota full (${eliteCount}/${roleQuota.maxElites}) for Level ${family.level}!`);
+        return;
+      }
+    }
+
+    setMemberRoleOverrides((prev) => ({
+      ...prev,
+      [targetUid]: nextRole,
+    }));
+
+    updateFamily(
+      (prev) => ({
+        memberRoles: {
+          ...(prev.memberRoles || {}),
+          [targetUid]: nextRole,
+        },
+      }),
+      {
+        text: `🎖️ ${targetName} ko family me ${nextRole} banaya gaya!`,
+        kind: 'manage',
+      },
+      {
+        id: makeId('chat_role'),
+        kind: 'system',
+        senderName: 'System',
+        text: `🎖️ ${targetName} is now a family ${nextRole}!`,
+        createdAt: Date.now(),
+      },
+    );
+
+    onToast(`${targetName} ko ${nextRole} bana diya gaya!`);
+  };
+
+  const handleTransferLeadership = (targetUid: string, targetName: string) => {
+    if (!isLeader) {
+      onToast('Only the Family Leader can transfer leadership.');
+      return;
+    }
+    const currentLeaderMember = allFamilyMembers.find((m) => m.roleLabel === 'Leader');
+    const myUid = user?.uid || currentLeaderMember?.uid || 'leader_user';
+    const target = allFamilyMembers.find((m) => m.uid === targetUid);
+    if (!target) return;
+
+    // Check if former leader can become Co-Leader
+    const otherCoLeaders = allFamilyMembers.filter((m) => m.roleLabel === 'Co-Leader' && m.uid !== targetUid && m.uid !== myUid).length;
+    const formerLeaderNextRole: 'Co-Leader' | 'Member' =
+      otherCoLeaders < roleQuota.maxCoLeaders && roleQuota.maxCoLeaders > 0 ? 'Co-Leader' : 'Member';
+
+    setMemberRoleOverrides((prev) => ({
+      ...prev,
+      [targetUid]: 'Leader',
+      [myUid]: formerLeaderNextRole,
+    }));
+
+    updateFamily(
+      (prev) => ({
+        role: user?.uid === myUid ? formerLeaderNextRole : prev.role,
+        leaderUid: targetUid,
+        memberRoles: {
+          ...(prev.memberRoles || {}),
+          [targetUid]: 'Leader',
+          [myUid]: formerLeaderNextRole,
+        },
+      }),
+      {
+        text: `👑 Family Leadership ${targetName} ko transfer ki gayi!`,
+        kind: 'manage',
+      },
+      {
+        id: makeId('chat_transfer'),
+        kind: 'system',
+        senderName: 'System',
+        text: `👑 ${targetName} is now the Family Leader!`,
+        createdAt: Date.now(),
+      },
+    );
+
+    setTransferTarget(null);
+    onToast(`Leadership ${targetName} ko transfer ho gayi!`);
+  };
 
   // ========== NOT JOINED ONBOARDING ==========
   if (!family.joined) {
@@ -3087,128 +3290,44 @@ export function FamilyView({
         {/* TAB 3: MEMBERS (Matches Screenshot #7) */}
         {subTab === 'members' && (
           <div className="p-3.5 max-w-xl mx-auto space-y-3 pb-24">
-            {/* Family Titles & Weekly Tags Banner */}
-            <div className="rounded-2xl bg-gradient-to-r from-[#17143A] via-[#2A2368] to-[#17143A] p-3.5 sm:p-4 text-center border border-[#F5B731]/40 shadow-lg space-y-3.5">
-              {/* Header with Current Status */}
-              <div className="flex items-center justify-between flex-wrap gap-2 pb-2.5 border-b border-white/10 text-left">
-                <div>
-                  <h3 className="text-xs sm:text-sm font-extrabold text-[#FDE68A] flex items-center gap-1.5">
-                    <span>👑</span> Family Titles &amp; Weekly Tags
-                  </h3>
-                  <p className="text-[10px] text-[#A5B4FC]">
-                    Weekly tags room chat, mic &amp; ranking me dikhte hain
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5 bg-[#0F0D24]/80 px-2.5 py-1 rounded-xl border border-[#F5B731]/30">
-                  <span className="text-[10px] font-bold text-[#CBD5E1]">Weekly Activeness:</span>
-                  <span className="text-xs font-extrabold text-[#FDE68A] tabular-nums">
-                    {weeklyAct.toLocaleString()}
-                  </span>
-                  <FamilyTagBadge tag={family.tag} level={family.level} weeklyTag={activeWeekTier.tag} size="xs" glow />
-                </div>
-              </div>
 
-              {/* 1. All Weekly Tags Showcase */}
-              <div className="space-y-1.5 text-left">
-                <div className="flex items-center justify-between text-[11px] font-extrabold text-[#FDE68A]">
-                  <span className="flex items-center gap-1">
-                    <span>🏷️</span> Weekly Tags (Applied Next Mon)
-                  </span>
-                  <span className="text-[10px] text-[#A5B4FC]">
-                    Next Wk Bonus: <b className="text-white">+{nextWeekTier.bonusCharm} Charm</b>
-                  </span>
-                </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {WEEKLY_ACTIVENESS_TIERS.map((tier) => {
-                    const isUnlocked = weeklyAct >= tier.minActiveness;
-                    const isNextWeek = nextWeekTier.id === tier.id;
-                    const isActiveThisWeek = activeWeekTier.id === tier.id;
-                    return (
-                      <div
-                        key={tier.id}
-                        className={`flex flex-col items-center justify-between p-2 rounded-xl text-center transition-all ${
-                          isNextWeek
-                            ? 'bg-[#312E81] ring-2 ring-[#F5B731] shadow-[0_0_12px_rgba(245,183,49,0.35)]'
-                            : isActiveThisWeek
-                              ? 'bg-[#1E1B4B]/90 ring-1 ring-[#34D399]'
-                              : isUnlocked
-                                ? 'bg-[#1E1B4B]/90 border border-[#F5B731]/30'
-                                : 'bg-[#12102E]/60 border border-white/5 opacity-60'
-                        }`}
-                      >
-                        <div className="mb-1">
-                          <FamilyTagBadge tag={family.tag} tier={tier.badgeTier} size="xs" glow />
-                        </div>
-                        <span className="text-[10px] font-bold text-[#FDE68A] leading-tight">
-                          {formatShortNum(tier.minActiveness)}+
-                        </span>
-                        <span className="text-[8.5px] text-[#A5B4FC] font-semibold leading-none mt-0.5">
-                          {tier.bonusCharm > 0 ? `+${tier.bonusCharm}` : 'Base'}
-                        </span>
-                        <span className="text-[8px] font-extrabold mt-1">
-                          {isNextWeek ? (
-                            <span className="text-[#FDE047]">★ Next Wk</span>
-                          ) : isActiveThisWeek ? (
-                            <span className="text-[#34D399]">● Active</span>
-                          ) : isUnlocked ? (
-                            <span className="text-[#86EFAC]">✓ Ready</span>
-                          ) : (
-                            <span className="text-[#94A3B8]">🔒 {formatShortNum(tier.minActiveness)}</span>
-                          )}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
 
-              {/* 2. Custom Family Titles Showcase */}
-              <div className="space-y-1.5 text-left pt-1">
-                <div className="flex items-center justify-between text-[11px] font-extrabold text-[#FDE68A]">
-                  <span className="flex items-center gap-1">
-                    <span>🎖️</span> Family Titles (Leader Selectable)
-                  </span>
-                  <span className="text-[10px] text-[#A5B4FC]">
-                    Active Title: <b className="text-white">{family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King'}</b>
-                  </span>
+            {/* 1 Single Family Role & Hierarchy Settings Option */}
+            <div className="rounded-2xl bg-gradient-to-r from-[#1E293B] via-[#0F172A] to-[#1E293B] p-3 text-white shadow-sm flex items-center justify-between border border-[#334155]/60">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  <Crown className="w-4 h-4 text-amber-400" />
                 </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {FAMILY_TITLE_OPTIONS.map((item) => {
-                    const isUnlocked = weeklyAct >= item.minWeeklyActiveness;
-                    const effectiveTitle = family.familyTitle === 'Royal King' ? 'Golden King' : family.familyTitle || 'Golden King';
-                    const isSelected = effectiveTitle === item.title;
-                    return (
-                      <div
-                        key={item.title}
-                        className={`flex flex-col items-center justify-between p-2 rounded-xl text-center transition-all ${
-                          isSelected
-                            ? 'bg-[#312E81] ring-2 ring-[#38BDF8] shadow-[0_0_12px_rgba(56,189,248,0.35)]'
-                            : isUnlocked
-                              ? 'bg-[#1E1B4B]/80 border border-[#F5B731]/30'
-                              : 'bg-[#12102E]/60 border border-white/5 opacity-60'
-                        }`}
-                      >
-                        <span className="text-base">{item.emoji}</span>
-                        <span className="text-[9.5px] font-bold text-[#FDE68A] truncate max-w-full leading-tight mt-0.5">
-                          {item.title}
-                        </span>
-                        <span className="text-[8.5px] text-[#A5B4FC] mt-0.5">
-                          {formatShortNum(item.minWeeklyActiveness)}+ Wk
-                        </span>
-                        <span className="text-[8px] font-extrabold mt-1">
-                          {isSelected ? (
-                            <span className="text-[#38BDF8]">★ Current</span>
-                          ) : isUnlocked ? (
-                            <span className="text-[#86EFAC]">✓ Unlocked</span>
-                          ) : (
-                            <span className="text-[#94A3B8]">🔒 Locked</span>
-                          )}
-                        </span>
-                      </div>
-                    );
-                  })}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-black tracking-wide text-white">Family Role Settings</span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-400/20 text-amber-300">
+                      Lv.{family.level}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-gray-300 flex-wrap">
+                    <span className="font-semibold text-amber-200">👑 Leader: 1/1</span>
+                    <span>•</span>
+                    <span className={coLeaderCount >= roleQuota.maxCoLeaders ? 'text-amber-300 font-bold' : ''}>
+                      Co-Leader: {coLeaderCount}/{roleQuota.maxCoLeaders}
+                    </span>
+                    <span>•</span>
+                    <span className={eliteCount >= roleQuota.maxElites ? 'text-amber-300 font-bold' : ''}>
+                      Elite: {eliteCount}/{roleQuota.maxElites}
+                    </span>
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setRoleManagementOpen(true)}
+                title="Open Family Member Management"
+                aria-label="Open Family Member Management"
+                className="ml-2 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#2DD4BF] to-[#0D9488] hover:from-[#14B8A6] hover:to-[#0F766E] text-[#042F2E] font-black text-xs flex items-center gap-1.5 shadow-md cursor-pointer transition-all shrink-0 active:scale-95"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>Settings</span>
+              </button>
             </div>
 
             {/* Search + Count */}
@@ -3281,25 +3400,27 @@ export function FamilyView({
                 const roleBadgeCls =
                   m.roleLabel === 'Leader'
                     ? 'bg-[#FCE7F3] text-[#DB2777]'
-                    : m.roleLabel === 'Deputy'
+                    : m.roleLabel === 'Co-Leader'
                       ? 'bg-[#DBEAFE] text-[#2563EB]'
-                      : m.roleLabel === 'Admin'
+                      : m.roleLabel === 'Elite'
                         ? 'bg-[#DCFCE7] text-[#15803D]'
                         : 'bg-[#F3F4F6] text-[#6B7280]';
                 return (
-                  <button
+                  <div
                     key={m.uid}
-                    type="button"
-                    onClick={() =>
-                      openMemberMainProfile({
-                        uid: m.uid,
-                        displayName: m.displayName,
-                        photoURL: m.photoURL,
-                      })
-                    }
-                    className="w-full px-3.5 py-3 flex items-center justify-between gap-2.5 text-left hover:bg-[#FAFBFD] cursor-pointer"
+                    className="w-full px-3.5 py-3 flex items-center justify-between gap-2.5 text-left hover:bg-[#FAFBFD]"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openMemberMainProfile({
+                          uid: m.uid,
+                          displayName: m.displayName,
+                          photoURL: m.photoURL,
+                        })
+                      }
+                      className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
+                    >
                       <span className="w-6 text-center text-xs font-extrabold tabular-nums shrink-0">
                         {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : idx + 1}
                       </span>
@@ -3320,11 +3441,13 @@ export function FamilyView({
                         </div>
                         <p className="text-[11px] text-[#9CA3AF]">Lv.{m.charmLevel}</p>
                       </div>
+                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-extrabold text-[#D97706] tabular-nums">
+                        {m.score.toLocaleString()}
+                      </span>
                     </div>
-                    <span className="text-xs font-extrabold text-[#D97706] tabular-nums shrink-0">
-                      {m.score.toLocaleString()}
-                    </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -3605,6 +3728,264 @@ export function FamilyView({
           </div>
         )}
       </main>
+
+      {/* Member List Role Management Modal (Single Settings Option in Family) */}
+      {roleManagementOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={() => {
+            setRoleManagementOpen(false);
+            setTransferTarget(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[88vh] rounded-3xl bg-white shadow-2xl flex flex-col overflow-hidden text-[#1E1E2E]"
+          >
+            {/* Modal Header */}
+            <div className="p-4 bg-gradient-to-r from-[#1E293B] via-[#0F172A] to-[#1E293B] text-white flex items-center justify-between border-b border-[#334155]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-amber-400/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  <Crown className="w-5 h-5 text-amber-400" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-black text-white truncate">Family Member Management</h3>
+                  <p className="text-[11px] text-gray-300">
+                    Lv.{family.level} Hierarchy & Role Allocation
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRoleManagementOpen(false);
+                  setTransferTarget(null);
+                }}
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quota & Status Bar */}
+            <div className="p-3 bg-[#F8FAFC] border-b border-[#E2E8F0] space-y-2">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="p-2 rounded-xl bg-amber-50 border border-amber-200">
+                  <div className="text-[10px] font-bold text-amber-800 uppercase tracking-wider">👑 Leader</div>
+                  <div className="text-sm font-black text-amber-900">1 / 1</div>
+                  <div className="text-[9px] text-amber-700 font-semibold">Sirf 1 Leader</div>
+                </div>
+                <div className={`p-2 rounded-xl border ${coLeaderCount >= roleQuota.maxCoLeaders ? 'bg-blue-50 border-blue-300' : 'bg-white border-gray-200'}`}>
+                  <div className="text-[10px] font-bold text-blue-800 uppercase tracking-wider">🛡️ Co-Leader</div>
+                  <div className="text-sm font-black text-blue-900">
+                    {coLeaderCount} / {roleQuota.maxCoLeaders}
+                  </div>
+                  <div className="text-[9px] text-blue-700 font-semibold">
+                    {roleQuota.maxCoLeaders === 0 ? 'Lv.2+ required' : coLeaderCount >= roleQuota.maxCoLeaders ? 'Quota Full' : `${roleQuota.maxCoLeaders - coLeaderCount} Available`}
+                  </div>
+                </div>
+                <div className={`p-2 rounded-xl border ${eliteCount >= roleQuota.maxElites ? 'bg-emerald-50 border-emerald-300' : 'bg-white border-gray-200'}`}>
+                  <div className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider">⭐ Elite</div>
+                  <div className="text-sm font-black text-emerald-900">
+                    {eliteCount} / {roleQuota.maxElites}
+                  </div>
+                  <div className="text-[9px] text-emerald-700 font-semibold">
+                    {eliteCount >= roleQuota.maxElites ? 'Quota Full' : `${roleQuota.maxElites - eliteCount} Available`}
+                  </div>
+                </div>
+              </div>
+
+              {/* Permission Banner */}
+              <div className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 ${isLeader ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+                {isLeader ? (
+                  <span>👑 Aap Family Leader hain: Member ko Co-Leader / Elite bana sakte hain ya Leader status transfer kar sakte hain.</span>
+                ) : (
+                  <span>ℹ️ Sirf Family Leader hi Co-Leader / Elite bana sakte hain ya Leader transfer kar sakte hain.</span>
+                )}
+              </div>
+
+              {/* In-modal Search Bar */}
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={roleManageSearch}
+                  onChange={(e) => setRoleManageSearch(e.target.value)}
+                  placeholder="Member search karein..."
+                  className="w-full h-8 pl-8 pr-3 rounded-lg bg-white border border-gray-200 text-xs text-[#1E1E2E] focus:outline-none focus:border-[#2DD4BF]"
+                />
+              </div>
+            </div>
+
+            {/* Member List */}
+            <div className="flex-1 overflow-y-auto divide-y divide-gray-100 p-2 space-y-1.5">
+              {roleManageFiltered.map((m) => {
+                const isCurrentLeader = m.roleLabel === 'Leader';
+                const isCoLeader = m.roleLabel === 'Co-Leader';
+                const isElite = m.roleLabel === 'Elite';
+
+                return (
+                  <div
+                    key={m.uid}
+                    className="p-2.5 rounded-xl bg-white hover:bg-gray-50 border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors"
+                  >
+                    {/* Member Info */}
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={m.photoURL || LION_LOGO}
+                        alt={m.displayName}
+                        className="w-9 h-9 rounded-full object-cover border border-gray-200 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-gray-900 truncate">
+                            {m.displayName}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
+                              isCurrentLeader
+                                ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                : isCoLeader
+                                  ? 'bg-blue-100 text-blue-800 border border-blue-300'
+                                  : isElite
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                    : 'bg-gray-100 text-gray-600'
+                            }`}
+                          >
+                            {isCurrentLeader ? '👑 Leader' : isCoLeader ? '🛡️ Co-Leader' : isElite ? '⭐ Elite' : 'Member'}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-gray-400">Lv.{m.charmLevel} • ID: {m.uid.slice(0, 8)}</p>
+                      </div>
+                    </div>
+
+                    {/* Action Controls for Leader */}
+                    {isLeader && !isCurrentLeader && (
+                      <div className="flex items-center gap-1.5 flex-wrap shrink-0 justify-end">
+                        {/* Co-Leader toggle */}
+                        {isCoLeader ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSetRole(m.uid, m.displayName, 'Member')}
+                            className="px-2 py-1 rounded-lg text-[10px] font-bold bg-blue-100 text-blue-700 hover:bg-blue-200 cursor-pointer transition-colors"
+                            title="Demote to Member"
+                          >
+                            ✓ Co-Leader (Remove)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={coLeaderCount >= roleQuota.maxCoLeaders || roleQuota.maxCoLeaders === 0}
+                            onClick={() => handleSetRole(m.uid, m.displayName, 'Co-Leader')}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
+                              coLeaderCount >= roleQuota.maxCoLeaders || roleQuota.maxCoLeaders === 0
+                                ? 'bg-gray-100 text-gray-400 cursor-not-allowed opacity-60'
+                                : 'bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200'
+                            }`}
+                            title={roleQuota.maxCoLeaders === 0 ? 'Lv.2+ required' : coLeaderCount >= roleQuota.maxCoLeaders ? 'Co-Leader quota full' : 'Appoint Co-Leader'}
+                          >
+                            + Co-Leader
+                          </button>
+                        )}
+
+                        {/* Elite toggle */}
+                        {isElite ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSetRole(m.uid, m.displayName, 'Member')}
+                            className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 cursor-pointer transition-colors"
+                            title="Demote to Member"
+                          >
+                            ✓ Elite (Remove)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={eliteCount >= roleQuota.maxElites}
+                            onClick={() => handleSetRole(m.uid, m.displayName, 'Elite')}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
+                              eliteCount >= roleQuota.maxElites
+                                ? 'bg-gray-100 text-gray-400 cursor-not-allowed opacity-60'
+                                : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
+                            }`}
+                            title={eliteCount >= roleQuota.maxElites ? 'Elite quota full' : 'Appoint Elite'}
+                          >
+                            + Elite
+                          </button>
+                        )}
+
+                        {/* Transfer Leader Button */}
+                        <button
+                          type="button"
+                          onClick={() => setTransferTarget({ uid: m.uid, displayName: m.displayName })}
+                          className="px-2 py-1 rounded-lg text-[10px] font-bold bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 cursor-pointer transition-colors flex items-center gap-1"
+                          title="Transfer Family Leadership"
+                        >
+                          <Crown className="w-3 h-3 text-amber-600" />
+                          <span>Transfer</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {isCurrentLeader && (
+                      <div className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 text-[10px] font-black border border-amber-200 shrink-0">
+                        👑 Current Leader (1/1)
+                      </div>
+                    )}
+
+                    {!isLeader && !isCurrentLeader && (
+                      <span className="text-[10px] text-gray-400 font-semibold shrink-0">
+                        {isCoLeader ? 'Co-Leader' : isElite ? 'Elite' : 'Member'}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transfer Leadership Confirmation Dialog */}
+      {transferTarget && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setTransferTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-white p-5 space-y-4 shadow-2xl text-[#1E1E2E]"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-amber-100 border border-amber-300 flex items-center justify-center mx-auto text-amber-600">
+              <Crown className="w-6 h-6" />
+            </div>
+            <div className="text-center space-y-1">
+              <h3 className="text-base font-black text-gray-900">Transfer Family Leadership?</h3>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                Family me sirf <strong className="text-gray-900">1 Leader</strong> hoga. Kya aap leadership <strong className="text-amber-700">{transferTarget.displayName}</strong> ko transfer karna chahte hain?
+              </p>
+              <p className="text-[11px] text-gray-400 mt-2">
+                Aap Co-Leader/Member ban jayenge aur nayi leadership turant lagu ho jayegi.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setTransferTarget(null)}
+                className="flex-1 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold cursor-pointer transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTransferLeadership(transferTarget.uid, transferTarget.displayName)}
+                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white text-xs font-black shadow-md cursor-pointer transition-all"
+              >
+                Confirm Transfer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Bottom Action Bar (Chat on left | Steal, Gacha & + on right — matching red-circled screenshot) */}
       <footer className="h-16 bg-white border-t border-[#EEF0F4] px-5 flex items-center justify-between shrink-0 pb-[max(0.25rem,env(safe-area-inset-bottom))]">

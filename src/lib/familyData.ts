@@ -16,16 +16,16 @@ export interface FamilyLevelRow {
 
 export const FAMILY_LEVEL_TABLE: FamilyLevelRow[] = [
   { level: 1, activenessLabel: '/', activenessReq: 0, fundLabel: '/', fundReq: 0, rewards: 'Medium Gacha', leaders: 1, deputies: 0, admins: 2, maxMembers: 50, gachaTier: 'medium', gachaFee: 600, voiceRoomFee: 0 },
-  { level: 2, activenessLabel: '9,000', activenessReq: 9000, fundLabel: '8,000', fundReq: 8000, rewards: 'Normal Chest', leaders: 1, deputies: 1, admins: 2, maxMembers: 60, gachaTier: 'medium', gachaFee: 600, voiceRoomFee: 0 },
+  { level: 2, activenessLabel: '9,000', activenessReq: 9000, fundLabel: '8,000', fundReq: 8000, rewards: 'Normal Chest', leaders: 1, deputies: 1, admins: 3, maxMembers: 60, gachaTier: 'medium', gachaFee: 600, voiceRoomFee: 0 },
   { level: 3, activenessLabel: '32K', activenessReq: 32000, fundLabel: '24K', fundReq: 24000, rewards: 'Advanced Chest, Abyss Diamond Decor', leaders: 1, deputies: 1, admins: 4, maxMembers: 70, gachaTier: 'medium', gachaFee: 600, voiceRoomFee: 500 },
   { level: 4, activenessLabel: '100K', activenessReq: 100000, fundLabel: '48K', fundReq: 48000, rewards: 'Normal + Advanced Chest, Advanced Gacha', leaders: 1, deputies: 2, admins: 4, maxMembers: 80, gachaTier: 'advanced', gachaFee: 1000, voiceRoomFee: 500 },
   { level: 5, activenessLabel: '300K', activenessReq: 300000, fundLabel: '96K', fundReq: 96000, rewards: 'Advanced Chest ×2, Milky Way Badge', leaders: 1, deputies: 2, admins: 6, maxMembers: 90, gachaTier: 'advanced', gachaFee: 1000, voiceRoomFee: 500 },
   { level: 6, activenessLabel: '880K', activenessReq: 880000, fundLabel: '200K', fundReq: 200000, rewards: 'Advanced + Rare Chest', leaders: 1, deputies: 3, admins: 6, maxMembers: 100, gachaTier: 'advanced', gachaFee: 1000, voiceRoomFee: 1000 },
   { level: 7, activenessLabel: '2.4M', activenessReq: 2400000, fundLabel: '480K', fundReq: 480000, rewards: 'Normal + Advanced + Rare Chest, Brilliant Feather', leaders: 1, deputies: 3, admins: 8, maxMembers: 120, gachaTier: 'advanced', gachaFee: 1000, voiceRoomFee: 1000 },
   { level: 8, activenessLabel: '6.24M', activenessReq: 6240000, fundLabel: '1.2M', fundReq: 1200000, rewards: 'Advanced ×2 + Rare Chest, Super Gacha', leaders: 1, deputies: 4, admins: 8, maxMembers: 140, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 1000 },
-  { level: 9, activenessLabel: '15.6M', activenessReq: 15600000, fundLabel: '3M', fundReq: 3000000, rewards: 'Advanced ×2 + Rare ×2 + Super Chest, Family Voice Room', leaders: 1, deputies: 4, admins: 8, maxMembers: 160, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
-  { level: 10, activenessLabel: '37.5M', activenessReq: 37500000, fundLabel: '6M', fundReq: 6000000, rewards: 'Advanced ×2 + Rare ×2 + Super Chest, Custom Title, Nightmare Feather', leaders: 1, deputies: 4, admins: 8, maxMembers: 180, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
-  { level: 11, activenessLabel: '63.75M', activenessReq: 63750000, fundLabel: '12M', fundReq: 12000000, rewards: 'Advanced ×3 + Rare ×3 + Super ×2, Custom Avatar Frame', leaders: 1, deputies: 4, admins: 8, maxMembers: 200, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
+  { level: 9, activenessLabel: '15.6M', activenessReq: 15600000, fundLabel: '3M', fundReq: 3000000, rewards: 'Advanced ×2 + Rare ×2 + Super Chest, Family Voice Room', leaders: 1, deputies: 4, admins: 10, maxMembers: 160, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
+  { level: 10, activenessLabel: '37.5M', activenessReq: 37500000, fundLabel: '6M', fundReq: 6000000, rewards: 'Advanced ×2 + Rare ×2 + Super Chest, Custom Title, Nightmare Feather', leaders: 1, deputies: 5, admins: 10, maxMembers: 180, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
+  { level: 11, activenessLabel: '63.75M', activenessReq: 63750000, fundLabel: '12M', fundReq: 12000000, rewards: 'Advanced ×3 + Rare ×3 + Super ×2, Custom Avatar Frame', leaders: 1, deputies: 5, admins: 10, maxMembers: 200, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
   { level: 12, activenessLabel: '100M', activenessReq: 100000000, fundLabel: '24M', fundReq: 24000000, rewards: 'Advanced ×3 + Rare ×3 + Super ×3, Mythic Royal Crest & Frame', leaders: 1, deputies: 5, admins: 10, maxMembers: 250, gachaTier: 'super', gachaFee: 1800, voiceRoomFee: 2000 },
 ];
 
@@ -222,7 +222,7 @@ export const AUTHORITY_MATRIX: AuthorityRow[] = [
   { label: 'Dissolve family', leader: true, deputy: false, admin: false, member: false },
   { label: 'Transfer leader', leader: true, deputy: false, admin: false, member: false },
   { label: 'Edit family settings & title', leader: true, deputy: false, admin: false, member: false },
-  { label: 'Set Deputy / Admin position', leader: true, deputy: true, admin: false, member: false },
+  { label: 'Set Co-Leader / Elite position', leader: true, deputy: false, admin: false, member: false },
   { label: 'Kick members', leader: true, deputy: true, admin: false, member: false },
   { label: 'Accept new members', leader: true, deputy: true, admin: true, member: false },
   { label: 'Edit announcement / bulletin', leader: true, deputy: true, admin: false, member: false },
@@ -231,6 +231,33 @@ export const AUTHORITY_MATRIX: AuthorityRow[] = [
   { label: 'Claim weekly activeness chests', leader: true, deputy: true, admin: false, member: false },
   { label: 'Chat, Gift, Donate, Gacha, Steal', leader: true, deputy: true, admin: true, member: true },
 ];
+
+export function getFamilyRoleQuota(level: number): { maxCoLeaders: number; maxElites: number } {
+  const safeLvl = Math.max(1, Math.min(12, Math.floor(level || 1)));
+  switch (safeLvl) {
+    case 1:
+      return { maxCoLeaders: 0, maxElites: 2 };
+    case 2:
+      return { maxCoLeaders: 1, maxElites: 3 };
+    case 3:
+      return { maxCoLeaders: 1, maxElites: 4 };
+    case 4:
+      return { maxCoLeaders: 2, maxElites: 4 };
+    case 5:
+      return { maxCoLeaders: 2, maxElites: 6 };
+    case 6:
+      return { maxCoLeaders: 3, maxElites: 6 };
+    case 7:
+      return { maxCoLeaders: 3, maxElites: 8 };
+    case 8:
+      return { maxCoLeaders: 4, maxElites: 8 };
+    case 9:
+      return { maxCoLeaders: 4, maxElites: 10 };
+    case 10:
+    default:
+      return { maxCoLeaders: 5, maxElites: 10 };
+  }
+}
 
 export const FAMILY_DAILY_COSTS = [
   { category: 'Medium Gacha (Lv 1–3)', cost: '600 / day' },
