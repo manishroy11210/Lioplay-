@@ -15,12 +15,13 @@ import {
 } from 'lucide-react';
 import { COVER_IMAGES, getRoomLevel } from '../lib/catalog';
 import { loadRoomProfilePhoto } from '../lib/shopCatalog';
-import type { RoomCoverKey, UserAccount, VoiceRoom } from '../types';
+import type { PublicProfile, RoomCoverKey, UserAccount, VoiceRoom } from '../types';
 
 interface RoomsLobbyProps {
   rooms: VoiceRoom[];
   recentRoomIds: string[];
   liveCounts: Record<string, { speakers: number; listeners: number }>;
+  leaderboard?: PublicProfile[];
   loading: boolean;
   user: UserAccount | null;
   isSuperAdmin?: boolean;
@@ -37,14 +38,16 @@ interface RoomsLobbyProps {
 function RoomThumb({
   roomId,
   coverKey,
+  roomCoverPhoto,
   title,
 }: {
   roomId: string;
   coverKey: RoomCoverKey;
+  roomCoverPhoto?: string;
   title: string;
 }) {
   const [failed, setFailed] = useState(false);
-  const roomProfilePhoto = loadRoomProfilePhoto(roomId);
+  const roomProfilePhoto = roomCoverPhoto || loadRoomProfilePhoto(roomId);
   if (failed) {
     return (
       <div className="w-full h-full bg-gradient-to-br from-[#2B1F23] to-[#140E12] flex items-center justify-center">
@@ -67,6 +70,7 @@ export function RoomsLobby({
   rooms,
   recentRoomIds,
   liveCounts,
+  leaderboard = [],
   loading,
   user,
   isSuperAdmin = false,
@@ -79,6 +83,7 @@ export function RoomsLobby({
   onRefreshLiveCounts,
   onReloadRooms,
 }: RoomsLobbyProps) {
+  const profileMap = useMemo(() => new Map(leaderboard.map((p) => [p.uid, p])), [leaderboard]);
   const [scope, setScope] = useState<'recent' | 'all' | 'popular'>('all');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -546,7 +551,12 @@ export function RoomsLobby({
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="relative w-15 h-15 sm:w-16 sm:h-16 rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/10">
-                    <RoomThumb roomId={room.roomId} coverKey={room.coverKey} title={room.title} />
+                    <RoomThumb
+                      roomId={room.roomId}
+                      coverKey={room.coverKey}
+                      roomCoverPhoto={room.roomCoverPhoto}
+                      title={room.title}
+                    />
                     {isRoomLiveNow && (
                       <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-emerald-500 text-[#052E16] text-[9px] font-black leading-none flex items-center gap-1 shadow">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#052E16] animate-pulse" />
@@ -575,7 +585,7 @@ export function RoomsLobby({
                       </span>
                     </div>
                     <p className="text-xs text-[#A9A4B2] truncate tabular-nums">
-                      {room.category} · Host {room.hostName}
+                      {room.category} · Host {profileMap.get(room.hostUid)?.displayName || room.hostName}
                     </p>
                     <div className="flex items-center gap-3 text-[11px] text-[#C9C3D1] tabular-nums">
                       <span className="flex items-center gap-1">

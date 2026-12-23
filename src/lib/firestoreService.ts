@@ -221,6 +221,20 @@ function mapPublicProfile(data: Record<string, unknown>): PublicProfile {
     vipCelebrityDates: Array.isArray(data.vipCelebrityDates)
       ? (data.vipCelebrityDates.filter((x) => typeof x === 'string') as string[])
       : undefined,
+    profileBgUrl: typeof data.profileBgUrl === 'string' ? data.profileBgUrl : undefined,
+    equippedFrameId: typeof data.equippedFrameId === 'string' ? data.equippedFrameId : undefined,
+    equippedRingId: typeof data.equippedRingId === 'string' ? data.equippedRingId : undefined,
+    equippedEffectId: typeof data.equippedEffectId === 'string' ? data.equippedEffectId : undefined,
+    equippedChatBubbleId:
+      typeof data.equippedChatBubbleId === 'string' ? data.equippedChatBubbleId : undefined,
+    equippedRoomBubbleId:
+      typeof data.equippedRoomBubbleId === 'string' ? data.equippedRoomBubbleId : undefined,
+    equippedMomentsCardId:
+      typeof data.equippedMomentsCardId === 'string' ? data.equippedMomentsCardId : undefined,
+    equippedTitleId: typeof data.equippedTitleId === 'string' ? data.equippedTitleId : undefined,
+    profileTitle: typeof data.profileTitle === 'string' ? data.profileTitle : undefined,
+    birthday: typeof data.birthday === 'string' ? data.birthday : undefined,
+    priceTag: typeof data.priceTag === 'string' ? data.priceTag : undefined,
     banned: Boolean(data.banned),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -291,6 +305,12 @@ function mapRoom(data: Record<string, unknown>): VoiceRoom {
     sideSeatEnabled: typeof data.sideSeatEnabled === 'boolean' ? data.sideSeatEnabled : undefined,
     auctionState: parseFirestoreAuctionState(data.auctionState),
     liveStateAt: typeof data.liveStateAt === 'number' ? data.liveStateAt : undefined,
+    roomCoverPhoto: typeof data.roomCoverPhoto === 'string' ? data.roomCoverPhoto : undefined,
+    roomTag: typeof data.roomTag === 'string' ? data.roomTag : undefined,
+    roomAnnouncement: typeof data.roomAnnouncement === 'string' ? data.roomAnnouncement : undefined,
+    chatOff: typeof data.chatOff === 'boolean' ? data.chatOff : undefined,
+    emoteOff: typeof data.emoteOff === 'boolean' ? data.emoteOff : undefined,
+    banPhotoChat: typeof data.banPhotoChat === 'boolean' ? data.banPhotoChat : undefined,
     createdAt: tsToMs(data.createdAt),
     updatedAt: tsToMs(data.updatedAt),
   };
@@ -430,6 +450,37 @@ export async function updateUserProfileInfo(
     batch.update(doc(db, 'users', uid), userUpdates);
     batch.update(doc(db, 'publicProfiles', uid), pubUpdates);
     await batch.commit();
+    // Propagate updated hostName / hostPhoto to any active rooms owned by this user
+    try {
+      const roomSnap = await getDocs(
+        query(
+          collection(db, 'rooms'),
+          where('hostUid', '==', uid),
+          where('status', '==', 'active'),
+          limit(3),
+        ),
+      );
+      if (!roomSnap.empty) {
+        const roomBatch = writeBatch(db);
+        for (const rDoc of roomSnap.docs) {
+          const rUpdates: Record<string, unknown> = {
+            hostName: safeName,
+            updatedAt: serverTimestamp(),
+          };
+          if (photoURL !== undefined) {
+            if (photoURL === '') {
+              rUpdates.hostPhoto = '';
+            } else if (!photoURL.startsWith('data:') && photoURL.length <= 400) {
+              rUpdates.hostPhoto = clampStr(photoURL, 400);
+            }
+          }
+          roomBatch.update(rDoc.ref, rUpdates);
+        }
+        await roomBatch.commit();
+      }
+    } catch {
+      // Non-blocking room host metadata propagation
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `publicProfiles/${uid}`);
   }
@@ -897,7 +948,16 @@ export async function revokeRoomAdmin(roomId: string, targetUid: string): Promis
 
 export async function updateRoomDetails(
   roomId: string,
-  updates: { title?: string; coverKey?: RoomCoverKey },
+  updates: {
+    title?: string;
+    coverKey?: RoomCoverKey;
+    roomCoverPhoto?: string | null;
+    roomTag?: string;
+    roomAnnouncement?: string;
+    chatOff?: boolean;
+    emoteOff?: boolean;
+    banPhotoChat?: boolean;
+  },
 ): Promise<void> {
   try {
     const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
@@ -906,6 +966,24 @@ export async function updateRoomDetails(
     }
     if (updates.coverKey) {
       payload.coverKey = updates.coverKey;
+    }
+    if (updates.roomCoverPhoto !== undefined) {
+      payload.roomCoverPhoto = updates.roomCoverPhoto ? clampStr(updates.roomCoverPhoto, 60000) : '';
+    }
+    if (updates.roomTag !== undefined) {
+      payload.roomTag = clampStr(updates.roomTag, 24);
+    }
+    if (updates.roomAnnouncement !== undefined) {
+      payload.roomAnnouncement = clampStr(updates.roomAnnouncement, 180);
+    }
+    if (typeof updates.chatOff === 'boolean') {
+      payload.chatOff = updates.chatOff;
+    }
+    if (typeof updates.emoteOff === 'boolean') {
+      payload.emoteOff = updates.emoteOff;
+    }
+    if (typeof updates.banPhotoChat === 'boolean') {
+      payload.banPhotoChat = updates.banPhotoChat;
     }
     const batch = writeBatch(db);
     batch.update(doc(db, 'rooms', roomId), payload);
@@ -3113,6 +3191,17 @@ export async function syncUserProfileShowcaseToFirestore(
     momentsSummary?: string;
     giftWallSummary?: string;
     guardsSummary?: string;
+    profileBgUrl?: string | null;
+    equippedFrameId?: string | null;
+    equippedRingId?: string | null;
+    equippedEffectId?: string | null;
+    equippedChatBubbleId?: string | null;
+    equippedRoomBubbleId?: string | null;
+    equippedMomentsCardId?: string | null;
+    equippedTitleId?: string | null;
+    profileTitle?: string | null;
+    birthday?: string | null;
+    priceTag?: string | null;
   },
 ): Promise<void> {
   const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
@@ -3148,6 +3237,39 @@ export async function syncUserProfileShowcaseToFirestore(
     }
     if (typeof payload.guardsSummary === 'string') {
       update.guardsSummary = payload.guardsSummary.slice(0, 2450);
+    }
+    if (payload.profileBgUrl !== undefined) {
+      update.profileBgUrl = payload.profileBgUrl ? clampStr(payload.profileBgUrl, 60000) : '';
+    }
+    if (payload.equippedFrameId !== undefined) {
+      update.equippedFrameId = clampStr(payload.equippedFrameId || '', 48);
+    }
+    if (payload.equippedRingId !== undefined) {
+      update.equippedRingId = clampStr(payload.equippedRingId || '', 48);
+    }
+    if (payload.equippedEffectId !== undefined) {
+      update.equippedEffectId = clampStr(payload.equippedEffectId || '', 48);
+    }
+    if (payload.equippedChatBubbleId !== undefined) {
+      update.equippedChatBubbleId = clampStr(payload.equippedChatBubbleId || '', 48);
+    }
+    if (payload.equippedRoomBubbleId !== undefined) {
+      update.equippedRoomBubbleId = clampStr(payload.equippedRoomBubbleId || '', 48);
+    }
+    if (payload.equippedMomentsCardId !== undefined) {
+      update.equippedMomentsCardId = clampStr(payload.equippedMomentsCardId || '', 48);
+    }
+    if (payload.equippedTitleId !== undefined) {
+      update.equippedTitleId = clampStr(payload.equippedTitleId || '', 48);
+    }
+    if (payload.profileTitle !== undefined) {
+      update.profileTitle = clampStr(payload.profileTitle || '', 40);
+    }
+    if (payload.birthday !== undefined) {
+      update.birthday = clampStr(payload.birthday || '', 20);
+    }
+    if (payload.priceTag !== undefined) {
+      update.priceTag = clampStr(payload.priceTag || '', 40);
     }
     const batch = writeBatch(db);
     batch.update(pubRef, update);
@@ -3234,8 +3356,8 @@ export async function syncFamilyToFirestore(
     if (!existingSnap.exists()) {
       payload.memberCount = 1;
     }
-    if (fam.iconUrl && fam.iconUrl.length <= 400 && !fam.iconUrl.startsWith('data:')) {
-      payload.iconUrl = fam.iconUrl;
+    if (typeof fam.iconUrl === 'string') {
+      payload.iconUrl = fam.iconUrl ? clampStr(fam.iconUrl, 60000) : '';
     }
     const batch = writeBatch(db);
     batch.set(ref, payload, { merge: true });

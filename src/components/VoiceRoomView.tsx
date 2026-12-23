@@ -78,11 +78,13 @@ import {
   updateRoomDetails,
   updateRoomLiveSettings,
 } from '../lib/firestoreService';
-import { compressImageFile } from '../lib/imagePicker';
+import { compressAvatarForCloud } from '../lib/imagePicker';
 import {
   awardBffTagExp,
+  getFrameRingClass,
   getRelationshipTagLevelInfo,
   getRelationshipTagMeta,
+  getRoomBubbleClass,
   loadJoinedRoomBadges,
   loadRoomProfilePhoto,
   loadUserBffBonds,
@@ -107,6 +109,7 @@ import type {
   BffTagBond,
   GiftDefinition,
   GiftEventOverlay,
+  PublicFamily,
   PublicProfile,
   RelationshipTagId,
   RoomAdmin,
@@ -147,8 +150,11 @@ interface VoiceRoomViewProps {
   giftPackage?: UserGiftPackageItem[];
   leaderboard?: PublicProfile[];
   social?: SocialStoreData;
+  remoteFamilies?: PublicFamily[];
   vipActive?: boolean;
   vipLevel?: number;
+  equippedFrameId?: string | null;
+  equippedRoomBubbleId?: string | null;
   appOwnerUids?: Set<string>;
   liveRoomUsers?: Record<string, string[]>;
   rooms?: VoiceRoom[];
@@ -261,8 +267,11 @@ export function VoiceRoomView({
   giftPackage = [],
   leaderboard = [],
   social,
+  remoteFamilies = [],
   vipActive = false,
   vipLevel = 0,
+  equippedFrameId = null,
+  equippedRoomBubbleId = null,
   appOwnerUids,
   liveRoomUsers = {},
   rooms: allRooms = [],
@@ -295,6 +304,50 @@ export function VoiceRoomView({
     for (const p of leaderboard) map.set(p.uid, p);
     return map;
   }, [leaderboard]);
+
+  const remoteFamilyById = useMemo(() => {
+    const map = new Map<string, PublicFamily>();
+    for (const f of remoteFamilies) map.set(f.familyId, f);
+    return map;
+  }, [remoteFamilies]);
+
+  const remoteFamilyByTag = useMemo(() => {
+    const map = new Map<string, PublicFamily>();
+    for (const f of remoteFamilies) {
+      if (f.tag) map.set(f.tag.toUpperCase(), f);
+    }
+    return map;
+  }, [remoteFamilies]);
+
+  const resolveSenderFamily = useCallback(
+    (
+      uid?: string | null,
+      fallbackTag?: string,
+      fallbackLevel?: number,
+      fallbackWeekly?: string,
+    ) => {
+      if (uid === user.uid && social?.family?.joined) {
+        return {
+          tag: social.family.tag,
+          level: social.family.level,
+          weeklyTag:
+            social.family.weeklyTierTag ||
+            getWeeklyActivenessTier(social.family.lastWeekActiveness ?? 0).tag,
+        };
+      }
+      const prof = uid ? profileMap.get(uid) : undefined;
+      const byId = prof?.familyId ? remoteFamilyById.get(prof.familyId) : undefined;
+      const rawTag = fallbackTag || prof?.familyTag;
+      const byTag = !byId && rawTag ? remoteFamilyByTag.get(rawTag.toUpperCase()) : undefined;
+      const fam = byId || byTag;
+      return {
+        tag: fam?.tag || prof?.familyTag || fallbackTag,
+        level: fam?.level ?? prof?.familyLevel ?? fallbackLevel,
+        weeklyTag: fam?.weeklyTierTag || prof?.familyWeeklyTag || fallbackWeekly,
+      };
+    },
+    [user.uid, social?.family, profileMap, remoteFamilyById, remoteFamilyByTag],
+  );
 
   const celebrityUidSet = useMemo(() => {
     const top = [...leaderboard]
@@ -356,11 +409,11 @@ export function VoiceRoomView({
   // Room Customization & Settings State
   const [currentTitle, setCurrentTitle] = useState(room.title);
   const [currentCoverKey, setCurrentCoverKey] = useState<RoomCoverKey>(room.coverKey || 'lounge');
-  const [roomProfilePhoto, setRoomProfilePhoto] = useState<string | null>(() =>
-    loadRoomProfilePhoto(room.roomId),
+  const [roomProfilePhoto, setRoomProfilePhoto] = useState<string | null>(
+    () => room.roomCoverPhoto || loadRoomProfilePhoto(room.roomId),
   );
-  const [chatOff, setChatOff] = useState(false);
-  const [emoteOff, setEmoteOff] = useState(false);
+  const [chatOff, setChatOff] = useState(Boolean(room.chatOff));
+  const [emoteOff, setEmoteOff] = useState(Boolean(room.emoteOff));
   const [ownerSeatExited, setOwnerSeatExited] = useState(false);
   const [cloudPresence, setCloudPresence] = useState<RoomPresence[]>([]);
   const [cloudPresenceLoaded, setCloudPresenceLoaded] = useState(false);
@@ -436,14 +489,18 @@ export function VoiceRoomView({
   const [submittingReport, setSubmittingReport] = useState(false);
 
   // Room Menu & Settings Controls (Screenshot 1 & 2)
-  const [roomTag, setRoomTag] = useState<'Friends' | 'Music' | 'Game' | 'Chats'>('Friends');
+  const [roomTag, setRoomTag] = useState<'Friends' | 'Music' | 'Game' | 'Chats'>(
+    room.roomTag === 'Music' || room.roomTag === 'Game' || room.roomTag === 'Chats'
+      ? room.roomTag
+      : 'Friends',
+  );
   const [giftSoundsEnabled, setGiftSoundsEnabled] = useState(true);
-  const [roomAnnouncement, setRoomAnnouncement] = useState('');
+  const [roomAnnouncement, setRoomAnnouncement] = useState(room.roomAnnouncement || '');
   const [highQualityMode, setHighQualityMode] = useState(true);
-  const [banPhotoChat, setBanPhotoChat] = useState(false);
+  const [banPhotoChat, setBanPhotoChat] = useState(Boolean(room.banPhotoChat));
   const [passwordEnabled, setPasswordEnabled] = useState(false);
   const [roomPassword, setRoomPassword] = useState('');
-  const [manageEvent, setManageEvent] = useState(true);
+  const [manageEvent, setManageEvent] = useState(!room.emoteOff);
 
   // Feedback Toasts
   const [notice, setNotice] = useState<string | null>(null);
@@ -560,9 +617,6 @@ export function VoiceRoomView({
     roomEnteredAtRef.current = Date.now();
     awardedAuctionEndRef.current = 0;
     setRoomCharmLocal(room.charmTotal);
-    setCurrentTitle(room.title);
-    setCurrentCoverKey(room.coverKey || 'lounge');
-    setRoomProfilePhoto(loadRoomProfilePhoto(room.roomId));
     setHasRoomBadge(loadJoinedRoomBadges(user.uid).includes(room.roomId));
     setOwnerSeatExited(false);
     setCloudPresence([]);
@@ -573,17 +627,59 @@ export function VoiceRoomView({
       setPresenceReadyFallback(true);
     }, 4500);
     return () => window.clearTimeout(fallbackTimer);
-  }, [room.charmTotal, room.roomId, room.title, room.coverKey, user.uid]);
+  }, [room.roomId, user.uid]);
+
+  useEffect(() => {
+    setRoomCharmLocal(room.charmTotal);
+    setCurrentTitle(room.title);
+    setCurrentCoverKey(room.coverKey || 'lounge');
+    setRoomProfilePhoto(
+      room.roomCoverPhoto !== undefined
+        ? room.roomCoverPhoto || null
+        : loadRoomProfilePhoto(room.roomId),
+    );
+    if (
+      room.roomTag === 'Friends' ||
+      room.roomTag === 'Music' ||
+      room.roomTag === 'Game' ||
+      room.roomTag === 'Chats'
+    ) {
+      setRoomTag(room.roomTag);
+    }
+    if (room.roomAnnouncement !== undefined) setRoomAnnouncement(room.roomAnnouncement || '');
+    if (typeof room.chatOff === 'boolean') setChatOff(room.chatOff);
+    if (typeof room.emoteOff === 'boolean') {
+      setEmoteOff(room.emoteOff);
+      setManageEvent(!room.emoteOff);
+    }
+    if (typeof room.banPhotoChat === 'boolean') setBanPhotoChat(room.banPhotoChat);
+  }, [
+    room.roomId,
+    room.charmTotal,
+    room.title,
+    room.coverKey,
+    room.roomCoverPhoto,
+    room.roomTag,
+    room.roomAnnouncement,
+    room.chatOff,
+    room.emoteOff,
+    room.banPhotoChat,
+  ]);
 
   const handleUploadRoomProfilePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (!isHost && !activeAdminUids.has(user.uid)) {
+      showNotice('Only Room Owner or Admins can change Room Cover.');
+      return;
+    }
     try {
-      const compressed = await compressImageFile(file, 720, 0.78);
+      const compressed = await compressAvatarForCloud(file, 55000);
       saveRoomProfilePhoto(room.roomId, compressed);
       setRoomProfilePhoto(compressed);
-      showNotice('Room profile photo updated from gallery!');
+      await updateRoomDetails(room.roomId, { roomCoverPhoto: compressed });
+      showNotice('Room cover photo updated for everyone!');
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Failed to load room photo.');
     }
@@ -2041,6 +2137,19 @@ export function VoiceRoomView({
     return 0;
   };
 
+  const getUserFrameId = (uid?: string | null): string | null => {
+    if (!uid) return null;
+    if (uid === user.uid) return equippedFrameId || null;
+    return profileMap.get(uid)?.equippedFrameId || null;
+  };
+
+  const getUserBubbleId = (uid?: string | null): string | null => {
+    if (!uid) return null;
+    if (uid === user.uid) return equippedRoomBubbleId || null;
+    const prof = profileMap.get(uid);
+    return prof?.equippedRoomBubbleId || prof?.equippedChatBubbleId || null;
+  };
+
   const renderHostSeat = (compact = false) => (
     <div className="flex flex-col items-center justify-center shrink-0">
       {isHost && ownerSeatExited && !hostSeat ? (
@@ -2066,7 +2175,7 @@ export function VoiceRoomView({
           onClick={() => {
             setProfileTarget({
               uid: room.hostUid,
-              displayName: room.hostName || 'Owner',
+              displayName: profileMap.get(room.hostUid)?.displayName || room.hostName || 'Owner',
               photoURL: profileMap.get(room.hostUid)?.photoURL || room.hostPhoto,
             });
           }}
@@ -2081,7 +2190,7 @@ export function VoiceRoomView({
             <span className="text-[9px] font-semibold text-[#A9A4B2]">Away</span>
           </div>
           <p className="text-[10px] font-semibold text-[#A9A4B2] max-w-[96px] truncate">
-            {room.hostName || 'Owner Seat'}
+            {profileMap.get(room.hostUid)?.displayName || room.hostName || 'Owner Seat'}
           </p>
         </button>
       ) : (
@@ -2091,6 +2200,7 @@ export function VoiceRoomView({
               !hostSeat.muted &&
               (hostSeat.speaking || (isHostMine && micActive && localVolume > 0.08)),
           );
+          const hostFrameId = getUserFrameId(hostSeat?.userId || room.hostUid);
           return (
             <div className="flex flex-col items-center gap-0.5">
               <div className="relative">
@@ -2114,7 +2224,7 @@ export function VoiceRoomView({
                     } else {
                       setProfileTarget({
                         uid: room.hostUid,
-                        displayName: ownerPresence?.displayName || room.hostName || 'Owner',
+                        displayName: ownerPresence?.displayName || profileMap.get(room.hostUid)?.displayName || room.hostName || 'Owner',
                         photoURL: hostAvatar,
                       });
                     }
@@ -2124,7 +2234,9 @@ export function VoiceRoomView({
                   } rounded-full p-0.5 cursor-pointer transition-all ${
                     isHostSpeaking
                       ? 'bg-gradient-to-br from-[#F59E0B] via-[#FBBF24] to-[#FDE68A] ring-2 ring-[#F5B731]/85 animate-speaking-neon-pulse'
-                      : 'bg-gradient-to-br from-[#F5B731] via-[#EC4899] to-[#8B5CF6] shadow-[0_0_16px_rgba(245,183,49,0.28)]'
+                      : hostFrameId
+                        ? `bg-[#1A1224] ${getFrameRingClass(hostFrameId)}`
+                        : 'bg-gradient-to-br from-[#F5B731] via-[#EC4899] to-[#8B5CF6] shadow-[0_0_16px_rgba(245,183,49,0.28)]'
                   }`}
                 >
                   <div className="w-full h-full rounded-full bg-[#1A1224] overflow-hidden flex items-center justify-center">
@@ -2238,9 +2350,11 @@ export function VoiceRoomView({
               seat
                 ? isSeatSpeaking
                   ? 'ring-2 ring-[#F5B731]/90 bg-[#1B2C4A]/92 animate-speaking-neon-pulse'
-                  : isSeatAdmin
-                    ? 'ring-2 ring-[#60A5FA] bg-[#1B2C4A]/92 shadow-md'
-                    : 'ring-2 ring-[#F5B731] bg-[#1B2C4A]/92 shadow-md'
+                  : getUserFrameId(seat.userId)
+                    ? `${getFrameRingClass(getUserFrameId(seat.userId))} bg-[#1B2C4A]/92`
+                    : isSeatAdmin
+                      ? 'ring-2 ring-[#60A5FA] bg-[#1B2C4A]/92 shadow-md'
+                      : 'ring-2 ring-[#F5B731] bg-[#1B2C4A]/92 shadow-md'
                 : isLocked
                   ? 'bg-[#0F1B2E]/82 border-[1.5px] border-[#F43F5E]/45 text-[#FDA4AF]'
                   : 'bg-[#172848]/82 hover:bg-[#1E355E]/90 border-[1.5px] border-[#435D98]/75 text-white'
@@ -2389,14 +2503,23 @@ export function VoiceRoomView({
                 }}
               >
                 <span style={{ color: '#FFE6A3' }}>{g.senderName}</span>
-                {(g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag) && (
-                  <FamilyTagBadge
-                    tag={g.senderFamilyTag || profileMap.get(g.senderUid)?.familyTag}
-                    level={g.senderFamilyLevel ?? profileMap.get(g.senderUid)?.familyLevel}
-                    weeklyTag={g.senderWeeklyTag || profileMap.get(g.senderUid)?.familyWeeklyTag}
-                    size="xs"
-                  />
-                )}
+                {(() => {
+                  const fam = resolveSenderFamily(
+                    g.senderUid,
+                    g.senderFamilyTag,
+                    g.senderFamilyLevel,
+                    g.senderWeeklyTag,
+                  );
+                  if (!fam.tag) return null;
+                  return (
+                    <FamilyTagBadge
+                      tag={fam.tag}
+                      level={fam.level}
+                      weeklyTag={fam.weeklyTag}
+                      size="xs"
+                    />
+                  );
+                })()}
                 <span className="text-white/85 font-semibold">sent</span>
                 <span>
                   {g.giftName} {g.quantity > 1 ? `×${g.quantity}` : ''}
@@ -2540,6 +2663,7 @@ export function VoiceRoomView({
               <div className="mt-6 grid grid-cols-3 gap-3 sm:gap-5 w-full max-w-[340px]">
                 {recommendedRooms.map((rec) => {
                   const recPhoto =
+                    rec.roomCoverPhoto ||
                     loadRoomProfilePhoto(rec.roomId) ||
                     COVER_IMAGES[rec.coverKey] ||
                     COVER_IMAGES.lounge;
@@ -3129,7 +3253,9 @@ export function VoiceRoomView({
                             ownerSideSeat
                               ? isOwnerSideSpeaking
                                 ? 'ring-2 ring-[#F5B731]/85 bg-[#1B2C4A]/90 animate-speaking-neon-pulse'
-                                : 'ring-2 ring-[#EC4899] bg-[#1B2C4A]/90 shadow-md'
+                                : getUserFrameId(ownerSideSeat.userId)
+                                  ? `${getFrameRingClass(getUserFrameId(ownerSideSeat.userId))} bg-[#1B2C4A]/90`
+                                  : 'ring-2 ring-[#EC4899] bg-[#1B2C4A]/90 shadow-md'
                               : ownerSideSeatLocked
                                 ? 'bg-[#0F1B2E]/75 border-[1.5px] border-[#F43F5E]/45 text-[#FDA4AF]'
                                 : 'bg-[#172848]/78 hover:bg-[#1E355E]/85 border-[1.5px] border-[#435D98]/75 text-white shadow-[inset_0_2px_10px_rgba(255,255,255,0.06)]'
@@ -3351,9 +3477,15 @@ export function VoiceRoomView({
           <div className="w-full max-w-md mx-auto max-h-full overflow-y-auto space-y-1.5 pr-1">
             {messages.map((m) => {
               const senderProf = profileMap.get(m.senderUid);
-              const familyTag = m.senderFamilyTag || senderProf?.familyTag;
-              const familyLevel = m.senderFamilyLevel ?? senderProf?.familyLevel;
-              const familyWeeklyTag = m.senderWeeklyTag || senderProf?.familyWeeklyTag;
+              const resolvedFam = resolveSenderFamily(
+                m.senderUid,
+                m.senderFamilyTag,
+                m.senderFamilyLevel,
+                m.senderWeeklyTag,
+              );
+              const familyTag = resolvedFam.tag;
+              const familyLevel = resolvedFam.level;
+              const familyWeeklyTag = resolvedFam.weeklyTag;
               const senderVipLevel =
                 m.senderVipLevel ||
                 (m.senderUid === user.uid && vipActive ? vipLevel : undefined) ||
@@ -3465,7 +3597,7 @@ export function VoiceRoomView({
                         ? 'bg-[#1D4ED8]/30 text-[#DBEAFE] flex items-center gap-1.5 flex-wrap'
                         : m.kind === 'game'
                           ? 'bg-[#F5B731]/22 text-[#FEF3C7]'
-                          : 'bg-black/40 text-[#F7F5F0]'
+                          : getRoomBubbleClass(getUserBubbleId(m.senderUid))
                   }`}
                 >
                   {m.kind === 'system' ? (
@@ -3962,7 +4094,12 @@ export function VoiceRoomView({
                       key={tag}
                       type="button"
                       onClick={() => {
+                        if (!canModerate) {
+                          showNotice('Only Room Owner or Admins can change Room Tag.');
+                          return;
+                        }
                         setRoomTag(tag);
+                        void updateRoomDetails(room.roomId, { roomTag: tag });
                         showNotice(`Room tag set to ${tag}`);
                       }}
                       className={`h-8 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
@@ -4302,8 +4439,13 @@ export function VoiceRoomView({
                   label: 'Ban Text Chatting',
                   value: chatOff,
                   onToggle: () => {
+                    if (!canModerate) {
+                      showNotice('Only Room Owner or Admins can change chat settings.');
+                      return;
+                    }
                     const next = !chatOff;
                     setChatOff(next);
+                    void updateRoomDetails(room.roomId, { chatOff: next });
                     showNotice(next ? 'Text chatting banned' : 'Text chatting allowed');
                   },
                 },
@@ -4311,8 +4453,13 @@ export function VoiceRoomView({
                   label: 'Ban Photo Chatting',
                   value: banPhotoChat,
                   onToggle: () => {
+                    if (!canModerate) {
+                      showNotice('Only Room Owner or Admins can change chat settings.');
+                      return;
+                    }
                     const next = !banPhotoChat;
                     setBanPhotoChat(next);
+                    void updateRoomDetails(room.roomId, { banPhotoChat: next });
                     showNotice(next ? 'Photo chatting banned' : 'Photo chatting allowed');
                   },
                 },
@@ -4388,9 +4535,14 @@ export function VoiceRoomView({
                   role="switch"
                   aria-checked={manageEvent}
                   onClick={() => {
+                    if (!canModerate) {
+                      showNotice('Only Room Owner or Admins can toggle Manage event.');
+                      return;
+                    }
                     const next = !manageEvent;
                     setManageEvent(next);
                     setEmoteOff(!next);
+                    void updateRoomDetails(room.roomId, { emoteOff: !next });
                     showNotice(next ? 'Manage event enabled' : 'Manage event disabled');
                   }}
                   className={`relative w-12 h-7 rounded-full transition-colors cursor-pointer shrink-0 ${
@@ -4467,7 +4619,12 @@ export function VoiceRoomView({
                     <button
                       type="button"
                       onClick={async () => {
-                        if (isHost && currentTitle.trim().length >= 2) {
+                        if (!canModerate) {
+                          showNotice('Only Room Owner or Admins can change Room Title.');
+                          setSettingsSubSheet(null);
+                          return;
+                        }
+                        if (currentTitle.trim().length >= 2) {
                           try {
                             await updateRoomDetails(room.roomId, { title: currentTitle });
                           } catch {
@@ -4507,8 +4664,13 @@ export function VoiceRoomView({
                       <button
                         type="button"
                         onClick={() => {
+                          if (!canModerate) {
+                            showNotice('Only Room Owner or Admins can reset Room Cover.');
+                            return;
+                          }
                           saveRoomProfilePhoto(room.roomId, null);
                           setRoomProfilePhoto(null);
+                          void updateRoomDetails(room.roomId, { roomCoverPhoto: '' });
                           setSettingsSubSheet(null);
                           showNotice('Cover photo reset.');
                         }}
@@ -4533,18 +4695,25 @@ export function VoiceRoomView({
                     <button
                       type="button"
                       onClick={async () => {
+                        if (!canModerate) {
+                          showNotice('Only Room Owner or Admins can edit Announcement.');
+                          setSettingsSubSheet(null);
+                          return;
+                        }
                         setSettingsSubSheet(null);
-                        if (roomAnnouncement.trim()) {
+                        const trimmedAnn = roomAnnouncement.trim();
+                        await updateRoomDetails(room.roomId, { roomAnnouncement: trimmedAnn });
+                        if (trimmedAnn) {
                           const saved = await postRoomMessage(
                             room.roomId,
                             user,
-                            `Announcement: ${roomAnnouncement.trim()}`,
+                            `Announcement: ${trimmedAnn}`,
                             'system',
                           );
                           appendUniqueMessage(saved);
                           broadcastChat(saved);
                         }
-                        showNotice('Announcement updated!');
+                        showNotice('Announcement updated for everyone!');
                       }}
                       className="w-full h-11 rounded-xl bg-[#1EC8F5] text-white font-bold text-sm cursor-pointer"
                     >
@@ -4624,7 +4793,13 @@ export function VoiceRoomView({
                         key={t}
                         type="button"
                         onClick={() => {
+                          if (!canModerate) {
+                            showNotice('Only Room Owner or Admins can change Room Tag.');
+                            setSettingsSubSheet(null);
+                            return;
+                          }
                           setRoomTag(t);
+                          void updateRoomDetails(room.roomId, { roomTag: t });
                           setSettingsSubSheet(null);
                           showNotice(`Room tag: ${t}`);
                         }}
@@ -4648,13 +4823,16 @@ export function VoiceRoomView({
                         key={theme}
                         type="button"
                         onClick={async () => {
+                          if (!canModerate) {
+                            showNotice('Only Room Owner or Admins can change Room Background.');
+                            setSettingsSubSheet(null);
+                            return;
+                          }
                           setCurrentCoverKey(theme);
-                          if (isHost) {
-                            try {
-                              await updateRoomDetails(room.roomId, { coverKey: theme });
-                            } catch {
-                              // ignore
-                            }
+                          try {
+                            await updateRoomDetails(room.roomId, { coverKey: theme });
+                          } catch {
+                            // ignore
                           }
                           setSettingsSubSheet(null);
                           showNotice(`Background changed to ${theme}`);
@@ -6475,6 +6653,7 @@ export function VoiceRoomView({
           currentUser={user}
           room={room}
           rooms={allRooms}
+          remoteFamilies={remoteFamilies}
           leaderboard={leaderboard}
           publicProfile={leaderboard.find((p) => p.uid === profileTarget.uid)}
           isCelebrity={celebrityUidSet.has(profileTarget.uid)}

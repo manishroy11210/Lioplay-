@@ -327,7 +327,7 @@ export function ProfileCardModal({
     e.target.value = '';
     if (!file || !onUpdateBackground) return;
     try {
-      const compressed = await compressImageFile(file, 900, 0.78);
+      const compressed = await compressAvatarForCloud(file, 55000);
       onUpdateBackground(compressed);
       onToast?.('Cover photo updated!');
     } catch (err) {

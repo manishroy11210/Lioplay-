@@ -948,26 +948,41 @@
   }
 }
 
-/* VIP 1-5: Red on profile, shining glowing red in room */
+/* VIP 1-5: Shiny crimson shimmer on profile, bright glowing ruby shine in room */
 .vip-name-red-profile {
-  color: #dc2626;
-}
-
-.vip-name-red-room {
   background-image: linear-gradient(
     90deg,
-    #ff3b5c 0%,
-    #ef4444 26%,
-    #fecaca 50%,
-    #ff2e4c 72%,
-    #dc2626 90%,
-    #ff3b5c 100%
+    #991b1b 0%,
+    #dc2626 24%,
+    #fb7185 44%,
+    #fecdd3 52%,
+    #ef4444 68%,
+    #b91c1c 86%,
+    #991b1b 100%
   );
   background-size: 200% auto;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: vip-name-shimmer 2.3s linear infinite, vip-name-glow-red 1.9s ease-in-out infinite;
+  animation: vip-name-shimmer 2.3s linear infinite, vip-name-glow-red 2s ease-in-out infinite;
+}
+
+.vip-name-red-room {
+  background-image: linear-gradient(
+    90deg,
+    #ef4444 0%,
+    #ff3b5c 24%,
+    #ffe4e6 47%,
+    #ffffff 52%,
+    #fca5a5 58%,
+    #ff2e4c 78%,
+    #ef4444 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vip-name-shimmer 2.1s linear infinite, vip-name-glow-red 1.8s ease-in-out infinite;
 }
 
 /* VIP 6-8: Golden shining on both profile and room */
@@ -1092,6 +1107,7 @@
   .animate-vip-ref-ember-drift,
   .animate-vip-ref-core-pulse,
   .animate-vip-ref-laser-run,
+  .vip-name-red-profile,
   .vip-name-red-room,
   .vip-name-gold-profile,
   .vip-name-gold-room,

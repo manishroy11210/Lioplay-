@@ -9,7 +9,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { getEffectiveVipLevel, getVipLevel, type UserExtras } from '../lib/shopCatalog';
+import { getEffectiveVipLevel, getFrameRingClass, getVipLevel, type UserExtras } from '../lib/shopCatalog';
 import {
   getAllRankedFamilies,
   getMyFamilyWeeklyRank,
@@ -203,6 +203,7 @@ interface RankRow {
   celebrityDateLabel?: string;
   isCelebrity?: boolean;
   vipLevel?: number;
+  equippedFrameId?: string | null;
   levelNumber?: number;
   isLive?: boolean;
   isLocked?: boolean;
@@ -610,7 +611,11 @@ function PodiumRibbonCard({
               <div className="relative z-10 flex flex-col items-center">
                 <div
                   style={{ boxShadow: entry ? colors.glow : undefined }}
-                  className={`${isFirst ? 'w-[66px] h-[66px] sm:w-[76px] sm:h-[76px]' : 'w-[56px] h-[56px] sm:w-[66px] sm:h-[66px]'} rounded-full overflow-hidden ring-[2.5px] ${colors.ring} bg-[#120A1E]/90 flex items-center justify-center`}
+                  className={`${isFirst ? 'w-[66px] h-[66px] sm:w-[76px] sm:h-[76px]' : 'w-[56px] h-[56px] sm:w-[66px] sm:h-[66px]'} rounded-full overflow-hidden ${
+                    entry?.equippedFrameId
+                      ? getFrameRingClass(entry.equippedFrameId)
+                      : `ring-[2.5px] ${colors.ring}`
+                  } bg-[#120A1E]/90 flex items-center justify-center`}
                 >
                   {entry?.photoURL ? (
                     <img
@@ -919,34 +924,54 @@ export function RankingView({
           }
         }
 
-        return celebrityProfiles.map(({ profile: p, dateLabel, score }) => ({
-          id: p.uid,
-          name: p.displayName,
-          scoreValue: score,
-          photoURL: p.photoURL,
-          familyTag: p.familyTag,
-          weeklyTierTag: p.familyWeeklyTag,
-          isCelebrity: true,
-          celebrityDateLabel: dateLabel,
-          levelNumber: getCharmLevel(p.charmPoints),
-          vipLevel: p.vipActive ? p.vipLevel : undefined,
-        }));
+        const famById = new Map(remoteFamilies.map((f) => [f.familyId, f]));
+        const famByTag = new Map(remoteFamilies.map((f) => [(f.tag || '').toUpperCase(), f]));
+
+        return celebrityProfiles.map(({ profile: p, dateLabel, score }) => {
+          const matchedFam =
+            (p.familyId ? famById.get(p.familyId) : undefined) ||
+            (p.familyTag ? famByTag.get(p.familyTag.toUpperCase()) : undefined);
+          return {
+            id: p.uid,
+            name: p.displayName,
+            scoreValue: score,
+            photoURL: p.photoURL,
+            familyTag: matchedFam?.tag || p.familyTag,
+            familyLevel: matchedFam?.level ?? p.familyLevel,
+            weeklyTierTag: matchedFam?.weeklyTierTag || p.familyWeeklyTag,
+            isCelebrity: true,
+            celebrityDateLabel: dateLabel,
+            levelNumber: getCharmLevel(p.charmPoints),
+            vipLevel: p.vipActive ? p.vipLevel : undefined,
+            equippedFrameId: p.uid === user?.uid ? extras.equippedFrameId : p.equippedFrameId,
+          };
+        });
       }
 
-      return finalRows.map((p, idx) => ({
-        id: p.uid,
-        name: p.displayName,
-        scoreValue: getScore(p),
-        photoURL: p.photoURL,
-        familyTag: p.familyTag,
-        weeklyTierTag: p.familyWeeklyTag,
-        isCelebrity: topCelebrityUidSet.has(p.uid),
-        celebrityDateLabel: p.celebrityDates?.[0]
-          ? formatShortDayMonth(p.celebrityDates[0])
-          : formatShortDayMonth(-idx),
-        levelNumber: getCharmLevel(p.charmPoints),
-        vipLevel: p.vipActive ? p.vipLevel : undefined,
-      }));
+      const famById = new Map(remoteFamilies.map((f) => [f.familyId, f]));
+      const famByTag = new Map(remoteFamilies.map((f) => [(f.tag || '').toUpperCase(), f]));
+
+      return finalRows.map((p, idx) => {
+        const matchedFam =
+          (p.familyId ? famById.get(p.familyId) : undefined) ||
+          (p.familyTag ? famByTag.get(p.familyTag.toUpperCase()) : undefined);
+        return {
+          id: p.uid,
+          name: p.displayName,
+          scoreValue: getScore(p),
+          photoURL: p.photoURL,
+          familyTag: matchedFam?.tag || p.familyTag,
+          familyLevel: matchedFam?.level ?? p.familyLevel,
+          weeklyTierTag: matchedFam?.weeklyTierTag || p.familyWeeklyTag,
+          isCelebrity: topCelebrityUidSet.has(p.uid),
+          celebrityDateLabel: p.celebrityDates?.[0]
+            ? formatShortDayMonth(p.celebrityDates[0])
+            : formatShortDayMonth(-idx),
+          levelNumber: getCharmLevel(p.charmPoints),
+          vipLevel: p.vipActive ? p.vipLevel : undefined,
+          equippedFrameId: p.uid === user?.uid ? extras.equippedFrameId : p.equippedFrameId,
+        };
+      });
     }
 
     if (category === 'vip') {
@@ -1052,6 +1077,10 @@ export function RankingView({
             scoreValue: c.yesterdayGrowth,
             photoURL: c.photoURL,
             familyTag: c.familyTag,
+            equippedFrameId:
+              c.uid === user?.uid
+                ? extras.equippedFrameId
+                : leaderboard.find((p) => p.uid === c.uid)?.equippedFrameId,
             isCelebrity: true,
             celebrityDateLabel: formatShortDayMonth(yesterdayKey),
           });
@@ -1076,6 +1105,10 @@ export function RankingView({
             scoreValue: c.totalGrowth,
             photoURL: c.photoURL,
             familyTag: c.familyTag,
+            equippedFrameId:
+              c.uid === user?.uid
+                ? extras.equippedFrameId
+                : leaderboard.find((p) => p.uid === c.uid)?.equippedFrameId,
             isCelebrity: true,
             celebrityDateLabel: c.vipCelebrityDates?.[0]
               ? formatShortDayMonth(c.vipCelebrityDates[0])
@@ -1110,6 +1143,10 @@ export function RankingView({
           scoreValue: score,
           photoURL: c.photoURL,
           familyTag: c.familyTag,
+          equippedFrameId:
+            c.uid === user?.uid
+              ? extras.equippedFrameId
+              : leaderboard.find((p) => p.uid === c.uid)?.equippedFrameId,
           isCelebrity: topCelebrityUidSet.has(c.uid),
         }));
     }
@@ -1154,7 +1191,7 @@ export function RankingView({
             id: r.roomId,
             name: r.title,
             scoreValue: r.charmTotal,
-            photoURL: r.hostPhoto,
+            photoURL: r.roomCoverPhoto || r.hostPhoto,
             isLive: hasLive,
             roomRef: r,
           };
@@ -1629,7 +1666,11 @@ export function RankingView({
                         ) : (
                           <div
                             className={`relative w-12 h-12 sm:w-13 sm:h-13 rounded-full overflow-hidden shrink-0 flex items-center justify-center bg-[#120A1E]/70 ${
-                              item.photoURL ? getListRingClass(category, idx) : 'ring-1 ring-[#FDE68A]/45'
+                              item.equippedFrameId
+                                ? getFrameRingClass(item.equippedFrameId)
+                                : item.photoURL
+                                  ? getListRingClass(category, idx)
+                                  : 'ring-1 ring-[#FDE68A]/45'
                             }`}
                           >
                             {item.photoURL ? (

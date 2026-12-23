@@ -471,6 +471,30 @@ export function getFrameRingClass(frameId: string | null): string {
   }
 }
 
+export function getRoomBubbleClass(bubbleId?: string | null): string {
+  switch (bubbleId) {
+    case 'room_bubble_waves':
+    case 'shop_room_waves':
+      return 'bg-gradient-to-r from-[#0C4A6E]/92 via-[#0284C7]/85 to-[#0E7490]/92 border border-[#38BDF8]/65 text-[#E0F2FE] shadow-[0_2px_12px_rgba(56,189,248,0.3)]';
+    case 'bubble_ocean':
+    case 'shop_bubble_ocean':
+      return 'bg-gradient-to-r from-[#1E1B4B]/92 via-[#3730A3]/85 to-[#0369A1]/88 border border-[#818CF8]/60 text-[#E0E7FF] shadow-[0_2px_10px_rgba(129,140,248,0.28)]';
+    default:
+      return 'bg-black/40 text-[#F7F5F0]';
+  }
+}
+
+export function getShopTitleLabel(
+  equippedTitleId?: string | null,
+  profileTitle?: string | null,
+): string | null {
+  if (equippedTitleId === 'title_noble') return 'Noble';
+  if (profileTitle && profileTitle !== 'None' && profileTitle.trim()) {
+    return profileTitle.trim();
+  }
+  return null;
+}
+
 export interface UserGiftPackageItem {
   id: string;
   name: string;
@@ -901,6 +925,11 @@ export function awardBffTagExp(params: {
   }
 
   saveUserBffBonds(params.ownerUid, list);
+  try {
+    window.dispatchEvent(new CustomEvent('lio-bff-updated'));
+  } catch {
+    // ignore
+  }
   return { updatedList: list, bond };
 }
 
@@ -914,6 +943,11 @@ export function updateBffBondMotto(
     b.id === bondId ? { ...b, motto: motto.trim().slice(0, 80) || b.motto, updatedAt: Date.now() } : b,
   );
   saveUserBffBonds(ownerUid, next);
+  try {
+    window.dispatchEvent(new CustomEvent('lio-bff-updated'));
+  } catch {
+    // ignore
+  }
   return next;
 }
 

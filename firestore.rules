@@ -133,6 +133,9 @@ service cloud.firestore {
           'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
           'momentsCount', 'momentsSummary',
           'giftWallSummary', 'guardsSummary',
+          'profileBgUrl', 'equippedFrameId', 'equippedRingId', 'equippedEffectId',
+          'equippedChatBubbleId', 'equippedRoomBubbleId', 'equippedMomentsCardId',
+          'equippedTitleId', 'profileTitle', 'birthday', 'priceTag',
           'celebrityDates', 'vipCelebrityDates', 'banned', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
@@ -168,6 +171,17 @@ service cloud.firestore {
         && isOptionalString(data, 'momentsSummary', 3200)
         && isOptionalString(data, 'giftWallSummary', 2500)
         && isOptionalString(data, 'guardsSummary', 2500)
+        && isOptionalString(data, 'profileBgUrl', 60000)
+        && isOptionalString(data, 'equippedFrameId', 48)
+        && isOptionalString(data, 'equippedRingId', 48)
+        && isOptionalString(data, 'equippedEffectId', 48)
+        && isOptionalString(data, 'equippedChatBubbleId', 48)
+        && isOptionalString(data, 'equippedRoomBubbleId', 48)
+        && isOptionalString(data, 'equippedMomentsCardId', 48)
+        && isOptionalString(data, 'equippedTitleId', 48)
+        && isOptionalString(data, 'profileTitle', 40)
+        && isOptionalString(data, 'birthday', 20)
+        && isOptionalString(data, 'priceTag', 40)
         && (!('celebrityDates' in data) || (data.celebrityDates is list && data.celebrityDates.size() <= 31))
         && (!('vipCelebrityDates' in data) || (data.vipCelebrityDates is list && data.vipCelebrityDates.size() <= 31))
         && isOptionalBool(data, 'banned')
@@ -197,7 +211,22 @@ service cloud.firestore {
     }
 
     function isValidPublicProfileUpdate(data, userId) {
-      return (!('uid' in data) || (data.uid is string && data.uid == userId && isValidId(data.uid)))
+      return data.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'bio', 'charmPoints',
+          'charmLevel', 'giftsSentCount', 'giftsReceivedCount',
+          'charmDateKey', 'dailyCharmPoints', 'yesterdayCharmPoints',
+          'familyId', 'familyTag', 'familyName', 'familyLevel', 'familyWeeklyTag', 'familyRole',
+          'vipActive', 'vipLevel', 'vipExpiresAt',
+          'vipGrowth', 'vipGrowthDateKey', 'dailyVipGrowth', 'yesterdayVipGrowth',
+          'gender', 'region', 'partnerName', 'bffName', 'bffSummary',
+          'momentsCount', 'momentsSummary',
+          'giftWallSummary', 'guardsSummary',
+          'profileBgUrl', 'equippedFrameId', 'equippedRingId', 'equippedEffectId',
+          'equippedChatBubbleId', 'equippedRoomBubbleId', 'equippedMomentsCardId',
+          'equippedTitleId', 'profileTitle', 'birthday', 'priceTag',
+          'celebrityDates', 'vipCelebrityDates', 'banned', 'updatedAt'
+        ])
+        && (!('uid' in data) || (data.uid is string && data.uid == userId && isValidId(data.uid)))
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50))
         && (!('photoURL' in data) || isOptionalString(data, 'photoURL', 60000))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 140))
@@ -230,6 +259,17 @@ service cloud.firestore {
         && (!('momentsSummary' in data) || isOptionalString(data, 'momentsSummary', 3200))
         && (!('giftWallSummary' in data) || isOptionalString(data, 'giftWallSummary', 2500))
         && (!('guardsSummary' in data) || isOptionalString(data, 'guardsSummary', 2500))
+        && (!('profileBgUrl' in data) || isOptionalString(data, 'profileBgUrl', 60000))
+        && (!('equippedFrameId' in data) || isOptionalString(data, 'equippedFrameId', 48))
+        && (!('equippedRingId' in data) || isOptionalString(data, 'equippedRingId', 48))
+        && (!('equippedEffectId' in data) || isOptionalString(data, 'equippedEffectId', 48))
+        && (!('equippedChatBubbleId' in data) || isOptionalString(data, 'equippedChatBubbleId', 48))
+        && (!('equippedRoomBubbleId' in data) || isOptionalString(data, 'equippedRoomBubbleId', 48))
+        && (!('equippedMomentsCardId' in data) || isOptionalString(data, 'equippedMomentsCardId', 48))
+        && (!('equippedTitleId' in data) || isOptionalString(data, 'equippedTitleId', 48))
+        && (!('profileTitle' in data) || isOptionalString(data, 'profileTitle', 40))
+        && (!('birthday' in data) || isOptionalString(data, 'birthday', 20))
+        && (!('priceTag' in data) || isOptionalString(data, 'priceTag', 40))
         && (!('celebrityDates' in data) || (data.celebrityDates is list && data.celebrityDates.size() <= 31))
         && (!('vipCelebrityDates' in data) || (data.vipCelebrityDates is list && data.vipCelebrityDates.size() <= 31))
         && (!('banned' in data) || isOptionalBool(data, 'banned'))
@@ -294,6 +334,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'roomId', 'title', 'category', 'description', 'coverKey',
+          'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat',
           'hostUid', 'hostName', 'hostPhoto', 'charmTotal', 'seatCount',
           'status', 'isOwnerPinned', 'ownerOnline', 'lastLiveAt',
           'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt',
@@ -304,6 +345,12 @@ service cloud.firestore {
         && data.category in ['Music', 'Shayari', 'Games', 'Chai & Chat', 'Night Lounge']
         && data.description is string && data.description.size() <= 180
         && data.coverKey in ['lounge', 'music', 'courtyard', 'games']
+        && isOptionalString(data, 'roomCoverPhoto', 60000)
+        && isOptionalString(data, 'roomTag', 24)
+        && isOptionalString(data, 'roomAnnouncement', 180)
+        && isOptionalBool(data, 'chatOff')
+        && isOptionalBool(data, 'emoteOff')
+        && isOptionalBool(data, 'banPhotoChat')
         && data.hostUid is string && isValidId(data.hostUid)
         && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 50
         && isOptionalString(data, 'hostPhoto', 400)
@@ -468,7 +515,7 @@ service cloud.firestore {
         && data.barrier is number && data.barrier >= 0 && data.barrier <= 100000
         && data.crestColorFrom is string && data.crestColorFrom.size() <= 20
         && data.crestColorTo is string && data.crestColorTo.size() <= 20
-        && isOptionalString(data, 'iconUrl', 400)
+        && isOptionalString(data, 'iconUrl', 60000)
         && (!('weeklyRankOverride' in data) || (data.weeklyRankOverride is number && data.weeklyRankOverride >= 0 && data.weeklyRankOverride <= 10000))
         && data.updatedAt is timestamp;
     }
@@ -608,8 +655,17 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isSignedIn()
-        && (isAdmin() || isOwner(userId) || isSignedIn())
-        && (!('uid' in incoming()) || incoming().uid == userId);
+        && isValidPublicProfileUpdate(incoming(), userId)
+        && (!('uid' in incoming()) || incoming().uid == userId)
+        && (
+          isAdmin()
+          || isOwner(userId)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['giftsReceivedCount', 'updatedAt'])
+            && incoming().giftsReceivedCount >= existing().giftsReceivedCount
+            && incoming().giftsReceivedCount <= existing().giftsReceivedCount + 100
+          )
+        );
       allow delete: if false;
 
       match /moments/{momentId} {
@@ -647,13 +703,13 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'isOwnerPinned', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
-          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'charmTotal', 'status', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'isOwnerPinned', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'charmTotal', 'status', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
           || (existing().status == 'active' && existing().hostUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'status', 'ownerOnline', 'lastLiveAt', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'hostName', 'hostPhoto', 'status', 'ownerOnline', 'lastLiveAt', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
           || (existing().status == 'active'
             && exists(/databases/$(database)/documents/rooms/$(roomId)/roomAdmins/$(request.auth.uid))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'coverKey', 'roomCoverPhoto', 'roomTag', 'roomAnnouncement', 'chatOff', 'emoteOff', 'banPhotoChat', 'roomMode', 'youtubeVideoId', 'sideSeatEnabled', 'auctionState', 'liveStateAt', 'updatedAt']))
           || (existing().status == 'active'
             && ('roomMode' in existing())
             && existing().roomMode == 'auction'

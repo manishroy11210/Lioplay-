@@ -200,18 +200,26 @@ function LioPlayApp() {
   const [rankingBackTab, setRankingBackTab] = useState<'home' | 'family' | 'other'>('home');
   const [dayTick, setDayTick] = useState(() => getTodayDateKey());
   const [weekTick, setWeekTick] = useState(() => getCurrentWeekKey());
+  const [bffSyncTick, setBffSyncTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   const initialVersionRef = useRef<string | null>(null);
   const reloadingRef = useRef(false);
   const skipNextCloudFamilySyncRef = useRef(false);
   const lastLocalFamilyMutationRef = useRef(0);
+  const lastLocalExtrasMutationRef = useRef(0);
   const lastBannerSeenRef = useRef<string>('');
   const claimingGiftIdsRef = useRef<Set<string>>(new Set());
   const isSuperAdminRef = useRef<boolean>(false);
   const vipRemoteSyncedUidRef = useRef<string | null>(null);
   const lastShowcaseHashRef = useRef<string>('');
   const syncedMomentIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const onBffUpdated = () => setBffSyncTick((v) => v + 1);
+    window.addEventListener('lio-bff-updated', onBffUpdated);
+    return () => window.removeEventListener('lio-bff-updated', onBffUpdated);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -653,6 +661,8 @@ function LioPlayApp() {
         setIsAdmin(false);
         isSuperAdminRef.current = false;
         vipRemoteSyncedUidRef.current = null;
+        lastShowcaseHashRef.current = '';
+        syncedMomentIdsRef.current.clear();
         setIsSuperAdmin(false);
         setAdminPermissions({
           ...DEFAULT_SUB_ADMIN_PERMISSIONS,
@@ -734,13 +744,55 @@ function LioPlayApp() {
         const mergedDaily = isRemoteReset ? 0 : Math.max(localDaily, remoteDaily);
         const mergedYest = isRemoteReset ? 0 : Math.max(localYest, remoteYest);
 
+        const canHydrateCosmetics = Date.now() - lastLocalExtrasMutationRef.current > 4000;
+        const nextBgUrl =
+          canHydrateCosmetics && remotePub.profileBgUrl !== undefined
+            ? remotePub.profileBgUrl || null
+            : prev.profileBgUrl;
+        const nextFrameId =
+          canHydrateCosmetics && remotePub.equippedFrameId !== undefined
+            ? remotePub.equippedFrameId || null
+            : prev.equippedFrameId;
+        const nextRingId =
+          canHydrateCosmetics && remotePub.equippedRingId !== undefined
+            ? remotePub.equippedRingId || null
+            : prev.equippedRingId;
+        const nextEffectId =
+          canHydrateCosmetics && remotePub.equippedEffectId !== undefined
+            ? remotePub.equippedEffectId || null
+            : prev.equippedEffectId;
+        const nextChatBubbleId =
+          canHydrateCosmetics && remotePub.equippedChatBubbleId !== undefined
+            ? remotePub.equippedChatBubbleId || null
+            : prev.equippedChatBubbleId;
+        const nextRoomBubbleId =
+          canHydrateCosmetics && remotePub.equippedRoomBubbleId !== undefined
+            ? remotePub.equippedRoomBubbleId || null
+            : prev.equippedRoomBubbleId;
+        const nextMomentsCardId =
+          canHydrateCosmetics && remotePub.equippedMomentsCardId !== undefined
+            ? remotePub.equippedMomentsCardId || null
+            : prev.equippedMomentsCardId;
+        const nextTitleId =
+          canHydrateCosmetics && remotePub.equippedTitleId !== undefined
+            ? remotePub.equippedTitleId || null
+            : prev.equippedTitleId;
+
         if (
           prev.vipActive === nextVipActive &&
           (prev.vipLevel ?? 0) === nextVipLevel &&
           (prev.vipExpiresAt ?? null) === nextVipExpiresAt &&
           prev.vipGrowth === mergedGrowth &&
           (prev.dailyVipGrowth ?? 0) === mergedDaily &&
-          (prev.yesterdayVipGrowth ?? 0) === mergedYest
+          (prev.yesterdayVipGrowth ?? 0) === mergedYest &&
+          prev.profileBgUrl === nextBgUrl &&
+          prev.equippedFrameId === nextFrameId &&
+          prev.equippedRingId === nextRingId &&
+          prev.equippedEffectId === nextEffectId &&
+          prev.equippedChatBubbleId === nextChatBubbleId &&
+          prev.equippedRoomBubbleId === nextRoomBubbleId &&
+          prev.equippedMomentsCardId === nextMomentsCardId &&
+          prev.equippedTitleId === nextTitleId
         ) {
           return prev;
         }
@@ -753,10 +805,85 @@ function LioPlayApp() {
           vipGrowthDateKey: getTodayDateKey(),
           dailyVipGrowth: mergedDaily,
           yesterdayVipGrowth: mergedYest,
+          profileBgUrl: nextBgUrl,
+          equippedFrameId: nextFrameId,
+          equippedRingId: nextRingId,
+          equippedEffectId: nextEffectId,
+          equippedChatBubbleId: nextChatBubbleId,
+          equippedRoomBubbleId: nextRoomBubbleId,
+          equippedMomentsCardId: nextMomentsCardId,
+          equippedTitleId: nextTitleId,
         };
         saveUserExtras(uid, updated);
         return updated;
       });
+
+      if (Date.now() - lastLocalFamilyMutationRef.current > 4000) {
+        setSocial((prev) => {
+          const nextGender =
+            remotePub.gender === 'Male' ||
+            remotePub.gender === 'Female' ||
+            remotePub.gender === 'Other' ||
+            remotePub.gender === 'Prefer not to say'
+              ? remotePub.gender
+              : prev.profileMeta.gender;
+          const nextRegion =
+            remotePub.region !== undefined && remotePub.region !== ''
+              ? remotePub.region
+              : prev.profileMeta.region;
+          const nextSignature =
+            remotePub.bio !== undefined && remotePub.bio !== ''
+              ? remotePub.bio
+              : prev.profileMeta.signature;
+          const nextBirthday =
+            remotePub.birthday !== undefined
+              ? remotePub.birthday || prev.profileMeta.birthday
+              : prev.profileMeta.birthday;
+          const nextPriceTag =
+            remotePub.priceTag !== undefined && remotePub.priceTag !== ''
+              ? remotePub.priceTag
+              : prev.profileMeta.priceTag;
+          const nextTitle =
+            remotePub.profileTitle !== undefined && remotePub.profileTitle !== ''
+              ? remotePub.profileTitle
+              : prev.profileMeta.title;
+          const nextPartner =
+            remotePub.partnerName !== undefined
+              ? remotePub.partnerName || undefined
+              : prev.partnerName;
+          const nextBff =
+            remotePub.bffName !== undefined ? remotePub.bffName || undefined : prev.bffName;
+
+          if (
+            prev.profileMeta.gender === nextGender &&
+            prev.profileMeta.region === nextRegion &&
+            prev.profileMeta.signature === nextSignature &&
+            prev.profileMeta.birthday === nextBirthday &&
+            prev.profileMeta.priceTag === nextPriceTag &&
+            prev.profileMeta.title === nextTitle &&
+            prev.partnerName === nextPartner &&
+            prev.bffName === nextBff
+          ) {
+            return prev;
+          }
+          const updatedSocial: SocialStoreData = {
+            ...prev,
+            partnerName: nextPartner,
+            bffName: nextBff,
+            profileMeta: {
+              ...prev.profileMeta,
+              gender: nextGender,
+              region: nextRegion,
+              signature: nextSignature,
+              birthday: nextBirthday,
+              priceTag: nextPriceTag,
+              title: nextTitle,
+            },
+          };
+          saveSocialStore(uid, updatedSocial);
+          return updatedSocial;
+        });
+      }
     });
     const unsubLeaderboard = subscribeToLeaderboard((list) => {
       setLeaderboard(list);
@@ -806,6 +933,10 @@ function LioPlayApp() {
           match.barrier !== prev.family.barrier ||
           match.name !== prev.family.name ||
           match.tag !== prev.family.tag ||
+          (match.motto || '') !== (prev.family.announcement || '') ||
+          (match.iconUrl || '') !== (prev.family.iconUrl || '') ||
+          (match.crestColorFrom || '') !== (prev.family.crestColorFrom || '') ||
+          (match.crestColorTo || '') !== (prev.family.crestColorTo || '') ||
           (match.weekKey || currentWeek) !== (prev.family.weekKey || currentWeek);
         if (!changed) return prev;
         skipNextCloudFamilySyncRef.current = true;
@@ -815,6 +946,10 @@ function LioPlayApp() {
             ...prev.family,
             name: match.name,
             tag: match.tag,
+            announcement: match.motto || prev.family.announcement,
+            iconUrl: match.iconUrl !== undefined ? match.iconUrl || undefined : prev.family.iconUrl,
+            crestColorFrom: match.crestColorFrom || prev.family.crestColorFrom,
+            crestColorTo: match.crestColorTo || prev.family.crestColorTo,
             level: match.level,
             activeness: match.activeness,
             weeklyActiveness: rolledWeekly,
@@ -1136,6 +1271,9 @@ function LioPlayApp() {
       const payload = {
         gender: social.profileMeta.gender || 'Prefer not to say',
         region: social.profileMeta.region || 'India',
+        birthday: social.profileMeta.birthday || '',
+        priceTag: social.profileMeta.priceTag || '100 Flowers',
+        profileTitle: social.profileMeta.title || 'None',
         partnerName: social.partnerName || '',
         bffName: social.bffName || '',
         bffSummary,
@@ -1143,6 +1281,15 @@ function LioPlayApp() {
         momentsSummary,
         giftWallSummary,
         guardsSummary,
+        profileBgUrl:
+          extras.profileBgUrl && extras.profileBgUrl.length <= 58000 ? extras.profileBgUrl : '',
+        equippedFrameId: extras.equippedFrameId || '',
+        equippedRingId: extras.equippedRingId || '',
+        equippedEffectId: extras.equippedEffectId || '',
+        equippedChatBubbleId: extras.equippedChatBubbleId || '',
+        equippedRoomBubbleId: extras.equippedRoomBubbleId || '',
+        equippedMomentsCardId: extras.equippedMomentsCardId || '',
+        equippedTitleId: extras.equippedTitleId || '',
       };
       const hash = JSON.stringify(payload);
       if (hash !== lastShowcaseHashRef.current) {
@@ -1182,9 +1329,21 @@ function LioPlayApp() {
     user?.charmPoints,
     social.profileMeta.gender,
     social.profileMeta.region,
+    social.profileMeta.birthday,
+    social.profileMeta.priceTag,
+    social.profileMeta.title,
     social.partnerName,
     social.bffName,
     social.moments,
+    extras.profileBgUrl,
+    extras.equippedFrameId,
+    extras.equippedRingId,
+    extras.equippedEffectId,
+    extras.equippedChatBubbleId,
+    extras.equippedRoomBubbleId,
+    extras.equippedMomentsCardId,
+    extras.equippedTitleId,
+    bffSyncTick,
     giftsReceived,
     leaderboard,
   ]);
@@ -1788,6 +1947,7 @@ function LioPlayApp() {
 
   const handleUpdateExtras = useCallback(
     (updater: (prev: UserExtras) => UserExtras) => {
+      lastLocalExtrasMutationRef.current = Date.now();
       setExtras((prev) => {
         const next = updater(prev);
         if (user) saveUserExtras(user.uid, next);
@@ -2155,12 +2315,15 @@ function LioPlayApp() {
       {/* Persistent Live Voice Room (Full-Screen OR Minimized Floating Bar) */}
       {activeRoom && user && !(user?.banned && !isAdmin) && (
         <VoiceRoomView
-          room={activeRoom}
+          room={rooms.find((r) => r.roomId === activeRoom.roomId) || activeRoom}
           user={user}
           customAvatarUrl={extras.customAvatarUrl}
           giftPackage={extras.giftPackage}
           leaderboard={leaderboard}
+          remoteFamilies={remoteFamilies}
           social={social}
+          equippedFrameId={extras.equippedFrameId}
+          equippedRoomBubbleId={extras.equippedRoomBubbleId || extras.equippedChatBubbleId}
           appOwnerUids={appOwnerUids}
           liveRoomUsers={liveRoomUsers}
           rooms={rooms}
@@ -2273,6 +2436,7 @@ function LioPlayApp() {
             rooms={rooms}
             recentRoomIds={recentRoomIds}
             liveCounts={liveCounts}
+            leaderboard={leaderboard}
             loading={roomsLoading}
             user={user}
             isSuperAdmin={isSuperAdmin}

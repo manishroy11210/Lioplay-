@@ -126,6 +126,17 @@ export interface PublicProfile {
   guardsSummary?: string;
   celebrityDates?: string[];
   vipCelebrityDates?: string[];
+  profileBgUrl?: string;
+  equippedFrameId?: string;
+  equippedRingId?: string;
+  equippedEffectId?: string;
+  equippedChatBubbleId?: string;
+  equippedRoomBubbleId?: string;
+  equippedMomentsCardId?: string;
+  equippedTitleId?: string;
+  profileTitle?: string;
+  birthday?: string;
+  priceTag?: string;
   banned?: boolean;
   updatedAt?: number;
 }
@@ -162,6 +173,12 @@ export interface VoiceRoom {
   sideSeatEnabled?: boolean;
   auctionState?: AuctionState | null;
   liveStateAt?: number;
+  roomCoverPhoto?: string;
+  roomTag?: string;
+  roomAnnouncement?: string;
+  chatOff?: boolean;
+  emoteOff?: boolean;
+  banPhotoChat?: boolean;
   createdAt?: number;
   updatedAt?: number;
 }

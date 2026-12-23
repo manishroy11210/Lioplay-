@@ -34,7 +34,7 @@ import {
   fetchPublicUserGiftsReceived,
   subscribeToPublicProfile,
 } from '../lib/firestoreService';
-import { getEffectiveVipLevel } from '../lib/shopCatalog';
+import { getEffectiveVipLevel, getFrameRingClass, getShopTitleLabel } from '../lib/shopCatalog';
 import {
   fetchFriendConnections,
   getRelationshipWithUser,
@@ -259,6 +259,9 @@ export function RoomMemberProfileModal({
     }
     return null;
   }, [inFamily, remoteFamilies, resolvedProfile?.familyId, resolvedProfile?.familyTag]);
+
+  const titleLabel = getShopTitleLabel(resolvedProfile?.equippedTitleId, resolvedProfile?.profileTitle);
+  const frameRingCls = resolvedProfile?.equippedFrameId ? getFrameRingClass(resolvedProfile.equippedFrameId) : '';
 
   // Advanced Voice Rooms hosted by this user
   const userRooms = useMemo(() => {
@@ -539,10 +542,10 @@ export function RoomMemberProfileModal({
                 {/* Top Cover Banner */}
                 <div className="relative h-44 bg-gradient-to-br from-[#A78BFA] via-[#8E9EF2] to-[#C4B5FD] overflow-hidden">
                   <img
-                    src={avatar || COVER_IMAGES.lounge}
+                    src={resolvedProfile?.profileBgUrl || avatar || COVER_IMAGES.lounge}
                     alt={name}
                     referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover object-center opacity-80"
+                    className="w-full h-full object-cover object-center opacity-85"
                   />
                   <div
                     className="absolute inset-0 bg-gradient-to-b from-black/30 via-transparent to-[#6E6796]/40"
@@ -572,7 +575,11 @@ export function RoomMemberProfileModal({
                 <div className="relative -mt-6 rounded-t-[26px] bg-white px-4 pt-2 pb-6 space-y-5">
                   {/* 1. Avatar + Name + Region */}
                   <div className="flex items-end gap-3 -mt-11">
-                    <div className="w-[82px] h-[82px] rounded-full overflow-hidden bg-white ring-4 ring-white shadow-md shrink-0">
+                    <div
+                      className={`w-[82px] h-[82px] rounded-full overflow-hidden bg-white shadow-md shrink-0 ${
+                        frameRingCls || 'ring-4 ring-white'
+                      }`}
+                    >
                       <img
                         src={avatar}
                         alt={name}
@@ -623,11 +630,16 @@ export function RoomMemberProfileModal({
                           <span>Celebrity</span>
                         </span>
                       )}
+                      {titleLabel && (
+                        <span className="inline-flex items-center gap-1 h-[22px] px-2 rounded-md bg-gradient-to-r from-[#F43F5E] to-[#E11D48] text-white text-[10.5px] font-extrabold shadow-xs">
+                          <span>{titleLabel}</span>
+                        </span>
+                      )}
                       {inFamily && (
                         <FamilyTagBadge
-                          tag={resolvedProfile?.familyTag || 'FAMILY'}
-                          level={resolvedProfile?.familyLevel ?? matchedFamily?.level}
-                          weeklyTag={resolvedProfile?.familyWeeklyTag || matchedFamily?.weeklyTierTag}
+                          tag={matchedFamily?.tag || resolvedProfile?.familyTag || 'FAMILY'}
+                          level={matchedFamily?.level ?? resolvedProfile?.familyLevel}
+                          weeklyTag={matchedFamily?.weeklyTierTag || resolvedProfile?.familyWeeklyTag}
                           size="sm"
                           glow
                         />
@@ -807,12 +819,28 @@ export function RoomMemberProfileModal({
                     </button>
                   </section>
 
-                  {/* 7. Signature */}
-                  <section className="space-y-1.5">
+                  {/* 7. Signature & Public Info */}
+                  <section className="space-y-2">
                     <h3 className="text-[16px] font-bold text-[#1E1E2E]">Signature</h3>
                     <p className="text-[13.5px] leading-relaxed text-[#4B5563] whitespace-pre-wrap break-words">
                       {signature || 'No signature added yet.'}
                     </p>
+                    {(resolvedProfile?.birthday || resolvedProfile?.priceTag) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {resolvedProfile?.birthday && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F5F6FA] border border-[#E5E7EB] text-[11px] font-semibold text-[#4B5563]">
+                            <span>🎂</span>
+                            <span>{resolvedProfile.birthday}</span>
+                          </span>
+                        )}
+                        {resolvedProfile?.priceTag && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[11px] font-bold text-[#B45309]">
+                            <span>🏷️</span>
+                            <span>{resolvedProfile.priceTag}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </section>
 
                   {/* 8. BFF Tag List */}
@@ -904,7 +932,7 @@ export function RoomMemberProfileModal({
                               className="w-10 h-10 rounded-xl overflow-hidden bg-[#F1F5F9] border border-white shadow-xs cursor-pointer hover:scale-105 transition-transform"
                             >
                               <img
-                                src={COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
+                                src={r.roomCoverPhoto || COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
                                 alt={r.title}
                                 referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
@@ -933,7 +961,7 @@ export function RoomMemberProfileModal({
                             className="w-full rounded-2xl bg-[#FAFBFD] border border-[#EEF0F4] p-2.5 flex items-center gap-3 text-left cursor-pointer hover:bg-[#F3F5FA]"
                           >
                             <img
-                              src={COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
+                              src={r.roomCoverPhoto || COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
                               alt={r.title}
                               referrerPolicy="no-referrer"
                               className="w-12 h-12 rounded-xl object-cover shrink-0"
@@ -989,16 +1017,16 @@ export function RoomMemberProfileModal({
                         </div>
                         <div className="min-w-0 space-y-1.5">
                           <p className="text-[15px] font-extrabold text-[#1E1E2E] truncate">
-                            {resolvedProfile?.familyName || matchedFamily?.name || resolvedProfile?.familyTag}
+                            {matchedFamily?.name || resolvedProfile?.familyName || resolvedProfile?.familyTag}
                           </p>
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#22C55E] text-white text-[10px] font-extrabold tabular-nums">
-                              {resolvedProfile?.familyLevel || matchedFamily?.level || 1}
+                              {matchedFamily?.level ?? resolvedProfile?.familyLevel ?? 1}
                             </span>
                             <FamilyTagBadge
-                              tag={resolvedProfile?.familyTag || matchedFamily?.tag || 'FAMILY'}
-                              level={resolvedProfile?.familyLevel ?? matchedFamily?.level}
-                              weeklyTag={resolvedProfile?.familyWeeklyTag || matchedFamily?.weeklyTierTag}
+                              tag={matchedFamily?.tag || resolvedProfile?.familyTag || 'FAMILY'}
+                              level={matchedFamily?.level ?? resolvedProfile?.familyLevel}
+                              weeklyTag={matchedFamily?.weeklyTierTag || resolvedProfile?.familyWeeklyTag}
                               size="xs"
                               glow
                             />
@@ -1453,7 +1481,9 @@ export function RoomMemberProfileModal({
           type="button"
           onClick={handleOpenMainProfile}
           aria-label={`Open ${name}'s main profile`}
-          className="absolute -top-11 left-1/2 -translate-x-1/2 w-[88px] h-[88px] rounded-full p-1 bg-gradient-to-br from-[#FDE68A] via-[#F59E0B] to-[#FBBF24] shadow-xl cursor-pointer hover:scale-105 transition-transform"
+          className={`absolute -top-11 left-1/2 -translate-x-1/2 w-[88px] h-[88px] rounded-full p-1 shadow-xl cursor-pointer hover:scale-105 transition-transform ${
+            frameRingCls ? `bg-white ${frameRingCls}` : 'bg-gradient-to-br from-[#FDE68A] via-[#F59E0B] to-[#FBBF24]'
+          }`}
         >
           <img
             src={avatar || COVER_IMAGES.lounge}
@@ -1517,9 +1547,9 @@ export function RoomMemberProfileModal({
             </span>
             {resolvedProfile?.familyTag && (
               <FamilyTagBadge
-                tag={resolvedProfile.familyTag}
-                level={resolvedProfile.familyLevel ?? matchedFamily?.level}
-                weeklyTag={resolvedProfile.familyWeeklyTag || matchedFamily?.weeklyTierTag}
+                tag={matchedFamily?.tag || resolvedProfile.familyTag}
+                level={matchedFamily?.level ?? resolvedProfile.familyLevel}
+                weeklyTag={matchedFamily?.weeklyTierTag || resolvedProfile.familyWeeklyTag}
                 size="xs"
                 glow
               />

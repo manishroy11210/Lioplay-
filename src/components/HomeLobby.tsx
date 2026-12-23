@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { COVER_IMAGES, getCharmTierInfo } from '../lib/catalog';
+import { getFrameRingClass } from '../lib/shopCatalog';
 import type { PublicProfile, UserAccount, VoiceRoom } from '../types';
 import { LioCoinIcon } from './LioCoinIcon';
 import { FriendsDomeIcon, RankingDomeIcon, TasksDomeIcon } from './CustomIcons';
@@ -87,6 +88,7 @@ export function HomeLobby({
       uid: string;
       displayName: string;
       photoURL?: string;
+      equippedFrameId?: string;
       charmLevel: number;
       activeRoom: VoiceRoom;
     }> = [];
@@ -109,6 +111,7 @@ export function HomeLobby({
           uid,
           displayName: prof?.displayName || (isHost ? room.hostName : 'Member'),
           photoURL: prof?.photoURL || (isHost ? room.hostPhoto : undefined),
+          equippedFrameId: prof?.equippedFrameId,
           charmLevel: prof?.charmLevel || 1,
           activeRoom: room,
         });
@@ -127,6 +130,7 @@ export function HomeLobby({
         uid,
         displayName: prof?.displayName || room.hostName || 'Owner',
         photoURL: prof?.photoURL || room.hostPhoto,
+        equippedFrameId: prof?.equippedFrameId,
         charmLevel: prof?.charmLevel || 1,
         activeRoom: room,
       });
@@ -495,7 +499,13 @@ export function HomeLobby({
                       }}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
                     >
-                      <div className="relative w-10 h-10 rounded-full bg-[#2F2129] flex items-center justify-center overflow-hidden shrink-0 ring-1 ring-white/10">
+                      <div
+                        className={`relative w-10 h-10 rounded-full bg-[#2F2129] flex items-center justify-center overflow-hidden shrink-0 ${
+                          friend.equippedFrameId
+                            ? getFrameRingClass(friend.equippedFrameId)
+                            : 'ring-1 ring-white/10'
+                        }`}
+                      >
                         {friend.photoURL ? (
                           <img
                             src={friend.photoURL}

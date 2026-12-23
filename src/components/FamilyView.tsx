@@ -48,7 +48,7 @@ import {
   type FamilyShopItem,
   type GachaRewardItem,
 } from '../lib/familyData';
-import { compressImageFile } from '../lib/imagePicker';
+import { compressAvatarForCloud } from '../lib/imagePicker';
 import type {
   UserExtras,
   UserGiftPackageItem,
@@ -537,7 +537,7 @@ export function FamilyView({
     e.target.value = '';
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file, 320, 0.8);
+      const compressed = await compressAvatarForCloud(file, 55000);
       if (mode === 'create') {
         setNewFamIconUrl(compressed);
         onToast('Family photo selected!');

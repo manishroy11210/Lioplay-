@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { COVER_IMAGES, format10DigitId } from '../lib/catalog';
 import { getWeeklyActivenessTier } from '../lib/dateKeys';
+import { loadRoomProfilePhoto } from '../lib/shopCatalog';
 import {
   fetchFriendConnections,
   findProfilesByQuery,
@@ -977,25 +978,34 @@ export function ChatsView({
                   No active group rooms right now.
                 </p>
               ) : (
-                rooms.map((room) => (
-                  <button
-                    key={room.roomId}
-                    type="button"
-                    onClick={() => onSelectRoom(room)}
-                    className="w-full py-2.5 px-2 rounded-xl hover:bg-[#FAFBFD] flex items-center gap-3 text-left cursor-pointer"
-                  >
-                    <img
-                      src={COVER_IMAGES[room.coverKey]}
-                      alt={room.title}
-                      referrerPolicy="no-referrer"
-                      className="w-11 h-11 rounded-full object-cover shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-[#1E1E2E] truncate">{room.title}</p>
-                      <p className="text-[11px] text-[#9CA3AF] truncate">Host: {room.hostName}</p>
-                    </div>
-                  </button>
-                ))
+                rooms.map((room) => {
+                  const hostProf = leaderboard.find((p) => p.uid === room.hostUid);
+                  return (
+                    <button
+                      key={room.roomId}
+                      type="button"
+                      onClick={() => onSelectRoom(room)}
+                      className="w-full py-2.5 px-2 rounded-xl hover:bg-[#FAFBFD] flex items-center gap-3 text-left cursor-pointer"
+                    >
+                      <img
+                        src={
+                          room.roomCoverPhoto ||
+                          loadRoomProfilePhoto(room.roomId) ||
+                          COVER_IMAGES[room.coverKey]
+                        }
+                        alt={room.title}
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-11 rounded-full object-cover shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-[#1E1E2E] truncate">{room.title}</p>
+                        <p className="text-[11px] text-[#9CA3AF] truncate">
+                          Host: {hostProf?.displayName || room.hostName}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })
               )}
             </div>
           )}
