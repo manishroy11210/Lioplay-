@@ -231,9 +231,26 @@ export function MultiplayerHub({
       };
     };
 
+    const handleWake = () => {
+      if (unmountedRef.current) return;
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const cur = wsRef.current;
+      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+        if (reconnectRef.current) {
+          window.clearTimeout(reconnectRef.current);
+          reconnectRef.current = null;
+        }
+        connect();
+      }
+    };
+
+    window.addEventListener('online', handleWake);
+    document.addEventListener('visibilitychange', handleWake);
     connect();
     return () => {
       unmountedRef.current = true;
+      window.removeEventListener('online', handleWake);
+      document.removeEventListener('visibilitychange', handleWake);
       if (reconnectRef.current) window.clearTimeout(reconnectRef.current);
       if (wsRef.current) {
         wsRef.current.close();

@@ -45,20 +45,34 @@ export function DirectChatModal({
   onToast,
 }: DirectChatModalProps) {
   const [messages, setMessages] = useState<DirectMessageRecord[]>([]);
+  const [loading, setLoading] = useState(true);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [activeMsgMenuId, setActiveMsgMenuId] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   // Subscribe to real-time direct messages
   useEffect(() => {
-    const unsub = subscribeToDirectMessages(currentUser.uid, friend.uid, (list) => {
-      setMessages(list);
-    });
+    setLoading(true);
+    const unsub = subscribeToDirectMessages(
+      currentUser.uid,
+      friend.uid,
+      (list) => {
+        setMessages(list);
+        setLoading(false);
+      },
+      () => {
+        setLoading(false);
+        onToastRef.current?.('Could not load messages. Please try again.');
+      },
+    );
     return unsub;
   }, [currentUser.uid, friend.uid]);
 
@@ -76,6 +90,20 @@ export function DirectChatModal({
     setSending(true);
     setInputText('');
 
+    const optimisticMsg: DirectMessageRecord = {
+      messageId: `local_${Date.now()}`,
+      conversationId: '',
+      fromUid: currentUser.uid,
+      toUid: friend.uid,
+      senderUid: currentUser.uid,
+      senderName: currentUser.displayName,
+      senderPhoto: currentUser.photoURL,
+      text,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    setMessages((prev) => [...prev, optimisticMsg]);
+
     try {
       await sendDirectMessage({
         senderUid: currentUser.uid,
@@ -85,6 +113,8 @@ export function DirectChatModal({
         text,
       });
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.messageId !== optimisticMsg.messageId));
+      setInputText(text);
       onToast?.(err instanceof Error ? err.message : 'Could not send message.');
     } finally {
       setSending(false);
@@ -123,8 +153,8 @@ export function DirectChatModal({
   };
 
   const handleClearAll = async () => {
+    setConfirmClearOpen(false);
     setMenuOpen(false);
-    if (!window.confirm(`Clear entire chat with ${friend.displayName}?`)) return;
     setActionBusy(true);
     try {
       const ok = await clearDirectConversation(currentUser.uid, friend.uid);
@@ -158,7 +188,7 @@ export function DirectChatModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4">
       <div className="w-full sm:max-w-md h-[100dvh] sm:h-[85vh] sm:max-h-[720px] bg-[#1A1218] border border-white/10 sm:rounded-3xl flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="h-16 px-4 bg-[#231821] border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
@@ -210,7 +240,10 @@ export function DirectChatModal({
           <div className="relative">
             <button
               type="button"
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setMenuOpen((prev) => !prev);
+                setConfirmClearOpen(false);
+              }}
               aria-label="More options"
               className="w-9 h-9 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-[#E5B869] cursor-pointer"
             >
@@ -218,11 +251,12 @@ export function DirectChatModal({
             </button>
 
             {menuOpen && (
-              <div className="absolute right-0 top-11 w-44 rounded-2xl bg-[#281C26] border border-[#F5B731]/30 shadow-xl py-1.5 z-20 text-xs font-semibold text-[#F7F5F0] space-y-0.5">
+              <div className="absolute right-0 top-11 w-48 rounded-2xl bg-[#281C26] border border-[#F5B731]/30 shadow-xl py-1.5 z-20 text-xs font-semibold text-[#F7F5F0] space-y-0.5">
                 <button
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
+                    setConfirmClearOpen(false);
                     onOpenProfile?.({
                       uid: friend.uid,
                       displayName: friend.displayName,
@@ -234,14 +268,40 @@ export function DirectChatModal({
                   <User className="w-4 h-4 text-[#60A5FA]" />
                   <span>View Profile</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={handleClearAll}
-                  className="w-full px-3 py-2 text-left hover:bg-white/10 flex items-center gap-2 text-rose-400 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Clear Entire Chat</span>
-                </button>
+                {!confirmClearOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearOpen(true)}
+                    disabled={actionBusy}
+                    className="w-full px-3 py-2 text-left hover:bg-white/10 flex items-center gap-2 text-rose-400 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Clear Entire Chat</span>
+                  </button>
+                ) : (
+                  <div className="px-2.5 py-2 border-t border-white/10 space-y-1.5">
+                    <p className="text-[10px] text-rose-300 font-medium leading-tight">
+                      Clear all messages with {friend.displayName}?
+                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleClearAll}
+                        disabled={actionBusy}
+                        className="flex-1 py-1.5 rounded-lg bg-rose-500 text-white text-[11px] font-bold hover:bg-rose-600 cursor-pointer disabled:opacity-50"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearOpen(false)}
+                        className="flex-1 py-1.5 rounded-lg bg-white/10 text-[#E5E7EB] text-[11px] font-semibold hover:bg-white/20 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -253,7 +313,11 @@ export function DirectChatModal({
           onClick={() => setActiveMsgMenuId(null)}
           className="flex-1 p-4 overflow-y-auto space-y-3.5 bg-gradient-to-b from-[#170E15] to-[#120B10]"
         >
-          {messages.length === 0 ? (
+          {loading && messages.length === 0 ? (
+            <div className="h-full flex items-center justify-center">
+              <p className="text-xs font-semibold text-[#A9A4B2]">Loading messages...</p>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-2.5">
               <span className="w-12 h-12 rounded-full bg-[#F5B731]/15 text-[#F5B731] flex items-center justify-center text-xl">
                 💬
@@ -265,7 +329,7 @@ export function DirectChatModal({
             </div>
           ) : (
             messages.map((m) => {
-              const isMine = m.fromUid === currentUser.uid;
+              const isMine = m.fromUid === currentUser.uid || m.senderUid === currentUser.uid;
               const isMenuVisible = activeMsgMenuId === m.messageId;
 
               return (

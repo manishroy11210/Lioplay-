@@ -15,19 +15,37 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
+function scanLatestMtime(targetPath: string): number {
+  let latest = 0;
+  try {
+    if (!fs.existsSync(targetPath)) return 0;
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) return stat.mtimeMs;
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+        const m = scanLatestMtime(path.join(targetPath, entry.name));
+        if (m > latest) latest = m;
+      }
+    }
+  } catch {
+    return latest;
+  }
+  return latest;
+}
+
 function computeBuildVersion(): string {
   try {
     const candidates = [
       path.resolve(__dirname, 'dist', 'index.html'),
+      path.resolve(__dirname, 'index.html'),
       path.resolve(__dirname, 'package.json'),
-      path.resolve(__dirname, 'src', 'App.tsx'),
+      path.resolve(__dirname, 'src'),
     ];
     let latestMtime = 0;
     for (const p of candidates) {
-      if (fs.existsSync(p)) {
-        const stat = fs.statSync(p);
-        if (stat.mtimeMs > latestMtime) latestMtime = stat.mtimeMs;
-      }
+      const m = scanLatestMtime(p);
+      if (m > latestMtime) latestMtime = m;
     }
     return latestMtime > 0 ? String(Math.floor(latestMtime)) : String(Date.now());
   } catch {
@@ -122,6 +140,7 @@ interface RoomLiveState {
     timestamp: number;
   } | null;
   p2pConnected: Map<string, Set<string>>;
+  modMutedUids: Set<string>;
 }
 
 // Seat 0 = Owner Seat, Seats 1-9 = 9 Stage Seats, Seat 10 = Owner Side Seat
@@ -206,6 +225,7 @@ function getOrCreateRoom(roomId: string): RoomLiveState {
       kickedUsers: new Map(),
       lastPrompt: null,
       p2pConnected: new Map(),
+      modMutedUids: new Set(),
     };
     rooms.set(safeId, room);
   }
@@ -321,6 +341,7 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ ok: true });
   });
 
@@ -330,6 +351,7 @@ async function startServer() {
   });
 
   app.get('/api/rooms/live', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const summary: Record<string, { speakers: number; listeners: number; userIds: string[] }> = {};
     for (const [roomId, room] of rooms.entries()) {
       const userIds = Array.from(
@@ -345,6 +367,7 @@ async function startServer() {
   });
 
   app.get('/api/lobby/live', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const uniqueUsers = new Map<string, { userId: string; displayName: string; photoURL?: string; vipLevel: number }>();
     for (const p of lobbyClients.values()) {
       uniqueUsers.set(p.userId, {
@@ -975,7 +998,11 @@ async function startServer() {
           if (participant.clientId === activeClientId) continue;
           if (participant.ws.readyState !== WebSocket.OPEN) continue;
           if (participant.ws.bufferedAmount > MAX_VOICE_BACKPRESSURE_BYTES) continue;
-          participant.ws.send(packet, { binary: true });
+          try {
+            participant.ws.send(packet, { binary: true });
+          } catch {
+            // Ignore write errors on closing sockets
+          }
         }
         return;
       }
@@ -1284,13 +1311,14 @@ async function startServer() {
           room.seats = room.seats.filter((s) => s.seatIndex !== seatIndex);
         }
 
+        const isModMuted = room.modMutedUids.has(sender.userId);
         room.seats = room.seats.filter((s) => s.userId !== sender.userId);
         room.seats.push({
           seatIndex,
           userId: sender.userId,
           displayName: sender.displayName,
           photoURL: sender.photoURL,
-          muted: Boolean(msg.muted ?? true),
+          muted: isModMuted ? true : Boolean(msg.muted ?? true),
           speaking: false,
           locked: false,
         });
@@ -1306,14 +1334,39 @@ async function startServer() {
       }
 
       if (type === 'seat:mute') {
-        const muted = Boolean(msg.muted);
-        const seat = room.seats.find((s) => s.userId === sender.userId);
+        const requestedMuted = Boolean(msg.muted);
+        const isModMuted = room.modMutedUids.has(sender.userId);
+        const muted = isModMuted ? true : requestedMuted;
+        let seat = room.seats.find((s) => s.userId === sender.userId);
+        if (!seat && !muted && Number.isInteger(Number(msg.seatIndex))) {
+          const desiredSeat = Number(msg.seatIndex);
+          const isRoomOwner = Boolean(room.hostUid && sender.userId === room.hostUid);
+          const allowed =
+            desiredSeat >= 0 &&
+            desiredSeat < MAX_SEATS &&
+            (desiredSeat !== 10 || room.sideSeatEnabled) &&
+            !room.lockedSeats.has(desiredSeat) &&
+            (!room.hostUid || (isRoomOwner ? desiredSeat === 0 : desiredSeat !== 0)) &&
+            !room.seats.some((s) => s.seatIndex === desiredSeat && s.userId !== sender.userId);
+          if (allowed) {
+            seat = {
+              seatIndex: desiredSeat,
+              userId: sender.userId,
+              displayName: sender.displayName,
+              photoURL: sender.photoURL,
+              muted: false,
+              speaking: false,
+              locked: false,
+            };
+            room.seats.push(seat);
+            room.seats.sort((a, b) => a.seatIndex - b.seatIndex);
+          }
+        }
         if (seat) {
           seat.muted = muted;
           if (muted) {
             seat.speaking = false;
           } else {
-            // Speaker just unmuted: ensure all listeners receive WS relay until they re-verify inbound WebRTC
             for (const peerSet of room.p2pConnected.values()) {
               peerSet.delete(activeClientId);
             }
@@ -1381,6 +1434,11 @@ async function startServer() {
         if (!targetUserId || targetUserId === room.hostUid) return;
         if (sender.userId !== room.hostUid && room.roomAdminUids.has(targetUserId)) return;
         const muted = Boolean(msg.muted);
+        if (muted) {
+          room.modMutedUids.add(targetUserId);
+        } else {
+          room.modMutedUids.delete(targetUserId);
+        }
         const targetSeat = room.seats.find((s) => s.userId === targetUserId);
         if (targetSeat) {
           targetSeat.muted = muted;
@@ -1389,6 +1447,20 @@ async function startServer() {
           if (muted) {
             sendToUser(room, targetUserId, {
               type: 'moderation:muted',
+              byName: sender.displayName,
+            });
+          } else {
+            // Unmuted by moderator: ensure listeners receive WS relay cleanly
+            const targetParticipants = Array.from(room.participants.values()).filter(
+              (p) => p.userId === targetUserId,
+            );
+            for (const tp of targetParticipants) {
+              for (const peerSet of room.p2pConnected.values()) {
+                peerSet.delete(tp.clientId);
+              }
+            }
+            sendToUser(room, targetUserId, {
+              type: 'moderation:unmuted',
               byName: sender.displayName,
             });
           }

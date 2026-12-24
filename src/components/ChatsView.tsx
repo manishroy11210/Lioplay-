@@ -22,12 +22,15 @@ import { getWeeklyActivenessTier } from '../lib/dateKeys';
 import { loadRoomProfilePhoto } from '../lib/shopCatalog';
 import {
   fetchFriendConnections,
+  fetchPublicProfileBrief,
   findProfilesByQuery,
   getRelationshipWithUser,
   removeFriendConnection,
   respondToFriendRequest,
   searchPublicProfilesInDb,
   sendFriendRequest,
+  subscribeToRecentConversations,
+  type DirectConversationSummary,
   type FriendRequestRecord,
 } from '../lib/friendsService';
 import { isWelcomeRedPacketClaimed } from '../lib/firestoreService';
@@ -104,6 +107,50 @@ export function ChatsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [recentConversations, setRecentConversations] = useState<DirectConversationSummary[]>([]);
+  const [extraProfiles, setExtraProfiles] = useState<Record<string, { displayName: string; photoURL?: string }>>({});
+  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem(`lio_dm_read_${user?.uid || 'guest'}`);
+      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    if (!user?.uid) {
+      setRecentConversations([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`lio_dm_read_${user.uid}`);
+      setLastReadMap(raw ? (JSON.parse(raw) as Record<string, number>) : {});
+    } catch {
+      setLastReadMap({});
+    }
+    const unsub = subscribeToRecentConversations(user.uid, (list) => {
+      setRecentConversations(list);
+    });
+    return unsub;
+  }, [user?.uid]);
+
+  const markConversationRead = useCallback(
+    (partnerUid: string) => {
+      if (!user?.uid || !partnerUid) return;
+      const now = Date.now();
+      setLastReadMap((prev) => {
+        const next = { ...prev, [partnerUid]: now };
+        try {
+          localStorage.setItem(`lio_dm_read_${user.uid}`, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    [user?.uid],
+  );
 
   // 1-on-1 Direct Chat State
   const [activeChatFriend, setActiveChatFriend] = useState<{
@@ -115,13 +162,14 @@ export function ChatsView({
 
   const handleStartChat = useCallback(
     (f: { uid: string; displayName: string; photoURL?: string; shortId?: string }) => {
+      markConversationRead(f.uid);
       if (onOpenDirectChat) {
         onOpenDirectChat(f);
       } else {
         setActiveChatFriend(f);
       }
     },
-    [onOpenDirectChat],
+    [onOpenDirectChat, markConversationRead],
   );
 
   // Lio Bhai Official Welcome Chat & 50K Red Packet
@@ -200,6 +248,113 @@ export function ChatsView({
       })
       .sort((a, b) => a.displayName.localeCompare(b.displayName));
   }, [connections, leaderboard, user]);
+
+  useEffect(() => {
+    if (!user || recentConversations.length === 0) return;
+    const knownUids = new Set<string>([
+      ...(leaderboard || []).map((p) => p.uid),
+      ...acceptedFriends.map((f) => f.uid),
+      ...Object.keys(extraProfiles),
+    ]);
+    const missing = recentConversations
+      .map((c) => c.partnerUid)
+      .filter((uid) => uid && !knownUids.has(uid));
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    Promise.all(
+      missing.slice(0, 12).map(async (uid) => {
+        const prof = await fetchPublicProfileBrief(uid);
+        return prof ? ([uid, prof] as const) : null;
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const valid = entries.filter((e): e is readonly [string, { displayName: string; photoURL?: string }] => Boolean(e));
+      if (valid.length === 0) return;
+      setExtraProfiles((prev) => {
+        const next = { ...prev };
+        for (const [uid, prof] of valid) next[uid] = prof;
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, recentConversations, leaderboard, acceptedFriends, extraProfiles]);
+
+  const allChatItems = useMemo(() => {
+    if (!user) return [];
+    const profileMap = new Map((leaderboard || []).map((p) => [p.uid, p]));
+    const friendMap = new Map(acceptedFriends.map((f) => [f.uid, f]));
+
+    const items: Array<{
+      uid: string;
+      displayName: string;
+      photoURL?: string;
+      shortId: string;
+      lastMessageText?: string;
+      lastMessageTime?: number;
+      lastSenderUid?: string;
+      isFriend: boolean;
+      unread?: boolean;
+    }> = [];
+
+    const seenUids = new Set<string>();
+
+    for (const conv of recentConversations) {
+      if (seenUids.has(conv.partnerUid)) continue;
+      seenUids.add(conv.partnerUid);
+
+      const friend = friendMap.get(conv.partnerUid);
+      const prof = profileMap.get(conv.partnerUid);
+      const cached = extraProfiles[conv.partnerUid];
+
+      const displayName =
+        prof?.displayName ||
+        friend?.displayName ||
+        cached?.displayName ||
+        conv.partnerName ||
+        'Player';
+
+      const photoURL =
+        prof?.photoURL ||
+        friend?.photoURL ||
+        cached?.photoURL ||
+        conv.partnerPhoto ||
+        LION_LOGO;
+
+      const lastRead = lastReadMap[conv.partnerUid] || 0;
+      const isUnread =
+        conv.lastSenderUid !== user.uid && conv.lastMessageTime > lastRead;
+
+      items.push({
+        uid: conv.partnerUid,
+        displayName,
+        photoURL,
+        shortId: format10DigitId(conv.partnerUid),
+        lastMessageText: conv.lastMessageText,
+        lastMessageTime: conv.lastMessageTime,
+        lastSenderUid: conv.lastSenderUid,
+        isFriend: Boolean(friend),
+        unread: isUnread,
+      });
+    }
+
+    for (const f of acceptedFriends) {
+      if (seenUids.has(f.uid)) continue;
+      seenUids.add(f.uid);
+      items.push({
+        uid: f.uid,
+        displayName: f.displayName,
+        photoURL: f.photoURL,
+        shortId: f.shortId,
+        isFriend: true,
+      });
+    }
+
+    return items;
+  }, [user, leaderboard, acceptedFriends, recentConversations, extraProfiles, lastReadMap]);
 
   const filteredFriends = useMemo(() => {
     const q = friendSearch.trim().toLowerCase();
@@ -1286,12 +1441,12 @@ export function ChatsView({
         );
       })()}
 
-      {/* Direct Friends Conversations */}
+      {/* Direct Messages & Friends Conversations */}
       <section className="rounded-3xl bg-[#24191F] border border-white/8 overflow-hidden">
         <div className="px-5 py-3.5 border-b border-white/8 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-[#F7F5F0] flex items-center gap-2">
             <Users className="w-4 h-4 text-[#2EC4B6]" />
-            Friends Chat
+            Messages &amp; Friends
           </h2>
           <button
             type="button"
@@ -1313,10 +1468,10 @@ export function ChatsView({
               Sign In
             </button>
           </div>
-        ) : acceptedFriends.length === 0 ? (
+        ) : allChatItems.length === 0 ? (
           <div className="p-8 text-center space-y-3">
             <p className="text-xs text-[#A9A4B2]">
-              No friends added yet. Search by 10-digit User ID to add friends.
+              No messages yet. Message any player or search by 10-digit User ID to add friends.
             </p>
             <button
               type="button"
@@ -1328,16 +1483,27 @@ export function ChatsView({
           </div>
         ) : (
           <div className="divide-y divide-white/6">
-            {acceptedFriends.map((f) => {
+            {allChatItems.map((f) => {
               const liveEntry = Object.entries(liveRoomUsers).find(([, uids]) =>
                 Array.isArray(uids) && uids.includes(f.uid),
               );
               const friendLiveRoom = liveEntry
                 ? rooms.find((r) => r.roomId === liveEntry[0] && r.status === 'active') || null
                 : null;
+              const timeLabel = f.lastMessageTime
+                ? new Date(f.lastMessageTime).toLocaleTimeString('en-IN', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '';
+              const previewText = f.lastMessageText
+                ? f.lastSenderUid === user.uid
+                  ? `You: ${f.lastMessageText}`
+                  : f.lastMessageText
+                : null;
               return (
               <div
-                key={f.requestId}
+                key={f.uid}
                 className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 transition-colors text-left"
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -1367,6 +1533,9 @@ export function ChatsView({
                     {friendLiveRoom && (
                       <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-[#1F1420]" />
                     )}
+                    {f.unread && (
+                      <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#EF4444] border-2 border-[#24191F]" />
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1374,10 +1543,19 @@ export function ChatsView({
                     className="min-w-0 flex-1 cursor-pointer text-left"
                   >
                     <p className="text-sm font-semibold text-[#F7F5F0] truncate flex items-center gap-1.5">
-                      <span>{f.displayName}</span>
+                      <span className="truncate">{f.displayName}</span>
+                      {timeLabel && (
+                        <span className="text-[10px] font-medium text-[#A9A4B2] tabular-nums shrink-0">
+                          {timeLabel}
+                        </span>
+                      )}
                     </p>
                     <p className="text-[11px] truncate tabular-nums">
-                      {friendLiveRoom ? (
+                      {previewText ? (
+                        <span className={f.unread ? 'text-[#F7F5F0] font-semibold' : 'text-[#A9A4B2]'}>
+                          {previewText}
+                        </span>
+                      ) : friendLiveRoom ? (
                         <span className="text-emerald-400 font-medium">
                           In Room · {friendLiveRoom.title}
                         </span>

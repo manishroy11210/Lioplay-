@@ -14,8 +14,10 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  updateDoc,
   where,
   writeBatch,
+  type QueryConstraint,
   type Unsubscribe,
 } from '@firebase/firestore';
 import { getCharmLevel } from './catalog';
@@ -26,7 +28,7 @@ import {
   getWeeklyActivenessTier,
   getYesterdayDateKey,
 } from './dateKeys';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, OperationType, resilientOnSnapshot } from './firebase';
 import { rollReceiverLuckyGift, type LuckyGiftOutcome } from './giftLuck';
 import type { FamilyState } from './socialStore';
 import {
@@ -784,17 +786,18 @@ export function subscribeToRoomMessages(
     orderBy('createdAt', 'desc'),
     limit(60),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map(mapRoomMessageDoc)
-        .sort((a, b) => a.createdAt - b.createdAt);
-      onMessages(list);
-    },
-    (error) => {
-      console.warn('Room chat sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Room chat', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list = snap.docs
+          .map(mapRoomMessageDoc)
+          .sort((a, b) => a.createdAt - b.createdAt);
+        onMessages(list);
+      },
+      onErr,
+    ),
   );
 }
 
@@ -829,16 +832,20 @@ export async function postRoomMessage(
   familyBadge?: { tag?: string; level?: number; weeklyTag?: string; vipLevel?: number },
   customMessageId?: string,
 ): Promise<RoomMessage> {
+  const safeRoomId = roomId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeRoomId) throw new Error('Invalid room ID.');
   const cleanCustom = customMessageId
     ? customMessageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72)
     : '';
   const messageId = cleanCustom || makeSafeId('msg');
   const safeText = clampStr(text, 240);
+  if (!safeText) throw new Error('Message cannot be empty.');
+  const safeSenderName = clampStr(user.displayName, 50) || 'Guest';
   const msgPayload: Record<string, unknown> = {
     messageId,
-    roomId,
+    roomId: safeRoomId,
     senderUid: user.uid,
-    senderName: clampStr(user.displayName, 50),
+    senderName: safeSenderName,
     text: safeText,
     kind,
     createdAt: serverTimestamp(),
@@ -858,12 +865,12 @@ export async function postRoomMessage(
 
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'rooms', roomId, 'messages', messageId), msgPayload);
+    batch.set(doc(db, 'rooms', safeRoomId, 'messages', messageId), msgPayload);
     await batch.commit();
     return {
       id: messageId,
       senderUid: user.uid,
-      senderName: user.displayName,
+      senderName: safeSenderName,
       senderFamilyTag: safeTag || undefined,
       senderFamilyLevel:
         typeof msgPayload.senderFamilyLevel === 'number'
@@ -915,38 +922,39 @@ export function subscribeToRoomMembers(
     where('roomId', '==', safeRoomId),
     limit(150),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const today = getTodayDateKey();
-      const list: RoomMember[] = snap.docs.map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        const memberPoints = Math.max(0, Number(data.memberPoints || 0));
-        const memberLevel = Math.max(
-          1,
-          Math.min(20, Number(data.memberLevel || 1 + Math.floor(memberPoints / 500))),
-        );
-        const sameDay = String(data.pointsDateKey || '') === today;
-        return {
-          uid: String(data.uid || d.id),
-          roomId: String(data.roomId || safeRoomId),
-          displayName: String(data.displayName || 'Member'),
-          photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
-          memberPoints,
-          memberLevel,
-          watchPoints: sameDay ? Math.max(0, Number(data.watchPoints || 0)) : 0,
-          chatPoints: sameDay ? Math.max(0, Number(data.chatPoints || 0)) : 0,
-          giftPoints: sameDay ? Math.max(0, Number(data.giftPoints || 0)) : 0,
-          pointsDateKey: typeof data.pointsDateKey === 'string' ? data.pointsDateKey : today,
-          joinedAt: tsToMs(data.joinedAt),
-        };
-      });
-      list.sort((a, b) => (b.memberPoints || 0) - (a.memberPoints || 0) || (b.joinedAt || 0) - (a.joinedAt || 0));
-      onData(list);
-    },
-    (error) => {
-      console.warn('Room members sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Room members', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const today = getTodayDateKey();
+        const list: RoomMember[] = snap.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const memberPoints = Math.max(0, Number(data.memberPoints || 0));
+          const memberLevel = Math.max(
+            1,
+            Math.min(20, Number(data.memberLevel || 1 + Math.floor(memberPoints / 500))),
+          );
+          const sameDay = String(data.pointsDateKey || '') === today;
+          return {
+            uid: String(data.uid || d.id),
+            roomId: String(data.roomId || safeRoomId),
+            displayName: String(data.displayName || 'Member'),
+            photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+            memberPoints,
+            memberLevel,
+            watchPoints: sameDay ? Math.max(0, Number(data.watchPoints || 0)) : 0,
+            chatPoints: sameDay ? Math.max(0, Number(data.chatPoints || 0)) : 0,
+            giftPoints: sameDay ? Math.max(0, Number(data.giftPoints || 0)) : 0,
+            pointsDateKey: typeof data.pointsDateKey === 'string' ? data.pointsDateKey : today,
+            joinedAt: tsToMs(data.joinedAt),
+          };
+        });
+        list.sort((a, b) => (b.memberPoints || 0) - (a.memberPoints || 0) || (b.joinedAt || 0) - (a.joinedAt || 0));
+        onData(list);
+      },
+      onErr,
+    ),
   );
 }
 
@@ -1362,10 +1370,19 @@ export async function sendGiftInRoom(params: {
         updatedAt: serverTimestamp(),
       });
     }
-    batch.update(roomRef, {
-      charmTotal: increment(charmAwarded),
-      updatedAt: serverTimestamp(),
-    });
+    const roomData =
+      roomSnap && roomSnap.exists() ? (roomSnap.data() as Record<string, unknown>) : null;
+    const canUpdateRoomCharm =
+      !roomData ||
+      (roomData.status === 'active' &&
+        typeof roomData.charmTotal === 'number' &&
+        roomData.roomId === params.room.roomId);
+    if (canUpdateRoomCharm) {
+      batch.update(roomRef, {
+        charmTotal: increment(charmAwarded),
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.set(doc(db, 'gifts', giftId), giftDocPayload);
     batch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
       txId,
@@ -1448,7 +1465,229 @@ export async function sendGiftInRoom(params: {
       },
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `gifts/${giftId}`);
+    const code = (error as { code?: string })?.code || '';
+    const errMsg = error instanceof Error ? error.message : String(error);
+    console.error('[sendGiftInRoom] atomic batch failed:', {
+      code,
+      errMsg,
+      giftId,
+      roomId: params.room.roomId,
+      roomExists: Boolean(roomSnap?.exists()),
+      roomStatus: roomSnap?.exists() ? roomSnap.data()?.status : undefined,
+      roomCharmType: roomSnap?.exists() ? typeof roomSnap.data()?.charmTotal : undefined,
+      roomHasCreatedAt: roomSnap?.exists() ? Boolean(roomSnap.data()?.createdAt) : undefined,
+      senderCoinsType: typeof serverData.coins,
+      senderCoins: serverCoins,
+      senderPubExists: Boolean(senderPubSnap?.exists()),
+      senderPubKeyCount: senderPubSnap?.exists() ? Object.keys(senderPubSnap.data() || {}).length : 0,
+      coinCost,
+      charmAwarded,
+      newLevel,
+      luckPct: luck.pct,
+      rewardCoins: luck.rewardCoins,
+      qty,
+      recipientUid: safeRecipientUid,
+      senderNameLen: safeSenderName.length,
+      recipientNameLen: safeRecipientName.length,
+      hasFamTag: Boolean(safeFamTag),
+      hasFamWeekly: Boolean(safeFamWeekly),
+      safeFamLevel,
+      msgTextLen: clampStr(msgText, 240).length,
+      hasRecPubUpdate: Boolean(
+        recipientPubRefPre &&
+          recSnap &&
+          recSnap.exists() &&
+          typeof recSnap.data()?.giftsReceivedCount === 'number',
+      ),
+    });
+
+    const isPermErr = code === 'permission-denied' || /insufficient permissions/i.test(errMsg);
+    if (!isPermErr) {
+      handleFirestoreError(error, OperationType.WRITE, `gifts/${giftId}`);
+    }
+
+    // Isolate the exact failing write so the real path is reported instead of masking it as gifts/
+    const coreBatch = writeBatch(db);
+    coreBatch.update(senderRef, {
+      coins: newCoins,
+      charmPoints: newCharm,
+      charmLevel: newLevel,
+      giftsSentCount: newGiftsSent,
+      ...dailyCharm,
+      updatedAt: serverTimestamp(),
+    });
+    coreBatch.set(doc(db, 'gifts', giftId), giftDocPayload);
+    coreBatch.set(doc(db, 'users', params.sender.uid, 'transactions', txId), {
+      txId,
+      uid: params.sender.uid,
+      type: 'gift_sent',
+      title: clampStr(`${params.gift.name} x${qty} · ${params.room.title}`, 80) || 'Room Gift',
+      coinDelta: -coinCost,
+      charmDelta: charmAwarded,
+      createdAt: serverTimestamp(),
+    });
+
+    try {
+      await coreBatch.commit();
+    } catch (coreErr) {
+      console.error('[sendGiftInRoom] coreBatch (users+gifts+transactions) failed:', {
+        code: (coreErr as { code?: string })?.code,
+        message: coreErr instanceof Error ? coreErr.message : String(coreErr),
+        giftDocKeys: Object.keys(giftDocPayload),
+        giftDocPayload: {
+          giftId,
+          senderUid: params.sender.uid,
+          recipientUid: safeRecipientUid,
+          roomId: params.room.roomId,
+          giftTypeId: giftDocPayload.giftTypeId,
+          quantity: qty,
+          coinCost,
+          charmAwarded,
+          receiverLuckPct: luck.pct,
+          receiverRewardCoins: luck.rewardCoins,
+          rewardClaimed: giftDocPayload.rewardClaimed,
+        },
+        txTitleLen: (clampStr(`${params.gift.name} x${qty} · ${params.room.title}`, 80) || 'Room Gift').length,
+      });
+      handleFirestoreError(
+        coreErr,
+        OperationType.WRITE,
+        `core:gifts/${giftId}|users/${params.sender.uid}|transactions/${txId}`,
+      );
+    }
+
+    // Core gift succeeded — run secondary writes individually and report exact denied paths if any
+    const secondaryDenied: string[] = [];
+    if (senderPubSnap && senderPubSnap.exists()) {
+      try {
+        await updateDoc(senderPubRef, {
+          charmPoints: newCharm,
+          charmLevel: newLevel,
+          giftsSentCount: newGiftsSent,
+          ...dailyCharm,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (spErr) {
+        const spData = senderPubSnap.data() as Record<string, unknown>;
+        console.error('[sendGiftInRoom] secondary failed: publicProfiles/sender', spErr, {
+          newCharm,
+          newLevel,
+          newGiftsSent,
+          dailyCharm,
+          uidMatch: spData?.uid === params.sender.uid,
+          existingKeys: Object.keys(spData || {}),
+        });
+        secondaryDenied.push(`publicProfiles/${params.sender.uid}`);
+      }
+    }
+    const roomDataFallback =
+      roomSnap && roomSnap.exists() ? (roomSnap.data() as Record<string, unknown>) : null;
+    if (
+      !roomDataFallback ||
+      (roomDataFallback.status === 'active' &&
+        typeof roomDataFallback.charmTotal === 'number' &&
+        roomDataFallback.roomId === params.room.roomId)
+    ) {
+      try {
+        await updateDoc(roomRef, {
+          charmTotal: increment(charmAwarded),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (rmErr) {
+        console.error('[sendGiftInRoom] secondary failed: rooms', rmErr, {
+          roomId: params.room.roomId,
+          existingRoomId: roomDataFallback?.roomId,
+          existingStatus: roomDataFallback?.status,
+          existingCharmTotal: roomDataFallback?.charmTotal,
+          charmAwarded,
+          hasHostUid: Boolean(roomDataFallback?.hostUid),
+          hasCreatedAt: Boolean(roomDataFallback?.createdAt),
+        });
+        secondaryDenied.push(`rooms/${params.room.roomId}`);
+      }
+    }
+    try {
+      await setDoc(doc(db, 'rooms', params.room.roomId, 'messages', msgId), msgPayload);
+    } catch (msgErr) {
+      console.error('[sendGiftInRoom] secondary failed: rooms/messages', msgErr);
+      secondaryDenied.push(`rooms/${params.room.roomId}/messages/${msgId}`);
+    }
+    if (
+      recipientPubRefPre &&
+      recSnap &&
+      recSnap.exists() &&
+      typeof recSnap.data()?.giftsReceivedCount === 'number'
+    ) {
+      try {
+        await updateDoc(recipientPubRefPre, {
+          giftsReceivedCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (rpErr) {
+        console.error('[sendGiftInRoom] secondary failed: publicProfiles/recipient', rpErr);
+        secondaryDenied.push(`publicProfiles/${safeRecipientUid}`);
+      }
+    }
+
+    if (secondaryDenied.length > 0) {
+      console.warn('[sendGiftInRoom] completed core gift; secondary denied paths:', secondaryDenied);
+    }
+
+    const giftRecord: GiftRecord = {
+      giftId,
+      senderUid: params.sender.uid,
+      senderName: params.sender.displayName,
+      recipientUid: safeRecipientUid,
+      recipientName: safeRecipientName,
+      roomId: params.room.roomId,
+      giftTypeId: params.gift.id,
+      giftName: params.gift.name,
+      quantity: qty,
+      coinCost,
+      charmAwarded,
+      receiverLuckPct: luck.pct,
+      receiverRewardCoins: luck.rewardCoins,
+      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      createdAt: Date.now(),
+    };
+
+    if (luck.triggered && safeRecipientUid === params.sender.uid) {
+      const claimed = await claimLuckyGiftReward(params.sender.uid, giftRecord);
+      if (claimed.claimed && typeof claimed.newCoins === 'number') {
+        newCoins = claimed.newCoins;
+        giftRecord.rewardClaimed = true;
+        giftRecord.claimedAt = Date.now();
+      }
+    }
+
+    return {
+      newCoins,
+      newCharm,
+      newLevel,
+      newGiftsSent,
+      luck,
+      giftRecord,
+      tx: {
+        txId,
+        uid: params.sender.uid,
+        type: 'gift_sent',
+        title: `${params.gift.name} x${qty} · ${params.room.title}`.slice(0, 80),
+        coinDelta: -coinCost,
+        charmDelta: charmAwarded,
+        createdAt: Date.now(),
+      },
+      message: {
+        id: msgId,
+        senderUid: params.sender.uid,
+        senderName: params.sender.displayName,
+        senderFamilyTag: safeFamTag || undefined,
+        senderFamilyLevel: safeFamLevel,
+        senderWeeklyTag: safeFamWeekly || undefined,
+        text: msgText,
+        kind: 'gift',
+        createdAt: Date.now(),
+      },
+    };
   }
 }
 
@@ -1518,7 +1757,7 @@ export async function sendFamilyCoinGift(params: {
   const giftDocPayload: Record<string, unknown> = {
     giftId,
     senderUid: params.sender.uid,
-    senderName: clampStr(params.sender.displayName, 50),
+    senderName: clampStr(params.sender.displayName, 50) || 'Member',
     recipientUid: safeRecipientUid,
     recipientName: safeRecipientName,
     roomId: 'family_chat',
@@ -1731,17 +1970,18 @@ export function subscribeToIncomingGifts(
   onData: (gifts: GiftRecord[]) => void,
 ): Unsubscribe {
   const q = query(collection(db, 'gifts'), where('recipientUid', '==', uid), limit(40));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt - a.createdAt);
-      onData(list);
-    },
-    (error) => {
-      console.warn('Incoming gifts sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Incoming gifts', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list = snap.docs
+          .map((d) => mapGiftRecord(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt - a.createdAt);
+        onData(list);
+      },
+      onErr,
+    ),
   );
 }
 
@@ -2498,25 +2738,26 @@ export function subscribeToAdminRecord(
   uid: string,
   onData: (admin: { exists: boolean; permissions: AdminPermissions }) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    doc(db, 'admins', uid),
-    (snap) => {
-      if (!snap.exists()) {
+  return resilientOnSnapshot('Admin permissions', (markHealthy, onErr) =>
+    onSnapshot(
+      doc(db, 'admins', uid),
+      (snap) => {
+        markHealthy();
+        if (!snap.exists()) {
+          onData({
+            exists: false,
+            permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+          });
+          return;
+        }
+        const data = snap.data() as Record<string, unknown>;
         onData({
-          exists: false,
-          permissions: { ...DEFAULT_SUB_ADMIN_PERMISSIONS, manageBan: false, manageRooms: false },
+          exists: true,
+          permissions: normalizeAdminPermissions(data.permissions),
         });
-        return;
-      }
-      const data = snap.data() as Record<string, unknown>;
-      onData({
-        exists: true,
-        permissions: normalizeAdminPermissions(data.permissions),
-      });
-    },
-    (error) => {
-      console.warn('Admin permissions live sync paused:', error.message);
-    },
+      },
+      onErr,
+    ),
   );
 }
 
@@ -2556,37 +2797,43 @@ export async function adminAdjustPlayer(params: {
   vipExpiresAt: number | null;
 }> {
   const isExact = params.mode === 'exact';
+  const baseCoins = Number.isFinite(params.target.coins) ? params.target.coins : 0;
+  const baseCharm = Number.isFinite(params.target.charmPoints) ? params.target.charmPoints : 0;
+  const baseGiftsSent = Number.isFinite(params.target.giftsSentCount) ? params.target.giftsSentCount : 0;
+  const baseGiftsReceived = Number.isFinite(params.target.giftsReceivedCount) ? params.target.giftsReceivedCount : 0;
   const newCoins = Math.max(
     0,
     Math.min(
       500000000,
-      isExact && typeof params.exactCoins === 'number'
+      isExact && typeof params.exactCoins === 'number' && Number.isFinite(params.exactCoins)
         ? Math.floor(params.exactCoins)
-        : params.target.coins + Math.floor(params.coinDelta),
+        : baseCoins + Math.floor(Number.isFinite(params.coinDelta) ? params.coinDelta : 0),
     ),
   );
   const newCharm = Math.max(
     0,
     Math.min(
       100000000,
-      isExact && typeof params.exactCharm === 'number'
+      isExact && typeof params.exactCharm === 'number' && Number.isFinite(params.exactCharm)
         ? Math.floor(params.exactCharm)
-        : params.target.charmPoints + Math.floor(params.charmDelta),
+        : baseCharm + Math.floor(Number.isFinite(params.charmDelta) ? params.charmDelta : 0),
     ),
   );
   const computedLevel = getCharmLevel(newCharm);
   const newLevel =
-    typeof params.exactCharmLevel === 'number' && params.exactCharmLevel >= 1
+    typeof params.exactCharmLevel === 'number' &&
+    Number.isFinite(params.exactCharmLevel) &&
+    params.exactCharmLevel >= 1
       ? Math.max(1, Math.min(100, Math.floor(params.exactCharmLevel)))
       : computedLevel;
   const newGiftsSent =
-    typeof params.exactGiftsSent === 'number'
+    typeof params.exactGiftsSent === 'number' && Number.isFinite(params.exactGiftsSent)
       ? Math.max(0, Math.min(10000000, Math.floor(params.exactGiftsSent)))
-      : params.target.giftsSentCount;
+      : Math.max(0, Math.min(10000000, Math.floor(baseGiftsSent)));
   const newGiftsReceived =
-    typeof params.exactGiftsReceived === 'number'
+    typeof params.exactGiftsReceived === 'number' && Number.isFinite(params.exactGiftsReceived)
       ? Math.max(0, Math.min(10000000, Math.floor(params.exactGiftsReceived)))
-      : params.target.giftsReceivedCount;
+      : Math.max(0, Math.min(10000000, Math.floor(baseGiftsReceived)));
   const nextBanned = params.banned !== undefined ? params.banned : Boolean(params.target.banned);
 
   const shouldUpdateVip =
@@ -2595,23 +2842,36 @@ export async function adminAdjustPlayer(params: {
     params.vipDays !== undefined;
   const nextVipActive = params.vipActive !== undefined ? params.vipActive : Boolean(params.target.vipActive);
   const safeVipLevel = nextVipActive
-    ? Math.max(1, Math.min(12, Math.floor(params.vipLevel !== undefined ? params.vipLevel : (params.target.vipLevel || 1))))
+    ? Math.max(
+        1,
+        Math.min(
+          12,
+          Math.floor(params.vipLevel !== undefined ? params.vipLevel : (params.target.vipLevel || 1)),
+        ),
+      )
     : 0;
+  const rawExistingExpiry = params.target.vipExpiresAt;
+  const safeExistingExpiry =
+    typeof rawExistingExpiry === 'number' && Number.isFinite(rawExistingExpiry) && rawExistingExpiry >= 0
+      ? Math.floor(rawExistingExpiry)
+      : null;
   const nextVipExpiresAt = !nextVipActive
     ? null
     : params.vipDays !== undefined && params.vipDays > 0
-      ? Date.now() + params.vipDays * 24 * 60 * 60 * 1000
+      ? Date.now() + Math.floor(params.vipDays) * 24 * 60 * 60 * 1000
       : params.vipDays === 0
         ? null
-        : (params.target.vipExpiresAt ?? null);
+        : safeExistingExpiry;
 
-  const coinDiff = Math.max(-1000000, Math.min(1000000, newCoins - params.target.coins));
-  const charmDiff = Math.max(-1000000, Math.min(1000000, newCharm - params.target.charmPoints));
+  const coinDiff = Math.max(-1000000, Math.min(1000000, newCoins - baseCoins));
+  const charmDiff = Math.max(-1000000, Math.min(1000000, newCharm - baseCharm));
   const txId = makeSafeId('adm');
+  const safeDisplayName = clampStr(params.target.displayName || 'Member', 50) || 'Member';
+  const safeReason = clampStr(params.reason || 'Admin balance adjustment', 80) || 'Admin balance adjustment';
 
   try {
     const pubRef = doc(db, 'publicProfiles', params.target.uid);
-    const pubSnap = await getDoc(pubRef).catch(() => null);
+    const pubSnap = await getDoc(pubRef);
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', params.target.uid), {
       coins: newCoins,
@@ -2635,10 +2895,10 @@ export async function adminAdjustPlayer(params: {
       pubPayload.vipLevel = safeVipLevel;
       pubPayload.vipExpiresAt = nextVipExpiresAt;
     }
-    if (pubSnap && !pubSnap.exists()) {
+    if (!pubSnap.exists()) {
       const basePub: Record<string, unknown> = {
         uid: params.target.uid,
-        displayName: clampStr(params.target.displayName || 'Member', 50),
+        displayName: safeDisplayName,
         bio: 'Hanging out on Lio Play',
         charmPoints: newCharm,
         charmLevel: newLevel,
@@ -2664,7 +2924,7 @@ export async function adminAdjustPlayer(params: {
         txId,
         uid: params.target.uid,
         type: 'admin_adjust',
-        title: clampStr(params.reason || 'Admin balance adjustment', 80),
+        title: safeReason,
         coinDelta: coinDiff,
         charmDelta: charmDiff,
         createdAt: serverTimestamp(),
@@ -2727,8 +2987,8 @@ export async function adminUpdateRoom(
 export async function adminRemoveAllRoomsAndResetCharm(): Promise<{ roomsClosed: number; profilesReset: number }> {
   try {
     const [roomsSnap, profilesSnap, usersSnap] = await Promise.all([
-      getDocs(collection(db, 'rooms')),
-      getDocs(collection(db, 'publicProfiles')),
+      getDocs(query(collection(db, 'rooms'), where('status', 'in', ['active', 'closed']))),
+      getDocs(query(collection(db, 'publicProfiles'), where('charmPoints', '>=', 0))),
       getDocs(collection(db, 'users')),
     ]);
 
@@ -2790,10 +3050,14 @@ export async function adminRemoveAllRoomsAndResetCharm(): Promise<{ roomsClosed:
   }
 }
 
-async function deleteCollectionChunked(colRef: ReturnType<typeof collection>, maxPasses = 10): Promise<number> {
+async function deleteCollectionChunked(
+  colRef: ReturnType<typeof collection>,
+  maxPasses = 10,
+  constraints: QueryConstraint[] = [],
+): Promise<number> {
   let total = 0;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const snap = await getDocs(query(colRef, limit(400)));
+    const snap = await getDocs(query(colRef, ...constraints, limit(400)));
     if (snap.empty) break;
     const batch = writeBatch(db);
     for (const d of snap.docs) {
@@ -2815,20 +3079,20 @@ export async function adminMasterResetAll(actorUid: string): Promise<{
 }> {
   try {
     const [roomsSnap, familiesSnap, profilesSnap, usersSnap] = await Promise.all([
-      getDocs(collection(db, 'rooms')),
-      getDocs(collection(db, 'families')),
-      getDocs(collection(db, 'publicProfiles')),
+      getDocs(query(collection(db, 'rooms'), where('status', 'in', ['active', 'closed']))),
+      getDocs(query(collection(db, 'families'), where('level', '>=', 1))),
+      getDocs(query(collection(db, 'publicProfiles'), where('charmPoints', '>=', 0))),
       getDocs(collection(db, 'users')),
     ]);
 
-    // 1. Delete room subcollections (messages, presence, roomAdmins) while room docs still exist
+    // 1. Delete room subcollections (messages, presence, roomAdmins, members) while room docs still exist
     for (const rDoc of roomsSnap.docs) {
       const rid = rDoc.id;
       await Promise.allSettled([
         deleteCollectionChunked(collection(db, 'rooms', rid, 'messages')),
-        deleteCollectionChunked(collection(db, 'rooms', rid, 'presence')),
-        deleteCollectionChunked(collection(db, 'rooms', rid, 'roomAdmins')),
-        deleteCollectionChunked(collection(db, 'rooms', rid, 'members')),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'presence'), 10, [where('roomId', '==', rid)]),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'roomAdmins'), 10, [where('roomId', '==', rid)]),
+        deleteCollectionChunked(collection(db, 'rooms', rid, 'members'), 10, [where('roomId', '==', rid)]),
       ]);
     }
 
@@ -2848,7 +3112,9 @@ export async function adminMasterResetAll(actorUid: string): Promise<{
     // 3. Delete all gift history records so rankings stay clean
     let giftsDeleted = 0;
     try {
-      giftsDeleted = await deleteCollectionChunked(collection(db, 'gifts'), 15);
+      giftsDeleted = await deleteCollectionChunked(collection(db, 'gifts'), 15, [
+        where('coinCost', '>=', 0),
+      ]);
     } catch (giftErr) {
       console.warn('Gift cleanup partial:', giftErr instanceof Error ? giftErr.message : giftErr);
     }
@@ -2974,7 +3240,11 @@ export async function submitSupportTicket(
 
 export async function fetchAllSupportTickets(): Promise<SupportTicket[]> {
   try {
-    const q = query(collection(db, 'supportTickets'), limit(80));
+    const q = query(
+      collection(db, 'supportTickets'),
+      where('status', 'in', ['pending', 'resolved']),
+      limit(80),
+    );
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => {
@@ -3139,7 +3409,12 @@ export async function ensureOwnerFreshResetV2(
     });
 
     const roomsSnap = await getDocs(
-      query(collection(db, 'rooms'), where('hostUid', '==', fbUser.uid), limit(50)),
+      query(
+        collection(db, 'rooms'),
+        where('hostUid', '==', fbUser.uid),
+        where('status', 'in', ['active', 'closed']),
+        limit(50),
+      ),
     );
     for (const rDoc of roomsSnap.docs) {
       batch.update(rDoc.ref, {
@@ -3995,17 +4270,18 @@ export function subscribeToSharedRedPackets(
     where('remainingShares', '>=', 0),
     limit(25),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => mapRedPacket(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt - a.createdAt);
-      onData(list);
-    },
-    (error) => {
-      console.warn('Red packets live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Red packets', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list = snap.docs
+          .map((d) => mapRedPacket(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt - a.createdAt);
+        onData(list);
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4166,16 +4442,17 @@ export function subscribeToUserAccount(
   uid: string,
   onData: (account: UserAccount) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    doc(db, 'users', uid),
-    (snap) => {
-      if (snap.exists()) {
-        onData(mapUserDoc(snap.data() as Record<string, unknown>));
-      }
-    },
-    (error) => {
-      console.warn('User live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('User', (markHealthy, onErr) =>
+    onSnapshot(
+      doc(db, 'users', uid),
+      (snap) => {
+        markHealthy();
+        if (snap.exists()) {
+          onData(mapUserDoc(snap.data() as Record<string, unknown>));
+        }
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4183,16 +4460,17 @@ export function subscribeToPublicProfile(
   uid: string,
   onData: (profile: PublicProfile) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    doc(db, 'publicProfiles', uid),
-    (snap) => {
-      if (snap.exists()) {
-        onData(mapPublicProfile(snap.data() as Record<string, unknown>));
-      }
-    },
-    (error) => {
-      console.warn('Public profile live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Public profile', (markHealthy, onErr) =>
+    onSnapshot(
+      doc(db, 'publicProfiles', uid),
+      (snap) => {
+        markHealthy();
+        if (snap.exists()) {
+          onData(mapPublicProfile(snap.data() as Record<string, unknown>));
+        }
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4205,14 +4483,15 @@ export function subscribeToLeaderboard(
     orderBy('charmPoints', 'desc'),
     limit(250),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      onData(snap.docs.map((d) => mapPublicProfile(d.data() as Record<string, unknown>)));
-    },
-    (error) => {
-      console.warn('Leaderboard live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Leaderboard', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        onData(snap.docs.map((d) => mapPublicProfile(d.data() as Record<string, unknown>)));
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4220,17 +4499,18 @@ export function subscribeToActiveRooms(
   onData: (rooms: VoiceRoom[]) => void,
 ): Unsubscribe {
   const q = query(collection(db, 'rooms'), where('status', '==', 'active'), limit(30));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => mapRoom(d.data() as Record<string, unknown>))
-        .sort((a, b) => (b.charmTotal || 0) - (a.charmTotal || 0));
-      onData(list);
-    },
-    (error) => {
-      console.warn('Rooms live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Rooms', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list = snap.docs
+          .map((d) => mapRoom(d.data() as Record<string, unknown>))
+          .sort((a, b) => (b.charmTotal || 0) - (a.charmTotal || 0));
+        onData(list);
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4238,43 +4518,45 @@ export function subscribeToFamilies(
   onData: (families: PublicFamily[]) => void,
 ): Unsubscribe {
   const q = query(collection(db, 'families'), where('level', '>=', 1), limit(30));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => mapPublicFamily(d.data() as Record<string, unknown>))
-        .sort((a, b) => b.weeklyActiveness - a.weeklyActiveness);
-      onData(list);
-    },
-    (error) => {
-      console.warn('Families live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Families', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list = snap.docs
+          .map((d) => mapPublicFamily(d.data() as Record<string, unknown>))
+          .sort((a, b) => b.weeklyActiveness - a.weeklyActiveness);
+        onData(list);
+      },
+      onErr,
+    ),
   );
 }
 
 export function subscribeToAppMeta(
   onData: (meta: AppMeta | null) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    doc(db, 'systemConfig', 'appMeta'),
-    (snap) => {
-      if (!snap.exists()) {
-        onData(null);
-        return;
-      }
-      const data = snap.data() as Record<string, unknown>;
-      onData({
-        configId: String(data.configId || 'appMeta'),
-        forceReloadNonce: Number(data.forceReloadNonce || 0),
-        announcement: typeof data.announcement === 'string' ? data.announcement : undefined,
-        topUpEnabled: data.topUpEnabled === true,
-        updatedByUid: typeof data.updatedByUid === 'string' ? data.updatedByUid : undefined,
-        updatedAt: tsToMs(data.updatedAt),
-      });
-    },
-    (error) => {
-      console.warn('AppMeta live sync paused:', error.message);
-    },
+  return resilientOnSnapshot('AppMeta', (markHealthy, onErr) =>
+    onSnapshot(
+      doc(db, 'systemConfig', 'appMeta'),
+      (snap) => {
+        markHealthy();
+        if (!snap.exists()) {
+          onData(null);
+          return;
+        }
+        const data = snap.data() as Record<string, unknown>;
+        onData({
+          configId: String(data.configId || 'appMeta'),
+          forceReloadNonce: Number(data.forceReloadNonce || 0),
+          announcement: typeof data.announcement === 'string' ? data.announcement : undefined,
+          topUpEnabled: data.topUpEnabled === true,
+          updatedByUid: typeof data.updatedByUid === 'string' ? data.updatedByUid : undefined,
+          updatedAt: tsToMs(data.updatedAt),
+        });
+      },
+      onErr,
+    ),
   );
 }
 
@@ -4421,31 +4703,156 @@ export function subscribeToRoomPresence(
     where('roomId', '==', safeRoomId),
     limit(60),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: RoomPresence[] = snap.docs.map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          uid: String(data.uid || d.id),
-          roomId: String(data.roomId || safeRoomId),
-          displayName: String(data.displayName || 'Member'),
-          photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
-          seatIndex: typeof data.seatIndex === 'number' ? data.seatIndex : -1,
-          muted: Boolean(data.muted),
-          isOwner: Boolean(data.isOwner),
-          vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : 0,
-          enteredAt: typeof data.enteredAt === 'number' ? data.enteredAt : undefined,
-          hasMemberBadge: typeof data.hasMemberBadge === 'boolean' ? data.hasMemberBadge : undefined,
-          memberLevel: typeof data.memberLevel === 'number' ? data.memberLevel : undefined,
-          lastActiveAt: Number(data.lastActiveAt || 0),
-        };
-      });
-      onData(list);
-    },
-    (error) => {
-      console.warn('Room presence sync paused:', error.message);
-    },
+  return resilientOnSnapshot('Room presence', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list: RoomPresence[] = snap.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            uid: String(data.uid || d.id),
+            roomId: String(data.roomId || safeRoomId),
+            displayName: String(data.displayName || 'Member'),
+            photoURL: typeof data.photoURL === 'string' ? data.photoURL : undefined,
+            seatIndex: typeof data.seatIndex === 'number' ? data.seatIndex : -1,
+            muted: Boolean(data.muted),
+            isOwner: Boolean(data.isOwner),
+            vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : 0,
+            enteredAt: typeof data.enteredAt === 'number' ? data.enteredAt : undefined,
+            hasMemberBadge: typeof data.hasMemberBadge === 'boolean' ? data.hasMemberBadge : undefined,
+            memberLevel: typeof data.memberLevel === 'number' ? data.memberLevel : undefined,
+            lastActiveAt: Number(data.lastActiveAt || 0),
+          };
+        });
+        onData(list);
+      },
+      onErr,
+    ),
+  );
+}
+
+export interface CloudFamilyChatMessage {
+  id: string;
+  familyId: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto?: string;
+  senderCharmLevel?: number;
+  taggedName?: string;
+  taggedUid?: string;
+  text: string;
+  kind: 'chat' | 'system' | 'gift';
+  createdAt: number;
+}
+
+export async function postFamilyChatMessage(params: {
+  familyId: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto?: string;
+  senderCharmLevel?: number;
+  taggedName?: string;
+  taggedUid?: string;
+  text: string;
+  kind?: 'chat' | 'system' | 'gift';
+  customMessageId?: string;
+}): Promise<CloudFamilyChatMessage> {
+  const safeFamilyId = params.familyId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeFamilyId) throw new Error('Invalid family ID.');
+  const cleanCustom = params.customMessageId
+    ? params.customMessageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72)
+    : '';
+  const messageId = cleanCustom || makeSafeId('fmsg');
+  const safeText = clampStr(params.text, 300);
+  if (!safeText) throw new Error('Message cannot be empty.');
+  const safeSenderName = clampStr(params.senderName, 50) || 'Member';
+  const safeKind = params.kind === 'system' || params.kind === 'gift' ? params.kind : 'chat';
+
+  const payload: Record<string, unknown> = {
+    messageId,
+    familyId: safeFamilyId,
+    senderUid: params.senderUid,
+    senderName: safeSenderName,
+    text: safeText,
+    kind: safeKind,
+    createdAt: serverTimestamp(),
+  };
+  if (params.senderPhoto && !params.senderPhoto.startsWith('data:')) {
+    payload.senderPhoto = clampStr(params.senderPhoto, 480);
+  }
+  if (typeof params.senderCharmLevel === 'number' && Number.isFinite(params.senderCharmLevel)) {
+    payload.senderCharmLevel = Math.max(0, Math.min(100, Math.floor(params.senderCharmLevel)));
+  }
+  if (params.taggedName) {
+    payload.taggedName = clampStr(params.taggedName, 50);
+  }
+  if (params.taggedUid) {
+    payload.taggedUid = clampStr(params.taggedUid, 128);
+  }
+
+  try {
+    await setDoc(doc(db, 'families', safeFamilyId, 'messages', messageId), payload);
+    return {
+      id: messageId,
+      familyId: safeFamilyId,
+      senderUid: params.senderUid,
+      senderName: safeSenderName,
+      senderPhoto: typeof payload.senderPhoto === 'string' ? payload.senderPhoto : undefined,
+      senderCharmLevel: typeof payload.senderCharmLevel === 'number' ? payload.senderCharmLevel : undefined,
+      taggedName: typeof payload.taggedName === 'string' ? payload.taggedName : undefined,
+      taggedUid: typeof payload.taggedUid === 'string' ? payload.taggedUid : undefined,
+      text: safeText,
+      kind: safeKind,
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `families/${safeFamilyId}/messages/${messageId}`);
+  }
+}
+
+export function subscribeToFamilyChatMessages(
+  familyId: string,
+  onMessages: (messages: CloudFamilyChatMessage[]) => void,
+): Unsubscribe {
+  const safeFamilyId = familyId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeFamilyId) return () => {};
+  const q = query(
+    collection(db, 'families', safeFamilyId, 'messages'),
+    orderBy('createdAt', 'desc'),
+    limit(80),
+  );
+  return resilientOnSnapshot('Family chat', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list: CloudFamilyChatMessage[] = snap.docs
+          .map((d) => {
+            const data = d.data() as Record<string, unknown>;
+            const rawKind = String(data.kind || 'chat');
+            const kind: 'chat' | 'system' | 'gift' =
+              rawKind === 'system' || rawKind === 'gift' ? rawKind : 'chat';
+            return {
+              id: String(data.messageId || d.id),
+              familyId: String(data.familyId || safeFamilyId),
+              senderUid: String(data.senderUid || ''),
+              senderName: String(data.senderName || 'Member'),
+              senderPhoto: typeof data.senderPhoto === 'string' ? data.senderPhoto : undefined,
+              senderCharmLevel:
+                typeof data.senderCharmLevel === 'number' ? data.senderCharmLevel : undefined,
+              taggedName: typeof data.taggedName === 'string' ? data.taggedName : undefined,
+              taggedUid: typeof data.taggedUid === 'string' ? data.taggedUid : undefined,
+              text: String(data.text || ''),
+              kind,
+              createdAt: tsToMs(data.createdAt) || Date.now(),
+            };
+          })
+          .sort((a, b) => a.createdAt - b.createdAt);
+        onMessages(list);
+      },
+      onErr,
+    ),
   );
 }
 

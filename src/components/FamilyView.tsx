@@ -49,6 +49,11 @@ import {
   type FamilyShopItem,
   type GachaRewardItem,
 } from '../lib/familyData';
+import {
+  postFamilyChatMessage,
+  subscribeToFamilyChatMessages,
+  type CloudFamilyChatMessage,
+} from '../lib/firestoreService';
 import { compressAvatarForCloud } from '../lib/imagePicker';
 import type {
   UserExtras,
@@ -401,11 +406,46 @@ export function FamilyView({
     });
   };
 
+  const [cloudFamilyMessages, setCloudFamilyMessages] = useState<CloudFamilyChatMessage[]>([]);
+  const activeCloudFamilyId =
+    family.familyId && !/^O\d+$/.test(family.familyId) ? family.familyId : '01';
+
+  useEffect(() => {
+    if (!user?.uid || !family.joined || !activeCloudFamilyId) {
+      setCloudFamilyMessages([]);
+      return;
+    }
+    const unsub = subscribeToFamilyChatMessages(activeCloudFamilyId, (list) => {
+      setCloudFamilyMessages(list);
+    });
+    return unsub;
+  }, [user?.uid, family.joined, activeCloudFamilyId]);
+
   // Seed friendly welcome notice when family has 0 messages
-  // Filter out messages deleted for the current viewer, recalled messages, and tournament notices
+  // Merge local + live Firestore messages and filter hidden/recalled/tournament items
   const viewerUid = user?.uid || 'guest';
   const displayMessages: FamilyChatMessage[] = useMemo(() => {
-    const base = family.chatMessages ?? [];
+    const mergedMap = new Map<string, FamilyChatMessage>();
+    for (const m of family.chatMessages ?? []) {
+      mergedMap.set(m.id, m);
+    }
+    for (const cm of cloudFamilyMessages) {
+      const existing = mergedMap.get(cm.id);
+      mergedMap.set(cm.id, {
+        ...existing,
+        id: cm.id,
+        kind: cm.kind,
+        senderUid: cm.senderUid,
+        senderName: cm.senderName,
+        senderPhoto: cm.senderPhoto ?? existing?.senderPhoto,
+        senderCharmLevel: cm.senderCharmLevel ?? existing?.senderCharmLevel,
+        taggedName: cm.taggedName ?? existing?.taggedName,
+        taggedUid: cm.taggedUid ?? existing?.taggedUid,
+        text: cm.text,
+        createdAt: cm.createdAt,
+      });
+    }
+    const base = Array.from(mergedMap.values()).sort((a, b) => a.createdAt - b.createdAt);
     const source =
       base.length > 0
         ? base
@@ -424,7 +464,7 @@ export function FamilyView({
         !msg.recalled &&
         !(msg.hiddenForUids && msg.hiddenForUids.includes(viewerUid)),
     );
-  }, [family.chatMessages, family.name, viewerUid]);
+  }, [family.chatMessages, cloudFamilyMessages, family.name, viewerUid]);
 
   const lastDisplayMsgId = displayMessages[displayMessages.length - 1]?.id;
   useEffect(() => {
@@ -728,27 +768,44 @@ export function FamilyView({
     onToast('Cheered! +50 Family Activeness');
   };
 
-  // Send message inside Family Group Chat
+  // Send message inside Family Group Chat (synced live across all family members via Firestore)
   const handleSendChat = () => {
     if (!user) return onSignIn();
     const text = chatInput.trim();
     if (!text) return;
+    const msgId = `fmsg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const targetTagName = taggedMember?.name;
+    const targetTagUid = taggedMember?.uid;
     updateFamily(
       () => ({}),
       undefined,
       {
-        id: makeId('msg'),
+        id: msgId,
         kind: 'chat',
         senderUid: user.uid,
         senderName: user.displayName,
         senderPhoto: user.photoURL,
         senderCharmLevel: user.charmLevel,
-        taggedName: taggedMember?.name,
-        taggedUid: taggedMember?.uid,
+        taggedName: targetTagName,
+        taggedUid: targetTagUid,
         text,
         createdAt: Date.now(),
       },
     );
+    void postFamilyChatMessage({
+      familyId: activeCloudFamilyId,
+      senderUid: user.uid,
+      senderName: user.displayName,
+      senderPhoto: user.photoURL,
+      senderCharmLevel: user.charmLevel,
+      taggedName: targetTagName,
+      taggedUid: targetTagUid,
+      text,
+      kind: 'chat',
+      customMessageId: msgId,
+    }).catch((err) => {
+      console.warn('Family chat cloud sync failed:', err);
+    });
     setChatInput('');
     setTaggedMember(null);
     setEmojiTrayOpen(false);

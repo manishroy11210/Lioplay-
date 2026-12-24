@@ -17,7 +17,7 @@ import {
   type Unsubscribe,
 } from '@firebase/firestore';
 import { format10DigitId, getCharmLevel } from './catalog';
-import { db } from './firebase';
+import { db, resilientOnSnapshot } from './firebase';
 import type { PublicProfile } from '../types';
 
 export type FriendRequestStatus = 'pending' | 'accepted' | 'declined';
@@ -273,7 +273,9 @@ export async function searchPublicProfilesInDb(
   if (!trimmed) return [];
   const results = new Map<string, PublicProfile>();
   try {
-    const snap = await getDocs(query(collection(db, 'publicProfiles'), limit(150)));
+    const snap = await getDocs(
+      query(collection(db, 'publicProfiles'), where('charmPoints', '>=', 0), limit(150)),
+    );
     for (const d of snap.docs) {
       const parsed = parsePublicProfileDoc(d.id, d.data() as Record<string, unknown>);
       results.set(parsed.uid, parsed);
@@ -317,18 +319,22 @@ export async function sendDirectMessage(params: {
 }): Promise<DirectMessageRecord> {
   const trimmed = params.text.trim().slice(0, 1000);
   if (!trimmed) throw new Error('Message cannot be empty.');
+  if (!params.senderUid || !params.recipientUid || params.senderUid === params.recipientUid) {
+    throw new Error('Cannot send message to this user.');
+  }
   const conversationId = buildFriendRequestId(params.senderUid, params.recipientUid);
   const msgNonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const messageId = `dm_${msgNonce}`.slice(0, 80);
   const ref = doc(db, 'directMessages', messageId);
 
+  const safeSenderName = (params.senderName || '').trim().slice(0, 50) || 'Player';
   const payload = {
     messageId,
     conversationId,
     fromUid: params.senderUid,
     toUid: params.recipientUid,
     senderUid: params.senderUid,
-    senderName: (params.senderName || 'Player').slice(0, 50),
+    senderName: safeSenderName,
     senderPhoto: safePhoto(params.senderPhoto),
     text: trimmed,
     isRecalled: false,
@@ -355,49 +361,226 @@ export async function sendDirectMessage(params: {
   };
 }
 
+export interface DirectConversationSummary {
+  partnerUid: string;
+  partnerName: string;
+  partnerPhoto?: string;
+  lastMessageText: string;
+  lastMessageTime: number;
+  lastSenderUid: string;
+}
+
+function parseDirectMessageDoc(
+  d: { id: string; data: () => Record<string, unknown> },
+  conversationIdFallback?: string,
+): DirectMessageRecord {
+  const data = d.data();
+  const deletedFor = Array.isArray(data.deletedForUids) ? (data.deletedForUids as string[]) : [];
+  return {
+    messageId: String(data.messageId || d.id),
+    conversationId: String(data.conversationId || conversationIdFallback || ''),
+    fromUid: String(data.fromUid || ''),
+    toUid: String(data.toUid || ''),
+    senderUid: String(data.senderUid || ''),
+    senderName: String(data.senderName || 'Player'),
+    senderPhoto: typeof data.senderPhoto === 'string' && data.senderPhoto ? data.senderPhoto : undefined,
+    text: String(data.text || ''),
+    isRecalled: Boolean(data.isRecalled),
+    recalledAt: data.recalledAt ? tsToMs(data.recalledAt) : undefined,
+    deletedForUids: deletedFor,
+    createdAt: tsToMs(data.createdAt),
+    updatedAt: tsToMs(data.updatedAt),
+  };
+}
+
 export function subscribeToDirectMessages(
   userUid: string,
   recipientUid: string,
   onData: (messages: DirectMessageRecord[]) => void,
+  onError?: (err: Error) => void,
 ): Unsubscribe {
+  if (!userUid || !recipientUid) {
+    onData([]);
+    return () => {};
+  }
+
   const conversationId = buildFriendRequestId(userUid, recipientUid);
-  const q = query(
+  let sentList: DirectMessageRecord[] = [];
+  let receivedList: DirectMessageRecord[] = [];
+
+  const emit = () => {
+    const map = new Map<string, DirectMessageRecord>();
+    for (const m of sentList) map.set(m.messageId, m);
+    for (const m of receivedList) map.set(m.messageId, m);
+
+    const merged = Array.from(map.values())
+      .filter((m) => {
+        const deletedFor = m.deletedForUids || [];
+        return !deletedFor.includes(userUid);
+      })
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    onData(merged);
+  };
+
+  const sentQuery = query(
     collection(db, 'directMessages'),
-    where('conversationId', '==', conversationId),
-    orderBy('createdAt', 'asc'),
+    where('fromUid', '==', userUid),
+    where('toUid', '==', recipientUid),
+    limit(200),
+  );
+
+  const receivedQuery = query(
+    collection(db, 'directMessages'),
+    where('fromUid', '==', recipientUid),
+    where('toUid', '==', userUid),
+    limit(200),
+  );
+
+  const unsubSent = resilientOnSnapshot(
+    'Direct messages sent',
+    (markHealthy, onErr) =>
+      onSnapshot(
+        sentQuery,
+        (snap) => {
+          markHealthy();
+          sentList = snap.docs.map((d) => parseDirectMessageDoc(d, conversationId));
+          emit();
+        },
+        onErr,
+      ),
+    onError,
+  );
+
+  const unsubReceived = resilientOnSnapshot(
+    'Direct messages received',
+    (markHealthy, onErr) =>
+      onSnapshot(
+        receivedQuery,
+        (snap) => {
+          markHealthy();
+          receivedList = snap.docs.map((d) => parseDirectMessageDoc(d, conversationId));
+          emit();
+        },
+        onErr,
+      ),
+    onError,
+  );
+
+  return () => {
+    unsubSent();
+    unsubReceived();
+  };
+}
+
+export async function fetchPublicProfileBrief(
+  uid: string,
+): Promise<{ displayName: string; photoURL?: string } | null> {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'publicProfiles', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    return {
+      displayName: String(data.displayName || 'Player'),
+      photoURL: typeof data.photoURL === 'string' && data.photoURL ? data.photoURL : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeToRecentConversations(
+  currentUserUid: string,
+  onData: (conversations: DirectConversationSummary[]) => void,
+): Unsubscribe {
+  if (!currentUserUid) {
+    onData([]);
+    return () => {};
+  }
+
+  let sentList: DirectMessageRecord[] = [];
+  let receivedList: DirectMessageRecord[] = [];
+
+  const emit = () => {
+    const map = new Map<string, DirectMessageRecord>();
+    for (const m of sentList) map.set(m.messageId, m);
+    for (const m of receivedList) map.set(m.messageId, m);
+
+    const activeMessages = Array.from(map.values()).filter((m) => {
+      const deletedFor = m.deletedForUids || [];
+      return !deletedFor.includes(currentUserUid);
+    });
+
+    const convMap = new Map<string, DirectConversationSummary>();
+
+    for (const m of activeMessages) {
+      const isMeSender = m.fromUid === currentUserUid;
+      const partnerUid = isMeSender ? m.toUid : m.fromUid;
+      if (!partnerUid) continue;
+
+      const existing = convMap.get(partnerUid);
+      if (!existing || m.createdAt > existing.lastMessageTime) {
+        convMap.set(partnerUid, {
+          partnerUid,
+          partnerName: isMeSender ? (existing?.partnerName || 'Player') : (m.senderName || 'Player'),
+          partnerPhoto: isMeSender ? (existing?.partnerPhoto || undefined) : m.senderPhoto,
+          lastMessageText: m.text,
+          lastMessageTime: m.createdAt,
+          lastSenderUid: m.senderUid,
+        });
+      } else if (!isMeSender && (!existing.partnerName || existing.partnerName === 'Player')) {
+        existing.partnerName = m.senderName || 'Player';
+        if (m.senderPhoto) existing.partnerPhoto = m.senderPhoto;
+      }
+    }
+
+    const sorted = Array.from(convMap.values()).sort(
+      (a, b) => b.lastMessageTime - a.lastMessageTime,
+    );
+    onData(sorted);
+  };
+
+  const sentQuery = query(
+    collection(db, 'directMessages'),
+    where('fromUid', '==', currentUserUid),
     limit(100),
   );
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: DirectMessageRecord[] = [];
-      for (const d of snap.docs) {
-        const data = d.data();
-        const deletedFor = Array.isArray(data.deletedForUids) ? (data.deletedForUids as string[]) : [];
-        if (deletedFor.includes(userUid)) continue;
-        list.push({
-          messageId: String(data.messageId || d.id),
-          conversationId: String(data.conversationId || conversationId),
-          fromUid: String(data.fromUid || ''),
-          toUid: String(data.toUid || ''),
-          senderUid: String(data.senderUid || ''),
-          senderName: String(data.senderName || 'Member'),
-          senderPhoto: typeof data.senderPhoto === 'string' && data.senderPhoto ? data.senderPhoto : undefined,
-          text: String(data.text || ''),
-          isRecalled: Boolean(data.isRecalled),
-          recalledAt: tsToMs(data.recalledAt),
-          deletedForUids: deletedFor,
-          createdAt: tsToMs(data.createdAt),
-          updatedAt: tsToMs(data.updatedAt),
-        });
-      }
-      onData(list);
-    },
-    (err) => {
-      console.warn('subscribeToDirectMessages error:', err);
-    },
+  const receivedQuery = query(
+    collection(db, 'directMessages'),
+    where('toUid', '==', currentUserUid),
+    limit(100),
   );
+
+  const unsubSent = resilientOnSnapshot('Recent chats sent', (markHealthy, onErr) =>
+    onSnapshot(
+      sentQuery,
+      (snap) => {
+        markHealthy();
+        sentList = snap.docs.map((d) => parseDirectMessageDoc(d));
+        emit();
+      },
+      onErr,
+    ),
+  );
+
+  const unsubReceived = resilientOnSnapshot('Recent chats received', (markHealthy, onErr) =>
+    onSnapshot(
+      receivedQuery,
+      (snap) => {
+        markHealthy();
+        receivedList = snap.docs.map((d) => parseDirectMessageDoc(d));
+        emit();
+      },
+      onErr,
+    ),
+  );
+
+  return () => {
+    unsubSent();
+    unsubReceived();
+  };
 }
 
 export async function recallDirectMessage(messageId: string): Promise<boolean> {
@@ -442,17 +625,15 @@ export async function clearDirectConversation(
   userUid: string,
   recipientUid: string,
 ): Promise<boolean> {
-  const conversationId = buildFriendRequestId(userUid, recipientUid);
   try {
-    const snap = await getDocs(
-      query(
-        collection(db, 'directMessages'),
-        where('conversationId', '==', conversationId),
-        limit(100),
-      ),
-    );
+    const [sentSnap, receivedSnap] = await Promise.all([
+      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', userUid), where('toUid', '==', recipientUid), limit(100))),
+      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', recipientUid), where('toUid', '==', userUid), limit(100))),
+    ]);
+    const allDocs = [...sentSnap.docs, ...receivedSnap.docs];
+    if (allDocs.length === 0) return true;
     const batch = writeBatch(db);
-    for (const d of snap.docs) {
+    for (const d of allDocs) {
       batch.update(d.ref, {
         deletedForUids: arrayUnion(userUid),
         updatedAt: serverTimestamp(),

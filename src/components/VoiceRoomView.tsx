@@ -916,10 +916,12 @@ export function VoiceRoomView({
     stopMic,
     toggleSpeaker,
     unlockAudio,
+    clearMicError,
     claimSeat,
     leaveSeat,
     toggleSeatLock,
     syncRoomAdmins,
+    moderateMuteUser,
     moderateRemoveSeat,
     moderateKickUser,
     moderateLiftUser,
@@ -975,6 +977,8 @@ export function VoiceRoomView({
     onModerationEvent: ({ action, byName, seatIndex }) => {
       if (action === 'muted') {
         showNotice(`Your mic was muted by ${byName}.`);
+      } else if (action === 'unmuted') {
+        showNotice(`Your mic was unmuted by ${byName} — tap Mic to speak!`);
       } else if (action === 'removed_seat') {
         showNotice(`You were removed from the seat by ${byName}.`);
       } else if (action === 'lifted') {
@@ -2925,8 +2929,16 @@ export function VoiceRoomView({
       )}
 
       {micError && (
-        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#F45B69]/90 text-xs font-semibold text-white shadow-xl max-w-[90vw] text-center">
-          {micError}
+        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-50 pl-4 pr-2 py-2 rounded-xl bg-[#F45B69]/95 text-xs font-semibold text-white shadow-xl max-w-[92vw] flex items-center gap-2">
+          <span className="text-left leading-snug">{micError}</span>
+          <button
+            type="button"
+            onClick={clearMicError}
+            aria-label="Dismiss mic error"
+            className="w-6 h-6 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -4224,7 +4236,7 @@ export function VoiceRoomView({
               if (!mySeat) {
                 if (isHost) {
                   setOwnerSeatExited(false);
-                  claimSeat(0);
+                  claimSeat(0, { startUnmuted: true });
                   startMic();
                 } else {
                   const freeIdx = Array.from({ length: 9 }).findIndex(
@@ -4233,7 +4245,7 @@ export function VoiceRoomView({
                       !roomState.lockedSeats.includes(i + 1),
                   );
                   if (freeIdx >= 0) {
-                    claimSeat(freeIdx + 1);
+                    claimSeat(freeIdx + 1, { startUnmuted: true });
                     startMic();
                   } else {
                     showNotice('All stage seats are currently full or locked.');
@@ -4665,15 +4677,19 @@ export function VoiceRoomView({
                   type="button"
                   onClick={async () => {
                     setRoomMenuOpen(false);
-                    const saved = await postRoomMessage(
-                      room.roomId,
-                      user,
-                      `Recommended "${currentTitle}" (${roomTag}) — come join the stage!`,
-                      'system',
-                    );
-                    appendUniqueMessage(saved);
-                    broadcastChat(saved);
-                    showNotice('Recommendation Card shared to room!');
+                    try {
+                      const saved = await postRoomMessage(
+                        room.roomId,
+                        user,
+                        `Recommended "${currentTitle}" (${roomTag}) — come join the stage!`,
+                        'system',
+                      );
+                      appendUniqueMessage(saved);
+                      broadcastChat(saved);
+                      showNotice('Recommendation Card shared to room!');
+                    } catch {
+                      showNotice('Could not share Recommendation Card right now.');
+                    }
                   }}
                   className="flex flex-col items-center gap-1.5 text-[#F4F4F5] hover:text-[#FFE6A3] cursor-pointer"
                 >
@@ -4686,15 +4702,19 @@ export function VoiceRoomView({
                   type="button"
                   onClick={async () => {
                     setRoomMenuOpen(false);
-                    const saved = await postRoomMessage(
-                      room.roomId,
-                      user,
-                      `Rally Fans active! Tap the Room Badge & join "${currentTitle}"!`,
-                      'system',
-                    );
-                    appendUniqueMessage(saved);
-                    broadcastChat(saved);
-                    showNotice('Fans rallied in room!');
+                    try {
+                      const saved = await postRoomMessage(
+                        room.roomId,
+                        user,
+                        `Rally Fans active! Tap the Room Badge & join "${currentTitle}"!`,
+                        'system',
+                      );
+                      appendUniqueMessage(saved);
+                      broadcastChat(saved);
+                      showNotice('Fans rallied in room!');
+                    } catch {
+                      showNotice('Could not rally fans right now.');
+                    }
                   }}
                   className="flex flex-col items-center gap-1.5 text-[#F4F4F5] hover:text-[#FFE6A3] cursor-pointer"
                 >
@@ -5156,18 +5176,22 @@ export function VoiceRoomView({
                         }
                         setSettingsSubSheet(null);
                         const trimmedAnn = roomAnnouncement.trim();
-                        await updateRoomDetails(room.roomId, { roomAnnouncement: trimmedAnn });
-                        if (trimmedAnn) {
-                          const saved = await postRoomMessage(
-                            room.roomId,
-                            user,
-                            `Announcement: ${trimmedAnn}`,
-                            'system',
-                          );
-                          appendUniqueMessage(saved);
-                          broadcastChat(saved);
+                        try {
+                          await updateRoomDetails(room.roomId, { roomAnnouncement: trimmedAnn });
+                          if (trimmedAnn) {
+                            const saved = await postRoomMessage(
+                              room.roomId,
+                              user,
+                              `Announcement: ${trimmedAnn}`,
+                              'system',
+                            );
+                            appendUniqueMessage(saved);
+                            broadcastChat(saved);
+                          }
+                          showNotice('Announcement updated for everyone!');
+                        } catch {
+                          showNotice('Could not update announcement right now.');
                         }
-                        showNotice('Announcement updated for everyone!');
                       }}
                       className="w-full h-11 rounded-xl bg-[#1EC8F5] text-white font-bold text-sm cursor-pointer"
                     >
@@ -5684,6 +5708,33 @@ export function VoiceRoomView({
                 {/* Extra Controls When Seat Has a Member */}
                 {selectedSeatOccupant && (
                   <div className="space-y-2 pt-1 border-t border-white/10">
+                    {canModerateTarget(selectedSeatOccupant.userId) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          moderateMuteUser(selectedSeatOccupant.userId, !selectedSeatOccupant.muted);
+                          setSelectedSeatIndex(null);
+                        }}
+                        className={`w-full min-h-[42px] px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
+                          selectedSeatOccupant.muted
+                            ? 'bg-[#22C55E]/20 hover:bg-[#22C55E]/30 border border-[#22C55E]/40 text-[#86EFAC]'
+                            : 'bg-[#F43F5E]/18 hover:bg-[#F43F5E]/28 border border-[#F43F5E]/35 text-[#FDA4AF]'
+                        }`}
+                      >
+                        {selectedSeatOccupant.muted ? (
+                          <>
+                            <Mic className="w-4 h-4" />
+                            Unmute Mic
+                          </>
+                        ) : (
+                          <>
+                            <MicOff className="w-4 h-4" />
+                            Mute Mic
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     <div className="grid grid-cols-2 gap-2 text-xs font-semibold">
                       <button
                         type="button"
@@ -6032,6 +6083,27 @@ export function VoiceRoomView({
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      moderateMuteUser(member.uid, !memberSeat.muted);
+                                    }}
+                                    title={memberSeat.muted ? 'Unmute Mic' : 'Mute Mic'}
+                                    className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer ${
+                                      memberSeat.muted
+                                        ? 'bg-[#22C55E]/20 hover:bg-[#22C55E]/30 text-[#86EFAC]'
+                                        : 'bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 text-[#FDA4AF]'
+                                    }`}
+                                  >
+                                    {memberSeat.muted ? (
+                                      <Mic className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <MicOff className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
+
+                                {canModMember && memberSeat && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
                                       moderateRemoveSeat(member.uid);
                                     }}
                                     title="Remove from Seat"
@@ -6100,6 +6172,26 @@ export function VoiceRoomView({
                                 <span className="px-2 py-1 rounded-lg bg-white/5 text-[9px] font-semibold text-[#9CA3AF]">
                                   Not Member
                                 </span>
+                                {canModVisitor && visitorSeat && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      moderateMuteUser(visitor.userId, !visitorSeat.muted);
+                                    }}
+                                    title={visitorSeat.muted ? 'Unmute Mic' : 'Mute Mic'}
+                                    className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer ${
+                                      visitorSeat.muted
+                                        ? 'bg-[#22C55E]/20 hover:bg-[#22C55E]/30 text-[#86EFAC]'
+                                        : 'bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 text-[#FDA4AF]'
+                                    }`}
+                                  >
+                                    {visitorSeat.muted ? (
+                                      <Mic className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <MicOff className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
                                 {canModVisitor && visitorSeat && (
                                   <button
                                     type="button"

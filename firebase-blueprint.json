@@ -357,7 +357,7 @@
         "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
-        "senderPhoto": { "type": "string", "maxLength": 400 },
+        "senderPhoto": { "type": "string", "maxLength": 500 },
         "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "isRecalled": { "type": "boolean" },
         "recalledAt": { "type": "string", "format": "date-time" },

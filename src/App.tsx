@@ -46,7 +46,7 @@ import { VipMembershipView } from './components/VipMembershipView';
 import { VisitorsView } from './components/VisitorsView';
 import { VoiceRoomView } from './components/VoiceRoomView';
 import { WalletTopUpView } from './components/WalletTopUpView';
-import { auth, testConnection } from './lib/firebase';
+import { auth, testConnection, wakeFirestoreNetwork } from './lib/firebase';
 import {
   getCurrentWeekKey,
   getEffectiveDailyVipGrowth,
@@ -214,6 +214,8 @@ function LioPlayApp() {
   const vipRemoteSyncedUidRef = useRef<string | null>(null);
   const lastShowcaseHashRef = useRef<string>('');
   const syncedMomentIdsRef = useRef<Set<string>>(new Set());
+  const userUidRef = useRef<string | null>(null);
+  userUidRef.current = user?.uid ?? null;
 
   useEffect(() => {
     const onBffUpdated = () => setBffSyncTick((v) => v + 1);
@@ -682,11 +684,147 @@ function LioPlayApp() {
     return unsubscribe;
   }, [loadRooms, loadLeaderboard, loadUserLists, refreshLiveCounts, showToast]);
 
-  // Real-time Firestore live sync for coins, rankings, rooms, families, and admin live updates
+  // Always-on public real-time sync for rankings, rooms, families, notices & live update broadcasts
+  useEffect(() => {
+    const unsubLeaderboard = subscribeToLeaderboard((list) => {
+      setLeaderboard(list);
+    });
+    const unsubRooms = subscribeToActiveRooms((list) => {
+      setRooms(list);
+      setRoomsLoading(false);
+    });
+    const unsubFamilies = subscribeToFamilies((list) => {
+      setRemoteFamilies(list);
+      const uid = userUidRef.current;
+      if (!uid) return;
+      setSocial((prev) => {
+        if (!prev.family.joined) return prev;
+        if (Date.now() - lastLocalFamilyMutationRef.current <= 4000) return prev;
+        const myCode =
+          prev.family.familyId && !/^O\d+$/.test(prev.family.familyId) ? prev.family.familyId : '01';
+        const match = list.find((f) => f.familyId === myCode);
+        if (!match) {
+          if (list.length === 0) {
+            skipNextCloudFamilySyncRef.current = true;
+            const freshSocial: SocialStoreData = {
+              ...prev,
+              family: createDefaultSocialStore(undefined).family,
+            };
+            saveSocialStore(uid, freshSocial);
+            return freshSocial;
+          }
+          return prev;
+        }
+        const currentWeek = getCurrentWeekKey();
+        const isWeekRollover = Boolean(match.weekKey && match.weekKey !== currentWeek);
+        const rolledWeekly = isWeekRollover ? 0 : match.weeklyActiveness;
+        const rolledLastWeek = match.lastWeekActiveness ?? prev.family.lastWeekActiveness ?? 0;
+        const rolledTag =
+          match.weeklyTierTag ||
+          (isWeekRollover
+            ? getWeeklyActivenessTier(rolledLastWeek).tag
+            : prev.family.weeklyTierTag || 'RISING');
+        const changed =
+          match.level !== prev.family.level ||
+          match.activeness !== prev.family.activeness ||
+          rolledWeekly !== (prev.family.weeklyActiveness ?? prev.family.activeness) ||
+          rolledLastWeek !== (prev.family.lastWeekActiveness ?? 0) ||
+          rolledTag !== (prev.family.weeklyTierTag || 'RISING') ||
+          match.growthPoints !== prev.family.growthPoints ||
+          match.treasuryCoins !== prev.family.treasuryCoins ||
+          match.familyCoins !== prev.family.familyCoins ||
+          match.barrier !== prev.family.barrier ||
+          match.name !== prev.family.name ||
+          match.tag !== prev.family.tag ||
+          (match.motto || '') !== (prev.family.announcement || '') ||
+          (match.iconUrl || '') !== (prev.family.iconUrl || '') ||
+          (match.crestColorFrom || '') !== (prev.family.crestColorFrom || '') ||
+          (match.crestColorTo || '') !== (prev.family.crestColorTo || '') ||
+          (match.weekKey || currentWeek) !== (prev.family.weekKey || currentWeek);
+        if (!changed) return prev;
+        skipNextCloudFamilySyncRef.current = true;
+        const nextSocial: SocialStoreData = {
+          ...prev,
+          family: {
+            ...prev.family,
+            name: match.name,
+            tag: match.tag,
+            announcement: match.motto || prev.family.announcement,
+            iconUrl: match.iconUrl !== undefined ? match.iconUrl || undefined : prev.family.iconUrl,
+            crestColorFrom: match.crestColorFrom || prev.family.crestColorFrom,
+            crestColorTo: match.crestColorTo || prev.family.crestColorTo,
+            level: match.level,
+            activeness: match.activeness,
+            weeklyActiveness: rolledWeekly,
+            lastWeekActiveness: rolledLastWeek,
+            weeklyTierTag: rolledTag,
+            weekKey: currentWeek,
+            growthPoints: match.growthPoints,
+            treasuryCoins: match.treasuryCoins,
+            familyCoins: match.familyCoins,
+            barrier: match.barrier,
+            claimedWeeklyChests: isWeekRollover ? [] : prev.family.claimedWeeklyChests,
+          },
+        };
+        saveSocialStore(uid, nextSocial);
+        return nextSocial;
+      });
+    });
+    const unsubMeta = subscribeToAppMeta((meta) => {
+      if (!meta) return;
+      setTopUpEnabled(meta.topUpEnabled === true);
+      const msg = meta.announcement?.trim() || '';
+      if (msg && msg !== lastBannerSeenRef.current) {
+        lastBannerSeenRef.current = msg;
+        setLiveBanner(msg);
+      } else if (!msg && lastBannerSeenRef.current) {
+        lastBannerSeenRef.current = '';
+        setLiveBanner(null);
+      }
+
+      const nonceKey = 'lio_play_seen_reload_nonce';
+      try {
+        const storedRaw = localStorage.getItem(nonceKey);
+        if (storedRaw === null) {
+          localStorage.setItem(nonceKey, String(meta.forceReloadNonce || 0));
+        } else {
+          const stored = Number(storedRaw) || 0;
+          if (meta.forceReloadNonce > stored && !reloadingRef.current) {
+            reloadingRef.current = true;
+            localStorage.setItem(nonceKey, String(meta.forceReloadNonce));
+            showToast('Naya live update aa gaya hai! Auto-updating...');
+            setTimeout(() => window.location.reload(), 900);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    });
+
+    const handleResumeSync = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      wakeFirestoreNetwork();
+      void refreshLiveCounts();
+      void loadRooms();
+      void loadLeaderboard();
+    };
+    window.addEventListener('online', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
+
+    return () => {
+      window.removeEventListener('online', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      unsubLeaderboard();
+      unsubRooms();
+      unsubFamilies();
+      unsubMeta();
+    };
+  }, [showToast, refreshLiveCounts, loadRooms, loadLeaderboard]);
+
+  // Real-time Firestore live sync for signed-in user coins, profile, permissions & incoming gifts
   useEffect(() => {
     const uid = user?.uid;
     if (!uid) {
-      setRemoteFamilies([]);
       return;
     }
 
@@ -885,119 +1023,6 @@ function LioPlayApp() {
         });
       }
     });
-    const unsubLeaderboard = subscribeToLeaderboard((list) => {
-      setLeaderboard(list);
-    });
-    const unsubRooms = subscribeToActiveRooms((list) => {
-      setRooms(list);
-      setRoomsLoading(false);
-    });
-    const unsubFamilies = subscribeToFamilies((list) => {
-      setRemoteFamilies(list);
-      setSocial((prev) => {
-        if (!prev.family.joined) return prev;
-        if (Date.now() - lastLocalFamilyMutationRef.current <= 4000) return prev;
-        const myCode =
-          prev.family.familyId && !/^O\d+$/.test(prev.family.familyId) ? prev.family.familyId : '01';
-        const match = list.find((f) => f.familyId === myCode);
-        if (!match) {
-          if (list.length === 0) {
-            skipNextCloudFamilySyncRef.current = true;
-            const freshSocial: SocialStoreData = {
-              ...prev,
-              family: createDefaultSocialStore(undefined).family,
-            };
-            saveSocialStore(uid, freshSocial);
-            return freshSocial;
-          }
-          return prev;
-        }
-        const currentWeek = getCurrentWeekKey();
-        const isWeekRollover = Boolean(match.weekKey && match.weekKey !== currentWeek);
-        const rolledWeekly = isWeekRollover ? 0 : match.weeklyActiveness;
-        const rolledLastWeek = match.lastWeekActiveness ?? prev.family.lastWeekActiveness ?? 0;
-        const rolledTag =
-          match.weeklyTierTag ||
-          (isWeekRollover
-            ? getWeeklyActivenessTier(rolledLastWeek).tag
-            : prev.family.weeklyTierTag || 'RISING');
-        const changed =
-          match.level !== prev.family.level ||
-          match.activeness !== prev.family.activeness ||
-          rolledWeekly !== (prev.family.weeklyActiveness ?? prev.family.activeness) ||
-          rolledLastWeek !== (prev.family.lastWeekActiveness ?? 0) ||
-          rolledTag !== (prev.family.weeklyTierTag || 'RISING') ||
-          match.growthPoints !== prev.family.growthPoints ||
-          match.treasuryCoins !== prev.family.treasuryCoins ||
-          match.familyCoins !== prev.family.familyCoins ||
-          match.barrier !== prev.family.barrier ||
-          match.name !== prev.family.name ||
-          match.tag !== prev.family.tag ||
-          (match.motto || '') !== (prev.family.announcement || '') ||
-          (match.iconUrl || '') !== (prev.family.iconUrl || '') ||
-          (match.crestColorFrom || '') !== (prev.family.crestColorFrom || '') ||
-          (match.crestColorTo || '') !== (prev.family.crestColorTo || '') ||
-          (match.weekKey || currentWeek) !== (prev.family.weekKey || currentWeek);
-        if (!changed) return prev;
-        skipNextCloudFamilySyncRef.current = true;
-        const nextSocial: SocialStoreData = {
-          ...prev,
-          family: {
-            ...prev.family,
-            name: match.name,
-            tag: match.tag,
-            announcement: match.motto || prev.family.announcement,
-            iconUrl: match.iconUrl !== undefined ? match.iconUrl || undefined : prev.family.iconUrl,
-            crestColorFrom: match.crestColorFrom || prev.family.crestColorFrom,
-            crestColorTo: match.crestColorTo || prev.family.crestColorTo,
-            level: match.level,
-            activeness: match.activeness,
-            weeklyActiveness: rolledWeekly,
-            lastWeekActiveness: rolledLastWeek,
-            weeklyTierTag: rolledTag,
-            weekKey: currentWeek,
-            growthPoints: match.growthPoints,
-            treasuryCoins: match.treasuryCoins,
-            familyCoins: match.familyCoins,
-            barrier: match.barrier,
-            claimedWeeklyChests: isWeekRollover ? [] : prev.family.claimedWeeklyChests,
-          },
-        };
-        saveSocialStore(uid, nextSocial);
-        return nextSocial;
-      });
-    });
-    const unsubMeta = subscribeToAppMeta((meta) => {
-      if (!meta) return;
-      setTopUpEnabled(meta.topUpEnabled === true);
-      const msg = meta.announcement?.trim() || '';
-      if (msg && msg !== lastBannerSeenRef.current) {
-        lastBannerSeenRef.current = msg;
-        setLiveBanner(msg);
-      } else if (!msg && lastBannerSeenRef.current) {
-        lastBannerSeenRef.current = '';
-        setLiveBanner(null);
-      }
-
-      const nonceKey = 'lio_play_seen_reload_nonce';
-      try {
-        const storedRaw = localStorage.getItem(nonceKey);
-        if (storedRaw === null) {
-          localStorage.setItem(nonceKey, String(meta.forceReloadNonce || 0));
-        } else {
-          const stored = Number(storedRaw) || 0;
-          if (meta.forceReloadNonce > stored && !reloadingRef.current) {
-            reloadingRef.current = true;
-            localStorage.setItem(nonceKey, String(meta.forceReloadNonce));
-            showToast('Naya live update aa gaya hai! Auto-updating...');
-            setTimeout(() => window.location.reload(), 900);
-          }
-        }
-      } catch {
-        // Ignore storage errors
-      }
-    });
-
     const unsubAdminRecord = !isSuperAdminRef.current
       ? subscribeToAdminRecord(uid, (rec) => {
           if (isSuperAdminRef.current) return;
@@ -1044,10 +1069,6 @@ function LioPlayApp() {
     return () => {
       unsubUser();
       unsubPublicProfile();
-      unsubLeaderboard();
-      unsubRooms();
-      unsubFamilies();
-      unsubMeta();
       if (unsubAdminRecord) unsubAdminRecord();
       unsubIncomingGifts();
     };

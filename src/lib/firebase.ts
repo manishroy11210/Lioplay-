@@ -5,15 +5,147 @@ import {
   GoogleAuthProvider,
   TwitterAuthProvider,
 } from '@firebase/auth';
-import { doc, getDocFromServer, getFirestore } from '@firebase/firestore';
+import {
+  doc,
+  enableNetwork,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+  type Unsubscribe,
+} from '@firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+      },
+      firebaseConfig.firestoreDatabaseId,
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 export const facebookProvider = new FacebookAuthProvider();
 export const twitterProvider = new TwitterAuthProvider();
+
+let lastWakeAt = 0;
+const reconnectHandlers = new Set<() => void>();
+
+export function wakeFirestoreNetwork(): void {
+  const now = Date.now();
+  if (now - lastWakeAt < 1500) return;
+  lastWakeAt = now;
+  enableNetwork(db).catch(() => {
+    // Ignore transient network wake failures
+  });
+  for (const fn of reconnectHandlers) {
+    try {
+      fn();
+    } catch {
+      // Ignore handler errors
+    }
+  }
+}
+
+export function resilientOnSnapshot(
+  label: string,
+  attach: (markHealthy: () => void, onError: (error: Error) => void) => Unsubscribe,
+  onError?: (error: Error) => void,
+): Unsubscribe {
+  let active = true;
+  let innerUnsub: Unsubscribe | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const detach = () => {
+    clearRetry();
+    if (innerUnsub) {
+      try {
+        innerUnsub();
+      } catch {
+        // Ignore unsubscribe error
+      }
+      innerUnsub = null;
+    }
+  };
+
+  const connect = () => {
+    if (!active) return;
+    detach();
+    let failed = false;
+    try {
+      innerUnsub = attach(
+        () => {
+          attempt = 0;
+        },
+        (err) => {
+          if (!active || failed) return;
+          failed = true;
+          const code = (err as { code?: string })?.code;
+          const isPermissionDenied =
+            code === 'permission-denied' || err.message.includes('Missing or insufficient permissions');
+          console.warn(`${label} live sync paused:`, err.message);
+          onError?.(err);
+          detach();
+          if (isPermissionDenied && attempt >= 2) {
+            return;
+          }
+          const delay = Math.min(20000, 1500 * Math.pow(2, Math.min(attempt, 4)));
+          attempt += 1;
+          retryTimer = setTimeout(connect, delay);
+        },
+      );
+    } catch (err) {
+      if (!active) return;
+      const error = err instanceof Error ? err : new Error(String(err));
+      const code = (error as { code?: string })?.code;
+      const isPermissionDenied =
+        code === 'permission-denied' || error.message.includes('Missing or insufficient permissions');
+      console.warn(`${label} live sync attach failed:`, error.message);
+      onError?.(error);
+      if (isPermissionDenied && attempt >= 2) {
+        return;
+      }
+      const delay = Math.min(20000, 1500 * Math.pow(2, Math.min(attempt, 4)));
+      attempt += 1;
+      retryTimer = setTimeout(connect, delay);
+    }
+  };
+
+  const handleReconnect = () => {
+    if (!active) return;
+    if (!innerUnsub || retryTimer !== null) {
+      attempt = 0;
+      connect();
+    }
+  };
+
+  reconnectHandlers.add(handleReconnect);
+  connect();
+
+  return () => {
+    active = false;
+    reconnectHandlers.delete(handleReconnect);
+    detach();
+  };
+}
 
 export enum OperationType {
   CREATE = 'create',

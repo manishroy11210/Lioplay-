@@ -52,7 +52,7 @@ interface UseVoiceRoomSocketOptions {
   }) => void;
   onPartyPrompt?: (prompt: PartyPrompt) => void;
   onModerationEvent?: (event: {
-    action: 'muted' | 'removed_seat' | 'kicked' | 'lifted';
+    action: 'muted' | 'unmuted' | 'removed_seat' | 'kicked' | 'lifted';
     byName: string;
     seatIndex?: number;
   }) => void;
@@ -307,6 +307,7 @@ export function useVoiceRoomSocket({
   const lastVoicePacketAtRef = useRef(0);
   const lastSpeakingSentAtRef = useRef(0);
   const lastSpokeAtRef = useRef(0);
+  const firstFrameAfterMicOnRef = useRef(false);
   const speakingRef = useRef(false);
   const speakerMutedRef = useRef(false);
 
@@ -436,6 +437,10 @@ export function useVoiceRoomSocket({
       setLocalVolume(normalized);
 
       const now = Date.now();
+      if (firstFrameAfterMicOnRef.current) {
+        firstFrameAfterMicOnRef.current = false;
+        lastVoicePacketAtRef.current = now;
+      }
       if (rms > VOICE_RMS_THRESHOLD) {
         lastVoicePacketAtRef.current = now;
       }
@@ -455,7 +460,11 @@ export function useVoiceRoomSocket({
       if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
       if (now - lastVoicePacketAtRef.current > VOICE_HANGOVER_MS) return;
 
-      ws.send(pcmBuffer);
+      try {
+        ws.send(pcmBuffer);
+      } catch {
+        // Ignore transient write errors
+      }
     },
     [sendRaw],
   );
@@ -481,6 +490,7 @@ export function useVoiceRoomSocket({
       if (!ctx || !targetNode) return;
 
       if (isCtxPaused(ctx)) {
+        setAudioBlocked(true);
         ctx
           .resume()
           .then(() => {
@@ -624,6 +634,7 @@ export function useVoiceRoomSocket({
       localStreamRef.current = null;
     }
     setMicActive(false);
+    setMicError(null);
     setLocalVolume(0);
     lastVoicePacketAtRef.current = 0;
     lastSpokeAtRef.current = 0;
@@ -644,6 +655,7 @@ export function useVoiceRoomSocket({
       track.enabled = false;
     }
     setMicActive(false);
+    setMicError(null);
     setLocalVolume(0);
     lastVoicePacketAtRef.current = 0;
     lastSpokeAtRef.current = 0;
@@ -655,6 +667,10 @@ export function useVoiceRoomSocket({
     sendRaw({ type: 'seat:mute', muted: true });
     unlockAudio();
   }, [applyLocalMuteState, sendRaw, unlockAudio]);
+
+  const clearMicError = useCallback(() => {
+    setMicError(null);
+  }, []);
 
   const attachScriptProcessor = useCallback(
     (captureCtx: AudioContext, source: MediaStreamAudioSourceNode, sinkGain: GainNode) => {
@@ -699,6 +715,7 @@ export function useVoiceRoomSocket({
         // Primary: dedicated real-time AudioWorklet thread
         if (typeof AudioWorkletNode !== 'undefined' && captureCtx.audioWorklet) {
           let workletUrl: string | null = null;
+          let worklet: AudioWorkletNode | null = null;
           try {
             if (workletLoadedCtxRef.current !== captureCtx) {
               const blob = new Blob([PCM_CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
@@ -709,7 +726,7 @@ export function useVoiceRoomSocket({
             if ((captureCtx.state as string) === 'closed') return;
 
             workletFramesReceivedRef.current = 0;
-            const worklet = new AudioWorkletNode(captureCtx, 'lio-pcm-capture', {
+            worklet = new AudioWorkletNode(captureCtx, 'lio-pcm-capture', {
               numberOfInputs: 1,
               numberOfOutputs: 1,
               outputChannelCount: [1],
@@ -726,30 +743,58 @@ export function useVoiceRoomSocket({
             sinkGain.connect(captureCtx.destination);
             captureWorkletRef.current = worklet;
 
-            // Watchdog: if mobile WebView accepts AudioWorklet silently without invoking process(), fallback to ScriptProcessorNode
+            // Watchdog: wait until AudioContext is actually running before falling back to ScriptProcessorNode
             if (workletWatchdogRef.current !== null) {
               window.clearTimeout(workletWatchdogRef.current);
             }
-            workletWatchdogRef.current = window.setTimeout(() => {
+            const activeWorklet = worklet;
+            let watchdogTicks = 0;
+            const checkWorklet = () => {
               workletWatchdogRef.current = null;
               if (
-                micActiveRef.current &&
-                captureWorkletRef.current === worklet &&
-                workletFramesReceivedRef.current === 0 &&
-                captureCtx.state !== 'closed'
+                !micActiveRef.current ||
+                captureWorkletRef.current !== activeWorklet ||
+                workletFramesReceivedRef.current > 0 ||
+                captureCtx.state === 'closed'
               ) {
-                worklet.port.onmessage = null;
-                try {
-                  worklet.disconnect();
-                } catch {
-                  // Ignore
-                }
-                captureWorkletRef.current = null;
-                attachScriptProcessor(captureCtx, source, sinkGain);
+                return;
               }
-            }, 1200);
+              if (isCtxPaused(captureCtx)) {
+                captureCtx.resume().catch(() => {});
+                if (watchdogTicks < 10) {
+                  watchdogTicks += 1;
+                  workletWatchdogRef.current = window.setTimeout(checkWorklet, 600);
+                }
+                return;
+              }
+              if (watchdogTicks < 2) {
+                watchdogTicks += 1;
+                workletWatchdogRef.current = window.setTimeout(checkWorklet, 600);
+                return;
+              }
+              activeWorklet.port.onmessage = null;
+              try {
+                activeWorklet.disconnect();
+              } catch {
+                // Ignore
+              }
+              captureWorkletRef.current = null;
+              attachScriptProcessor(captureCtx, source, sinkGain);
+            };
+            workletWatchdogRef.current = window.setTimeout(checkWorklet, 800);
             return;
           } catch {
+            if (worklet) {
+              worklet.port.onmessage = null;
+              try {
+                worklet.disconnect();
+              } catch {
+                // Ignore
+              }
+              if (captureWorkletRef.current === worklet) {
+                captureWorkletRef.current = null;
+              }
+            }
             // Fallback to ScriptProcessorNode below if AudioWorklet is blocked by CSP/WebView
           } finally {
             if (workletUrl) {
@@ -777,17 +822,27 @@ export function useVoiceRoomSocket({
       // Unlock shared audio playback & capture context synchronously inside the tap gesture
       unlockAudio();
 
-      // Fast path: reuse existing live mic stream so OFF -> ON is instant & glitch-free
+      // Fast path: reuse existing live & unmuted mic stream so OFF -> ON is instant & glitch-free
       const existingStream = localStreamRef.current;
       const existingTrack = existingStream?.getAudioTracks()[0];
-      if (existingStream && existingTrack && existingTrack.readyState === 'live') {
+      if (
+        existingStream &&
+        existingTrack &&
+        existingTrack.readyState === 'live' &&
+        !existingTrack.muted
+      ) {
         existingTrack.enabled = true;
         micActiveRef.current = true;
+        firstFrameAfterMicOnRef.current = true;
         lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
-        sendRaw({ type: 'seat:mute', muted: false });
+        sendRaw({
+          type: 'seat:mute',
+          muted: false,
+          seatIndex: lastSeatIndexRef.current,
+        });
 
         const sharedCtx = ensurePlaybackContext();
         if (sharedCtx) {
@@ -822,6 +877,7 @@ export function useVoiceRoomSocket({
         if (localStreamRef.current) {
           localStreamRef.current.getTracks().forEach((t) => {
             t.onended = null;
+            t.onunmute = null;
             t.stop();
           });
           localStreamRef.current = null;
@@ -846,14 +902,26 @@ export function useVoiceRoomSocket({
             releaseMic();
           }
         };
+        audioTrack.onunmute = () => {
+          if (micActiveRef.current) {
+            firstFrameAfterMicOnRef.current = true;
+            lastVoicePacketAtRef.current = Date.now();
+            unlockAudio();
+          }
+        };
 
         localStreamRef.current = stream;
         micActiveRef.current = true;
+        firstFrameAfterMicOnRef.current = true;
         lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
-        sendRaw({ type: 'seat:mute', muted: false });
+        sendRaw({
+          type: 'seat:mute',
+          muted: false,
+          seatIndex: lastSeatIndexRef.current,
+        });
 
         // On iOS/Android, getUserMedia can interrupt the shared AudioContext — re-unlock immediately
         unlockAudio();
@@ -861,6 +929,9 @@ export function useVoiceRoomSocket({
         const activeCtx = ensurePlaybackContext() || captureCtx;
         if (activeCtx) {
           audioCtxRef.current = activeCtx;
+          if (isCtxPaused(activeCtx)) {
+            await activeCtx.resume().catch(() => {});
+          }
           await startCapturePipeline(activeCtx, stream);
         }
 
@@ -947,6 +1018,7 @@ export function useVoiceRoomSocket({
     let unmounted = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let lastMessageAt = Date.now();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
@@ -961,7 +1033,7 @@ export function useVoiceRoomSocket({
           nextSeats = nextSeats.map((s) =>
             s.userId === user.uid ? { ...s, muted: false } : s,
           );
-          if (Date.now() - lastMicUnmuteSentAtRef.current > 800) {
+          if (Date.now() - lastMicUnmuteSentAtRef.current > 200) {
             lastMicUnmuteSentAtRef.current = Date.now();
             sendRaw({ type: 'seat:mute', muted: false });
           }
@@ -1009,6 +1081,7 @@ export function useVoiceRoomSocket({
 
       ws.onopen = () => {
         if (unmounted) return;
+        lastMessageAt = Date.now();
         setConnected(true);
         ws.send(
           JSON.stringify({
@@ -1036,18 +1109,42 @@ export function useVoiceRoomSocket({
         }
         if (micActiveRef.current) {
           lastMicUnmuteSentAtRef.current = Date.now();
-          ws.send(JSON.stringify({ type: 'seat:mute', muted: false }));
+          if (lastSeatIndexRef.current !== null) {
+            ws.send(
+              JSON.stringify({
+                type: 'seat:claim',
+                seatIndex: lastSeatIndexRef.current,
+                muted: false,
+              }),
+            );
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'seat:mute',
+              muted: false,
+              seatIndex: lastSeatIndexRef.current,
+            }),
+          );
         }
         if (heartbeatTimer) clearInterval(heartbeatTimer);
         heartbeatTimer = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
+            if (Date.now() - lastMessageAt > 65000) {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
             ws.send(JSON.stringify({ type: 'ping' }));
           }
-        }, 25000);
+        }, 20000);
       };
 
       ws.onmessage = (event) => {
         if (unmounted) return;
+        lastMessageAt = Date.now();
         if (event.data instanceof ArrayBuffer) {
           playRelayPcmFrame(event.data);
           return;
@@ -1197,6 +1294,14 @@ export function useVoiceRoomSocket({
           return;
         }
 
+        if (type === 'moderation:unmuted') {
+          callbacksRef.current.onModerationEvent?.({
+            action: 'unmuted',
+            byName: String(msg.byName || 'Room Admin'),
+          });
+          return;
+        }
+
         if (type === 'moderation:removed_seat') {
           releaseMic();
           lastSeatIndexRef.current = null;
@@ -1253,10 +1358,35 @@ export function useVoiceRoomSocket({
       };
     };
 
+    const handleSocketWake = () => {
+      if (unmounted) return;
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        connect();
+      } else if (ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastMessageAt > 30000) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            ws.close();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('online', handleSocketWake);
+    document.addEventListener('visibilitychange', handleSocketWake);
     connect();
 
     return () => {
       unmounted = true;
+      window.removeEventListener('online', handleSocketWake);
+      document.removeEventListener('visibilitychange', handleSocketWake);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       releaseMic();
@@ -1309,12 +1439,13 @@ export function useVoiceRoomSocket({
   }, [user?.uid, user?.displayName, user?.photoURL]);
 
   const claimSeat = useCallback(
-    (seatIndex: number) => {
+    (seatIndex: number, options?: { startUnmuted?: boolean }) => {
       if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= 11) return;
       if (hostUid && seatIndex === 0 && user.uid !== hostUid) return;
       if (hostUid && seatIndex !== 0 && user.uid === hostUid) return;
       unlockAudio();
       lastSeatIndexRef.current = seatIndex;
+      const shouldUnmute = Boolean(options?.startUnmuted || micActiveRef.current);
       setRoomState((prev) => {
         if (prev.lockedSeats.includes(seatIndex)) return prev;
         if (prev.seats.some((s) => s.seatIndex === seatIndex && s.userId !== user.uid)) {
@@ -1327,7 +1458,7 @@ export function useVoiceRoomSocket({
             userId: user.uid,
             displayName: userProfileRef.current.displayName,
             photoURL: userProfileRef.current.photoURL,
-            muted: !micActiveRef.current,
+            muted: !shouldUnmute,
             speaking: false,
             locked: false,
           },
@@ -1335,7 +1466,7 @@ export function useVoiceRoomSocket({
         seatsRef.current = nextSeats;
         return { ...prev, seats: nextSeats };
       });
-      sendRaw({ type: 'seat:claim', seatIndex, muted: !micActiveRef.current });
+      sendRaw({ type: 'seat:claim', seatIndex, muted: !shouldUnmute });
     },
     [hostUid, sendRaw, unlockAudio, user],
   );
@@ -1647,6 +1778,7 @@ export function useVoiceRoomSocket({
     localVolume,
     startMic,
     stopMic,
+    clearMicError,
     toggleSpeaker,
     unlockAudio,
     claimSeat,
