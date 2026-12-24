@@ -193,6 +193,15 @@ export function AdminPanel({
   const [monitorData, setMonitorData] = useState<ServerMonitorSnapshot | null>(null);
   const [monitorLoading, setMonitorLoading] = useState(false);
   const [monitorError, setMonitorError] = useState<string | null>(null);
+  const [iceProbe, setIceProbe] = useState<{
+    running: boolean;
+    hasTurn: boolean;
+    hostCount: number;
+    srflxCount: number;
+    relayCount: number;
+    done: boolean;
+    error?: string;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -280,6 +289,104 @@ export function AdminPanel({
       setMonitorLoading(false);
     }
   }, [canAccessMonitor]);
+
+  const runIceConnectivityTest = useCallback(async () => {
+    setIceProbe({
+      running: true,
+      hasTurn: false,
+      hostCount: 0,
+      srflxCount: 0,
+      relayCount: 0,
+      done: false,
+    });
+    let pc: RTCPeerConnection | null = null;
+    try {
+      const resp = await fetch('/api/rtc-config');
+      const cfg = (await resp.json()) as {
+        iceServers?: RTCIceServer[];
+        hasTurn?: boolean;
+      };
+      const hasTurn = Boolean(cfg.hasTurn);
+      if (typeof RTCPeerConnection === 'undefined') {
+        setIceProbe({
+          running: false,
+          hasTurn,
+          hostCount: 0,
+          srflxCount: 0,
+          relayCount: 0,
+          done: true,
+          error: 'WebRTC RTCPeerConnection unavailable in this browser.',
+        });
+        return;
+      }
+      pc = new RTCPeerConnection({ iceServers: cfg.iceServers || [] });
+      let hostCount = 0;
+      let srflxCount = 0;
+      let relayCount = 0;
+      pc.createDataChannel('ice-probe');
+
+      await new Promise<void>((resolve) => {
+        if (!pc) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const timeout = window.setTimeout(finish, 3200);
+        pc.onicecandidate = (ev) => {
+          const cand = ev.candidate?.candidate || '';
+          if (cand.includes(' typ host')) hostCount += 1;
+          else if (cand.includes(' typ srflx')) srflxCount += 1;
+          else if (cand.includes(' typ relay')) relayCount += 1;
+          if (!ev.candidate) {
+            window.clearTimeout(timeout);
+            finish();
+          }
+        };
+        pc.onicegatheringstatechange = () => {
+          if (pc?.iceGatheringState === 'complete') {
+            window.clearTimeout(timeout);
+            finish();
+          }
+        };
+        pc.createOffer()
+          .then((offer) => pc?.setLocalDescription(offer))
+          .catch(() => {
+            window.clearTimeout(timeout);
+            finish();
+          });
+      });
+
+      setIceProbe({
+        running: false,
+        hasTurn,
+        hostCount,
+        srflxCount,
+        relayCount,
+        done: true,
+      });
+    } catch {
+      setIceProbe({
+        running: false,
+        hasTurn: false,
+        hostCount: 0,
+        srflxCount: 0,
+        relayCount: 0,
+        done: true,
+        error: 'ICE connectivity test failed.',
+      });
+    } finally {
+      try {
+        pc?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -1354,16 +1461,62 @@ export function AdminPanel({
                 Server health, active WebRTC P2P pairs, TURN relay status, and recent WebSocket/Firestore/Client errors.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={loadMonitor}
-              disabled={monitorLoading}
-              className="min-h-[40px] px-4 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${monitorLoading ? 'animate-spin' : ''}`} />
-              Refresh Telemetry
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={runIceConnectivityTest}
+                disabled={iceProbe?.running}
+                className="min-h-[40px] px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/35 hover:bg-emerald-500/30 text-emerald-200 text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Wifi className={`w-3.5 h-3.5 ${iceProbe?.running ? 'animate-pulse' : ''}`} />
+                {iceProbe?.running ? 'Testing ICE...' : 'Test Voice ICE / TURN'}
+              </button>
+              <button
+                type="button"
+                onClick={loadMonitor}
+                disabled={monitorLoading}
+                className="min-h-[40px] px-4 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${monitorLoading ? 'animate-spin' : ''}`} />
+                Refresh Telemetry
+              </button>
+            </div>
           </div>
+
+          {iceProbe?.done && (
+            <div className="rounded-2xl bg-[#1C141A] border border-white/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              {iceProbe.error ? (
+                <span className="text-[#FFB3BB]">{iceProbe.error}</span>
+              ) : (
+                <>
+                  <div className="space-y-0.5">
+                    <p className="font-bold text-[#F7F5F0]">
+                      WebRTC ICE Diagnostic:{' '}
+                      <span className={iceProbe.relayCount > 0 ? 'text-emerald-300' : 'text-[#FDE68A]'}>
+                        {iceProbe.relayCount > 0
+                          ? 'TURN Relay Verified (4G/5G NAT Ready)'
+                          : iceProbe.srflxCount > 0
+                            ? 'STUN P2P + WebSocket Relay Ready'
+                            : 'Local Host + WebSocket Relay Active'}
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-[#A9A4B2] tabular-nums">
+                      Candidates: {iceProbe.hostCount} host · {iceProbe.srflxCount} STUN (srflx) · {iceProbe.relayCount} TURN (relay)
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold shrink-0 ${
+                      iceProbe.hasTurn
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
+                        : 'bg-amber-500/20 text-amber-200 border border-amber-400/35'
+                    }`}
+                  >
+                    {iceProbe.hasTurn ? 'TURN Env Set' : 'No TURN Env (Using WS Relay Fallback)'}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
 
           {monitorError && (
             <div className="rounded-2xl bg-[#F45B69]/15 px-4 py-3 text-xs text-[#FFC4CB] flex items-center gap-2">
@@ -1404,6 +1557,28 @@ export function AdminPanel({
                   </p>
                 </div>
               </div>
+
+              {!monitorData.turnConfigured && (
+                <div className="rounded-3xl bg-[#24191F] border border-[#F5B731]/25 p-4 space-y-2">
+                  <p className="text-xs font-extrabold text-[#FDE68A]">
+                    Strict Mobile Network ke liye Optional TURN Setup (AI Studio Secrets)
+                  </p>
+                  <p className="text-[11px] text-[#C9C3D1] leading-relaxed">
+                    Abhi STUN + WebSocket Audio Relay automatic chal raha hai. Agar aap Metered ya Coturn ka TURN server add karna chahein, to AI Studio ke <strong>Secrets</strong> panel me yeh 3 keys add karein:
+                  </p>
+                  <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#140E12] border border-white/10 text-emerald-300">
+                      TURN_URL
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#140E12] border border-white/10 text-emerald-300">
+                      TURN_USERNAME
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#140E12] border border-white/10 text-emerald-300">
+                      TURN_CREDENTIAL
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Active Voice Rooms */}
               <div className="rounded-3xl bg-[#24191F] overflow-hidden">

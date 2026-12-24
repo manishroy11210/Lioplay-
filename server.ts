@@ -536,22 +536,38 @@ async function startServer() {
     });
   });
 
-  app.get('/api/rtc-config', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const buildRtcIceConfig = () => {
     const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
-      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+      {
+        urls: [
+          'stun:stun.l.google.com:19302',
+          'stun:stun1.l.google.com:19302',
+          'stun:stun2.l.google.com:19302',
+          'stun:global.stun.twilio.com:3478',
+        ],
+      },
     ];
-    const turnUrl = process.env.TURN_URL?.trim();
-    const turnUser = process.env.TURN_USERNAME?.trim();
-    const turnCred = process.env.TURN_CREDENTIAL?.trim();
-    const hasTurn = Boolean(turnUrl && turnUser && turnCred);
-    if (hasTurn && turnUrl && turnUser && turnCred) {
+    const rawTurnUrls = (process.env.TURN_URL || process.env.TURN_URLS || '').trim();
+    const turnUrls = rawTurnUrls
+      .split(/[\n,;]+/)
+      .map((u) => u.trim())
+      .filter((u) => /^(turns?|stuns?):/i.test(u));
+    const turnUser = process.env.TURN_USERNAME?.trim() || '';
+    const turnCred = process.env.TURN_CREDENTIAL?.trim() || '';
+    const hasTurn = turnUrls.length > 0 && Boolean(turnUser && turnCred);
+    if (hasTurn) {
       iceServers.push({
-        urls: turnUrl,
+        urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls,
         username: turnUser,
         credential: turnCred,
       });
     }
+    return { iceServers, hasTurn, turnServerCount: turnUrls.length };
+  };
+
+  app.get('/api/rtc-config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const { iceServers, hasTurn } = buildRtcIceConfig();
     res.json({ iceServers, hasTurn });
   });
 
@@ -619,11 +635,7 @@ async function startServer() {
       totalRoomParticipants: totalParticipants,
       activeLobbyUsers: getLobbyOnlinePlayers().length,
       totalP2pPairs,
-      turnConfigured: Boolean(
-        process.env.TURN_URL?.trim() &&
-          process.env.TURN_USERNAME?.trim() &&
-          process.env.TURN_CREDENTIAL?.trim(),
-      ),
+      turnConfigured: buildRtcIceConfig().hasTurn,
       counters: { ...monitorCounters },
       rooms: roomSummaries.slice(0, 30),
       recentErrors: recentServerErrors.slice(0, 30),
