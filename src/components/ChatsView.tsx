@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  CheckCheck,
   Copy,
   Globe,
-  Heart,
   MessageSquare,
   Plus,
   QrCode,
@@ -33,10 +33,14 @@ import {
   type DirectConversationSummary,
   type FriendRequestRecord,
 } from '../lib/friendsService';
-import { isWelcomeRedPacketClaimed } from '../lib/firestoreService';
+import {
+  isWelcomeRedPacketClaimed,
+  submitSupportTicket,
+  subscribeMySupportTickets,
+} from '../lib/firestoreService';
 import { playWinFanfare } from '../lib/sound';
 import type { SocialStoreData } from '../lib/socialStore';
-import type { GiftRecord, PublicProfile, UserAccount, VoiceRoom } from '../types';
+import type { GiftRecord, PublicProfile, SupportTicket, UserAccount, VoiceRoom } from '../types';
 import { DirectChatModal } from './DirectChatModal';
 import { FamilyTagBadge } from './FamilyTagBadge';
 import { LioCoinIcon } from './LioCoinIcon';
@@ -109,48 +113,17 @@ export function ChatsView({
   const [copiedId, setCopiedId] = useState(false);
   const [recentConversations, setRecentConversations] = useState<DirectConversationSummary[]>([]);
   const [extraProfiles, setExtraProfiles] = useState<Record<string, { displayName: string; photoURL?: string }>>({});
-  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem(`lio_dm_read_${user?.uid || 'guest'}`);
-      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    } catch {
-      return {};
-    }
-  });
 
   useEffect(() => {
     if (!user?.uid) {
       setRecentConversations([]);
       return;
     }
-    try {
-      const raw = localStorage.getItem(`lio_dm_read_${user.uid}`);
-      setLastReadMap(raw ? (JSON.parse(raw) as Record<string, number>) : {});
-    } catch {
-      setLastReadMap({});
-    }
     const unsub = subscribeToRecentConversations(user.uid, (list) => {
       setRecentConversations(list);
     });
     return unsub;
   }, [user?.uid]);
-
-  const markConversationRead = useCallback(
-    (partnerUid: string) => {
-      if (!user?.uid || !partnerUid) return;
-      const now = Date.now();
-      setLastReadMap((prev) => {
-        const next = { ...prev, [partnerUid]: now };
-        try {
-          localStorage.setItem(`lio_dm_read_${user.uid}`, JSON.stringify(next));
-        } catch {
-          // ignore storage quota errors
-        }
-        return next;
-      });
-    },
-    [user?.uid],
-  );
 
   // 1-on-1 Direct Chat State
   const [activeChatFriend, setActiveChatFriend] = useState<{
@@ -162,34 +135,39 @@ export function ChatsView({
 
   const handleStartChat = useCallback(
     (f: { uid: string; displayName: string; photoURL?: string; shortId?: string }) => {
-      markConversationRead(f.uid);
       if (onOpenDirectChat) {
         onOpenDirectChat(f);
       } else {
         setActiveChatFriend(f);
       }
     },
-    [onOpenDirectChat, markConversationRead],
+    [onOpenDirectChat],
   );
 
-  // Lio Bhai Official Welcome Chat & 50K Red Packet
+  // Lio Bhai Official Welcome Chat & 50K Red Packet + Real Firestore Support Messages
   const [lioBhaiChatOpen, setLioBhaiChatOpen] = useState(false);
   const [claimedRedPacket, setClaimedRedPacket] = useState(false);
   const [claimingRedPacket, setClaimingRedPacket] = useState(false);
   const [lioBhaiReplyInput, setLioBhaiReplyInput] = useState('');
-  const [repliedMessages, setRepliedMessages] = useState<string[]>([]);
+  const [sendingSupportReply, setSendingSupportReply] = useState(false);
+  const [supportMessages, setSupportMessages] = useState<SupportTicket[]>([]);
 
   useEffect(() => {
     if (!user) {
       setClaimedRedPacket(false);
+      setSupportMessages([]);
       return;
     }
     let active = true;
     isWelcomeRedPacketClaimed(user.uid).then((claimed) => {
       if (active) setClaimedRedPacket(claimed);
     });
+    const unsubTickets = subscribeMySupportTickets(user.uid, (tickets) => {
+      if (active) setSupportMessages(tickets);
+    });
     return () => {
       active = false;
+      unsubTickets();
     };
   }, [user]);
 
@@ -297,7 +275,9 @@ export function ChatsView({
       lastMessageTime?: number;
       lastSenderUid?: string;
       isFriend: boolean;
-      unread?: boolean;
+      unreadCount: number;
+      lastDeliveredAt?: number;
+      lastSeenAt?: number;
     }> = [];
 
     const seenUids = new Set<string>();
@@ -324,10 +304,6 @@ export function ChatsView({
         conv.partnerPhoto ||
         LION_LOGO;
 
-      const lastRead = lastReadMap[conv.partnerUid] || 0;
-      const isUnread =
-        conv.lastSenderUid !== user.uid && conv.lastMessageTime > lastRead;
-
       items.push({
         uid: conv.partnerUid,
         displayName,
@@ -337,7 +313,9 @@ export function ChatsView({
         lastMessageTime: conv.lastMessageTime,
         lastSenderUid: conv.lastSenderUid,
         isFriend: Boolean(friend),
-        unread: isUnread,
+        unreadCount: conv.unreadCount,
+        lastDeliveredAt: conv.lastDeliveredAt,
+        lastSeenAt: conv.lastSeenAt,
       });
     }
 
@@ -350,11 +328,12 @@ export function ChatsView({
         photoURL: f.photoURL,
         shortId: f.shortId,
         isFriend: true,
+        unreadCount: 0,
       });
     }
 
     return items;
-  }, [user, leaderboard, acceptedFriends, recentConversations, extraProfiles, lastReadMap]);
+  }, [user, leaderboard, acceptedFriends, recentConversations, extraProfiles]);
 
   const filteredFriends = useMemo(() => {
     const q = friendSearch.trim().toLowerCase();
@@ -1533,8 +1512,10 @@ export function ChatsView({
                     {friendLiveRoom && (
                       <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-[#1F1420]" />
                     )}
-                    {f.unread && (
-                      <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#EF4444] border-2 border-[#24191F]" />
+                    {f.unreadCount > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-extrabold flex items-center justify-center border-2 border-[#24191F] tabular-nums">
+                        {f.unreadCount > 99 ? '99+' : f.unreadCount}
+                      </span>
                     )}
                   </button>
                   <button
@@ -1550,11 +1531,24 @@ export function ChatsView({
                         </span>
                       )}
                     </p>
-                    <p className="text-[11px] truncate tabular-nums">
+                    <p className="text-[11px] truncate tabular-nums flex items-center gap-1">
                       {previewText ? (
-                        <span className={f.unread ? 'text-[#F7F5F0] font-semibold' : 'text-[#A9A4B2]'}>
-                          {previewText}
-                        </span>
+                        <>
+                          {f.lastSenderUid === user.uid && (
+                            <span className="shrink-0 inline-flex items-center">
+                              {f.lastSeenAt ? (
+                                <CheckCheck className="w-3 h-3 text-[#2EC4B6]" />
+                              ) : f.lastDeliveredAt ? (
+                                <CheckCheck className="w-3 h-3 text-[#A9A4B2]" />
+                              ) : (
+                                <Check className="w-3 h-3 text-[#A9A4B2]" />
+                              )}
+                            </span>
+                          )}
+                          <span className={f.unreadCount > 0 ? 'text-[#F7F5F0] font-semibold truncate' : 'text-[#A9A4B2] truncate'}>
+                            {previewText}
+                          </span>
+                        </>
                       ) : friendLiveRoom ? (
                         <span className="text-emerald-400 font-medium">
                           In Room · {friendLiveRoom.title}
@@ -1729,44 +1723,86 @@ export function ChatsView({
               </div>
             </div>
 
-            {/* User replies if any */}
-            {repliedMessages.map((msg, i) => (
-              <div key={i} className="flex justify-end">
-                <div className="bg-[#2EC4B6] text-[#0C1917] font-semibold text-sm rounded-2xl rounded-tr-xs px-4 py-2.5 max-w-[80%] shadow">
-                  {msg}
+            {/* Persistent User Support Messages & Admin Replies from Firestore */}
+            {supportMessages.map((t) => (
+              <div key={t.ticketId} className="space-y-2">
+                <div className="flex justify-end">
+                  <div className="bg-[#2EC4B6] text-[#0C1917] font-semibold text-sm rounded-2xl rounded-tr-xs px-4 py-2.5 max-w-[82%] shadow">
+                    <p>{t.message}</p>
+                    <span className="block text-[9px] text-black/60 text-right mt-0.5">
+                      {t.status === 'resolved' ? 'Resolved ✓' : 'Sent to Team ✓'}
+                    </span>
+                  </div>
                 </div>
+                {t.adminReply && (
+                  <div className="flex items-start gap-2.5">
+                    <img
+                      src={LION_LOGO}
+                      alt="Lio Bhai"
+                      className="w-7 h-7 rounded-full object-cover ring-1 ring-[#F59E0B] shrink-0 mt-0.5"
+                    />
+                    <div className="bg-[#2A1B28] border border-[#F59E0B]/30 rounded-2xl rounded-tl-xs px-3.5 py-2 max-w-[82%] shadow">
+                      <p className="text-[10px] font-bold text-[#F5B731]">Lio Play Official</p>
+                      <p className="text-xs text-[#F7F5F0] leading-relaxed">{t.adminReply}</p>
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
           </div>
 
-          {/* Simple Bottom Reply Input */}
+          {/* Persistent Support Reply Input */}
           <div className="p-3 bg-[#1F1420] border-t border-white/10 flex items-center gap-2 shrink-0">
             <input
               type="text"
               value={lioBhaiReplyInput}
               onChange={(e) => setLioBhaiReplyInput(e.target.value)}
-              placeholder="Reply to Lio Bhai..."
+              placeholder="Message Lio Bhai / Support..."
+              maxLength={280}
               className="flex-1 h-10 px-4 rounded-full bg-white/10 text-sm text-[#F7F5F0] placeholder:text-[#A9A4B2] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && lioBhaiReplyInput.trim()) {
-                  setRepliedMessages((prev) => [...prev, lioBhaiReplyInput.trim()]);
+                if (e.key === 'Enter' && lioBhaiReplyInput.trim() && !sendingSupportReply) {
+                  e.preventDefault();
+                  const txt = lioBhaiReplyInput.trim();
+                  if (!user) {
+                    onSignIn();
+                    return;
+                  }
+                  setSendingSupportReply(true);
                   setLioBhaiReplyInput('');
-                  onToast?.('Message sent to Lio Bhai!');
+                  submitSupportTicket(user, txt)
+                    .then(() => onToast?.('Message sent to Lio Bhai!'))
+                    .catch((err) => {
+                      setLioBhaiReplyInput(txt);
+                      onToast?.(err instanceof Error ? err.message : 'Could not send message.');
+                    })
+                    .finally(() => setSendingSupportReply(false));
                 }
               }}
             />
             <button
               type="button"
+              disabled={!lioBhaiReplyInput.trim() || sendingSupportReply}
               onClick={() => {
-                if (lioBhaiReplyInput.trim()) {
-                  setRepliedMessages((prev) => [...prev, lioBhaiReplyInput.trim()]);
-                  setLioBhaiReplyInput('');
-                  onToast?.('Message sent to Lio Bhai!');
+                const txt = lioBhaiReplyInput.trim();
+                if (!txt || sendingSupportReply) return;
+                if (!user) {
+                  onSignIn();
+                  return;
                 }
+                setSendingSupportReply(true);
+                setLioBhaiReplyInput('');
+                submitSupportTicket(user, txt)
+                  .then(() => onToast?.('Message sent to Lio Bhai!'))
+                  .catch((err) => {
+                    setLioBhaiReplyInput(txt);
+                    onToast?.(err instanceof Error ? err.message : 'Could not send message.');
+                  })
+                  .finally(() => setSendingSupportReply(false));
               }}
-              className="h-10 px-4 rounded-full bg-[#F5B731] text-[#140E07] text-xs font-extrabold cursor-pointer hover:brightness-110"
+              className="h-10 px-4 rounded-full bg-[#F5B731] text-[#140E07] text-xs font-extrabold cursor-pointer hover:brightness-110 disabled:opacity-50"
             >
-              Send
+              {sendingSupportReply ? '...' : 'Send'}
             </button>
           </div>
         </div>

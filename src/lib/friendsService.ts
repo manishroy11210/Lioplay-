@@ -7,7 +7,6 @@ import {
   getDocs,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -37,10 +36,29 @@ export interface FriendRequestRecord {
 
 function tsToMs(val: unknown): number {
   if (typeof val === 'number') return val;
-  if (val && typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: () => number }).toMillis === 'function'
+  ) {
     return (val as { toMillis: () => number }).toMillis();
   }
   return Date.now();
+}
+
+function optionalTsToMs(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: () => number }).toMillis === 'function'
+  ) {
+    const ms = (val as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  }
+  return undefined;
 }
 
 export function buildFriendRequestId(a: string, b: string): string {
@@ -305,9 +323,17 @@ export interface DirectMessageRecord {
   text: string;
   isRecalled?: boolean;
   recalledAt?: number;
+  deliveredAt?: number;
+  seenAt?: number;
   deletedForUids?: string[];
   createdAt: number;
   updatedAt: number;
+  pending?: boolean;
+}
+
+export function createDirectMessageId(): string {
+  const msgNonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  return `dm_${msgNonce}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 }
 
 export async function sendDirectMessage(params: {
@@ -316,6 +342,7 @@ export async function sendDirectMessage(params: {
   senderPhoto?: string;
   recipientUid: string;
   text: string;
+  messageId?: string;
 }): Promise<DirectMessageRecord> {
   const trimmed = params.text.trim().slice(0, 1000);
   if (!trimmed) throw new Error('Message cannot be empty.');
@@ -323,8 +350,10 @@ export async function sendDirectMessage(params: {
     throw new Error('Cannot send message to this user.');
   }
   const conversationId = buildFriendRequestId(params.senderUid, params.recipientUid);
-  const msgNonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const messageId = `dm_${msgNonce}`.slice(0, 80);
+  const cleanId = params.messageId
+    ? params.messageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
+    : '';
+  const messageId = cleanId || createDirectMessageId();
   const ref = doc(db, 'directMessages', messageId);
 
   const safeSenderName = (params.senderName || '').trim().slice(0, 50) || 'Player';
@@ -351,7 +380,7 @@ export async function sendDirectMessage(params: {
     fromUid: params.senderUid,
     toUid: params.recipientUid,
     senderUid: params.senderUid,
-    senderName: params.senderName,
+    senderName: safeSenderName,
     senderPhoto: params.senderPhoto,
     text: trimmed,
     isRecalled: false,
@@ -368,13 +397,20 @@ export interface DirectConversationSummary {
   lastMessageText: string;
   lastMessageTime: number;
   lastSenderUid: string;
+  unreadCount: number;
+  lastDeliveredAt?: number;
+  lastSeenAt?: number;
 }
 
 function parseDirectMessageDoc(
-  d: { id: string; data: () => Record<string, unknown> },
+  d: {
+    id: string;
+    data: (options?: { serverTimestamps?: 'estimate' | 'previous' | 'none' }) => Record<string, unknown>;
+    metadata?: { hasPendingWrites?: boolean };
+  },
   conversationIdFallback?: string,
 ): DirectMessageRecord {
-  const data = d.data();
+  const data = d.data({ serverTimestamps: 'estimate' });
   const deletedFor = Array.isArray(data.deletedForUids) ? (data.deletedForUids as string[]) : [];
   return {
     messageId: String(data.messageId || d.id),
@@ -386,10 +422,13 @@ function parseDirectMessageDoc(
     senderPhoto: typeof data.senderPhoto === 'string' && data.senderPhoto ? data.senderPhoto : undefined,
     text: String(data.text || ''),
     isRecalled: Boolean(data.isRecalled),
-    recalledAt: data.recalledAt ? tsToMs(data.recalledAt) : undefined,
+    recalledAt: data.recalledAt ? optionalTsToMs(data.recalledAt) : undefined,
+    deliveredAt: optionalTsToMs(data.deliveredAt),
+    seenAt: optionalTsToMs(data.seenAt),
     deletedForUids: deletedFor,
     createdAt: tsToMs(data.createdAt),
     updatedAt: tsToMs(data.updatedAt),
+    pending: Boolean(d.metadata?.hasPendingWrites),
   };
 }
 
@@ -418,7 +457,7 @@ export function subscribeToDirectMessages(
         const deletedFor = m.deletedForUids || [];
         return !deletedFor.includes(userUid);
       })
-      .sort((a, b) => a.createdAt - b.createdAt);
+      .sort((a, b) => a.createdAt - b.createdAt || a.messageId.localeCompare(b.messageId));
 
     onData(merged);
   };
@@ -427,14 +466,14 @@ export function subscribeToDirectMessages(
     collection(db, 'directMessages'),
     where('fromUid', '==', userUid),
     where('toUid', '==', recipientUid),
-    limit(200),
+    limit(1000),
   );
 
   const receivedQuery = query(
     collection(db, 'directMessages'),
     where('fromUid', '==', recipientUid),
     where('toUid', '==', userUid),
-    limit(200),
+    limit(1000),
   );
 
   const unsubSent = resilientOnSnapshot(
@@ -473,6 +512,75 @@ export function subscribeToDirectMessages(
   };
 }
 
+const deliveredAttemptedIds = new Set<string>();
+const seenAttemptedIds = new Set<string>();
+
+export async function markDirectMessagesDelivered(
+  recipientUid: string,
+  messages: DirectMessageRecord[],
+): Promise<void> {
+  if (!recipientUid) return;
+  const targets = messages.filter(
+    (m) =>
+      m.toUid === recipientUid &&
+      !m.deliveredAt &&
+      !m.pending &&
+      !deliveredAttemptedIds.has(m.messageId),
+  );
+  if (targets.length === 0) return;
+
+  const chunk = targets.slice(0, 40);
+  chunk.forEach((m) => deliveredAttemptedIds.add(m.messageId));
+  try {
+    const batch = writeBatch(db);
+    for (const m of chunk) {
+      batch.update(doc(db, 'directMessages', m.messageId), {
+        deliveredAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    chunk.forEach((m) => deliveredAttemptedIds.delete(m.messageId));
+    console.warn('markDirectMessagesDelivered failed:', err);
+  }
+}
+
+export async function markDirectMessagesSeen(
+  recipientUid: string,
+  messages: DirectMessageRecord[],
+): Promise<void> {
+  if (!recipientUid) return;
+  const targets = messages.filter(
+    (m) =>
+      m.toUid === recipientUid &&
+      !m.seenAt &&
+      !m.pending &&
+      !seenAttemptedIds.has(m.messageId),
+  );
+  if (targets.length === 0) return;
+
+  const chunk = targets.slice(0, 40);
+  chunk.forEach((m) => seenAttemptedIds.add(m.messageId));
+  try {
+    const batch = writeBatch(db);
+    for (const m of chunk) {
+      const updatePayload: Record<string, unknown> = {
+        seenAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (!m.deliveredAt) {
+        updatePayload.deliveredAt = serverTimestamp();
+      }
+      batch.update(doc(db, 'directMessages', m.messageId), updatePayload);
+    }
+    await batch.commit();
+  } catch (err) {
+    chunk.forEach((m) => seenAttemptedIds.delete(m.messageId));
+    console.warn('markDirectMessagesSeen failed:', err);
+  }
+}
+
 export async function fetchPublicProfileBrief(
   uid: string,
 ): Promise<{ displayName: string; photoURL?: string } | null> {
@@ -507,10 +615,12 @@ export function subscribeToRecentConversations(
     for (const m of sentList) map.set(m.messageId, m);
     for (const m of receivedList) map.set(m.messageId, m);
 
-    const activeMessages = Array.from(map.values()).filter((m) => {
-      const deletedFor = m.deletedForUids || [];
-      return !deletedFor.includes(currentUserUid);
-    });
+    const activeMessages = Array.from(map.values())
+      .filter((m) => {
+        const deletedFor = m.deletedForUids || [];
+        return !deletedFor.includes(currentUserUid);
+      })
+      .sort((a, b) => a.createdAt - b.createdAt || a.messageId.localeCompare(b.messageId));
 
     const convMap = new Map<string, DirectConversationSummary>();
 
@@ -519,19 +629,33 @@ export function subscribeToRecentConversations(
       const partnerUid = isMeSender ? m.toUid : m.fromUid;
       if (!partnerUid) continue;
 
+      const isIncomingUnread = !isMeSender && !m.seenAt && !m.isRecalled;
       const existing = convMap.get(partnerUid);
-      if (!existing || m.createdAt > existing.lastMessageTime) {
+      if (!existing) {
         convMap.set(partnerUid, {
           partnerUid,
-          partnerName: isMeSender ? (existing?.partnerName || 'Player') : (m.senderName || 'Player'),
-          partnerPhoto: isMeSender ? (existing?.partnerPhoto || undefined) : m.senderPhoto,
+          partnerName: isMeSender ? 'Player' : m.senderName || 'Player',
+          partnerPhoto: isMeSender ? undefined : m.senderPhoto,
           lastMessageText: m.text,
           lastMessageTime: m.createdAt,
           lastSenderUid: m.senderUid,
+          unreadCount: isIncomingUnread ? 1 : 0,
+          lastDeliveredAt: isMeSender ? m.deliveredAt : undefined,
+          lastSeenAt: isMeSender ? m.seenAt : undefined,
         });
-      } else if (!isMeSender && (!existing.partnerName || existing.partnerName === 'Player')) {
-        existing.partnerName = m.senderName || 'Player';
-        if (m.senderPhoto) existing.partnerPhoto = m.senderPhoto;
+      } else {
+        if (isIncomingUnread) existing.unreadCount += 1;
+        if (m.createdAt >= existing.lastMessageTime) {
+          existing.lastMessageText = m.text;
+          existing.lastMessageTime = m.createdAt;
+          existing.lastSenderUid = m.senderUid;
+          existing.lastDeliveredAt = isMeSender ? m.deliveredAt : undefined;
+          existing.lastSeenAt = isMeSender ? m.seenAt : undefined;
+        }
+        if (!isMeSender && (!existing.partnerName || existing.partnerName === 'Player')) {
+          existing.partnerName = m.senderName || 'Player';
+          if (m.senderPhoto) existing.partnerPhoto = m.senderPhoto;
+        }
       }
     }
 
@@ -544,13 +668,13 @@ export function subscribeToRecentConversations(
   const sentQuery = query(
     collection(db, 'directMessages'),
     where('fromUid', '==', currentUserUid),
-    limit(100),
+    limit(500),
   );
 
   const receivedQuery = query(
     collection(db, 'directMessages'),
     where('toUid', '==', currentUserUid),
-    limit(100),
+    limit(500),
   );
 
   const unsubSent = resilientOnSnapshot('Recent chats sent', (markHealthy, onErr) =>
@@ -571,6 +695,7 @@ export function subscribeToRecentConversations(
       (snap) => {
         markHealthy();
         receivedList = snap.docs.map((d) => parseDirectMessageDoc(d));
+        void markDirectMessagesDelivered(currentUserUid, receivedList);
         emit();
       },
       onErr,
@@ -627,23 +752,24 @@ export async function clearDirectConversation(
 ): Promise<boolean> {
   try {
     const [sentSnap, receivedSnap] = await Promise.all([
-      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', userUid), where('toUid', '==', recipientUid), limit(100))),
-      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', recipientUid), where('toUid', '==', userUid), limit(100))),
+      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', userUid), where('toUid', '==', recipientUid), limit(250))),
+      getDocs(query(collection(db, 'directMessages'), where('fromUid', '==', recipientUid), where('toUid', '==', userUid), limit(250))),
     ]);
     const allDocs = [...sentSnap.docs, ...receivedSnap.docs];
     if (allDocs.length === 0) return true;
-    const batch = writeBatch(db);
-    for (const d of allDocs) {
-      batch.update(d.ref, {
-        deletedForUids: arrayUnion(userUid),
-        updatedAt: serverTimestamp(),
-      });
+    for (let i = 0; i < allDocs.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const d of allDocs.slice(i, i + 400)) {
+        batch.update(d.ref, {
+          deletedForUids: arrayUnion(userUid),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
     return true;
   } catch (err) {
     console.warn('clearDirectConversation error:', err);
     return false;
   }
 }
-

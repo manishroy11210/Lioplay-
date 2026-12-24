@@ -478,8 +478,8 @@ service cloud.firestore {
         && data.roomId is string && isValidRoomId(data.roomId)
         && data.giftTypeId is string && data.giftTypeId.size() >= 1 && data.giftTypeId.size() <= 40
         && data.giftName is string && data.giftName.size() >= 1 && data.giftName.size() <= 50
-        && data.quantity is number && data.quantity >= 1 && data.quantity <= 10
-        && data.coinCost is number && data.coinCost >= 1 && data.coinCost <= 10000000
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 99
+        && data.coinCost is number && data.coinCost >= 0 && data.coinCost <= 10000000
         && data.charmAwarded is number && data.charmAwarded >= 1 && data.charmAwarded <= 10000000
         && (!('receiverLuckPct' in data) || (data.receiverLuckPct is number && data.receiverLuckPct >= 0 && data.receiverLuckPct <= 70))
         && (!('receiverRewardCoins' in data) || (data.receiverRewardCoins is number && data.receiverRewardCoins >= 0 && data.receiverRewardCoins <= 30000000))
@@ -587,21 +587,69 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'messageId', 'conversationId', 'fromUid', 'toUid', 'senderUid', 'senderName', 'senderPhoto',
-          'text', 'isRecalled', 'recalledAt', 'deletedForUids', 'createdAt', 'updatedAt'
+          'text', 'isRecalled', 'recalledAt', 'deliveredAt', 'seenAt', 'deletedForUids', 'createdAt', 'updatedAt'
         ])
         && data.messageId is string && data.messageId == messageId && isValidRoomId(data.messageId)
         && data.conversationId is string && data.conversationId.size() >= 3 && data.conversationId.size() <= 160
         && data.fromUid is string && isValidId(data.fromUid)
         && data.toUid is string && isValidId(data.toUid)
-        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderUid is string && isValidId(data.senderUid)
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50
         && isOptionalString(data, 'senderPhoto', 500)
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
         && isOptionalBool(data, 'isRecalled')
         && isOptionalTimestamp(data, 'recalledAt')
+        && isOptionalTimestamp(data, 'deliveredAt')
+        && isOptionalTimestamp(data, 'seenAt')
         && (!('deletedForUids' in data) || (data.deletedForUids is list && data.deletedForUids.size() <= 10))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidChatReport(data, reportId) {
+      return data.keys().hasAll([
+          'reportId', 'source', 'messageText', 'reason', 'reporterUid', 'reporterName', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'reportId', 'source', 'targetUid', 'targetName', 'roomId', 'messageId',
+          'messageText', 'reason', 'reporterUid', 'reporterName', 'status',
+          'adminNote', 'reviewedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.reportId is string && data.reportId == reportId && isValidRoomId(data.reportId)
+        && data.source in ['direct', 'room', 'world', 'family']
+        && isOptionalString(data, 'targetUid', 128)
+        && isOptionalString(data, 'targetName', 50)
+        && isOptionalString(data, 'roomId', 80)
+        && isOptionalString(data, 'messageId', 80)
+        && data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 500
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 280
+        && data.reporterUid is string && isValidId(data.reporterUid)
+        && data.reporterName is string && data.reporterName.size() >= 1 && data.reporterName.size() <= 50
+        && data.status in ['open', 'resolved', 'dismissed']
+        && isOptionalString(data, 'adminNote', 250)
+        && isOptionalString(data, 'reviewedByUid', 128)
+        && data.createdAt is timestamp
+        && isOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidWorldMessage(data, messageId) {
+      return data.keys().hasAll([
+          'messageId', 'senderUid', 'senderName', 'kind', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'senderUid', 'senderName', 'senderPhoto', 'vipLevel',
+          'kind', 'text', 'roomId', 'roomTitle', 'createdAt'
+        ])
+        && data.messageId is string && data.messageId == messageId && isValidRoomId(data.messageId)
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50
+        && isOptionalString(data, 'senderPhoto', 500)
+        && (!('vipLevel' in data) || (data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12))
+        && data.kind in ['chat', 'room_invite', 'game', 'system']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 300
+        && isOptionalString(data, 'roomId', 80)
+        && isOptionalString(data, 'roomTitle', 80)
+        && data.createdAt is timestamp;
     }
 
     function isValidFamilyMessage(data, familyId, messageId) {
@@ -921,19 +969,23 @@ service cloud.firestore {
           || incoming().coinCost > 100
           || incoming().receiverLuckPct == 0)
         && (!('receiverLuckPct' in incoming()) || incoming().receiverLuckPct <= 70)
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins >= incoming().coinCost;
+        && (incoming().coinCost == 0 || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins >= incoming().coinCost);
       allow update: if isSignedIn()
-        && isValidGiftRecord(incoming(), giftId)
+        && isValidRoomId(giftId)
         && existing().recipientUid == request.auth.uid
-        && existing().rewardClaimed == false
-        && existing().receiverRewardCoins > 0
-        && incoming().giftId == existing().giftId
+        && incoming().recipientUid == request.auth.uid
         && incoming().senderUid == existing().senderUid
-        && incoming().recipientUid == existing().recipientUid
+        && existing().rewardClaimed == false
+        && (
+          existing().receiverRewardCoins > 0
+          || (existing().senderUid != request.auth.uid && existing().charmAwarded > 0)
+        )
+        && incoming().giftId == existing().giftId
         && incoming().roomId == existing().roomId
         && incoming().coinCost == existing().coinCost
-        && incoming().receiverLuckPct == existing().receiverLuckPct
-        && incoming().receiverRewardCoins == existing().receiverRewardCoins
+        && incoming().charmAwarded == existing().charmAwarded
+        && (!('receiverLuckPct' in existing()) || incoming().receiverLuckPct == existing().receiverLuckPct)
+        && (!('receiverRewardCoins' in existing()) || incoming().receiverRewardCoins == existing().receiverRewardCoins)
         && incoming().createdAt == existing().createdAt
         && incoming().rewardClaimed == true
         && incoming().claimedAt == request.time
@@ -1117,7 +1169,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 10. Direct Messages between Friends (Send, List, Recall & Delete)
+    // 10. Direct Messages between Friends (Send, List, Delivery/Seen Receipts, Recall & Delete)
     match /directMessages/{messageId} {
       allow get: if isValidRoomId(messageId) && isSignedIn()
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
@@ -1127,8 +1179,11 @@ service cloud.firestore {
         && isSignedIn()
         && isValidDirectMessage(incoming(), messageId)
         && incoming().fromUid == request.auth.uid
+        && incoming().senderUid == request.auth.uid
         && incoming().toUid != request.auth.uid
         && (!('isRecalled' in incoming()) || incoming().isRecalled == false)
+        && !('deliveredAt' in incoming())
+        && !('seenAt' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidRoomId(messageId)
@@ -1150,10 +1205,59 @@ service cloud.firestore {
           ||
           (incoming().diff(existing()).affectedKeys().hasOnly(['deletedForUids', 'updatedAt'])
            && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+          ||
+          (existing().toUid == request.auth.uid
+           && incoming().diff(existing()).affectedKeys().hasOnly(['deliveredAt', 'seenAt', 'updatedAt'])
+           && (!('deliveredAt' in incoming().diff(existing()).affectedKeys())
+             || (!('deliveredAt' in existing()) && incoming().deliveredAt == request.time))
+           && (!('seenAt' in incoming().diff(existing()).affectedKeys())
+             || (!('seenAt' in existing()) && incoming().seenAt == request.time)))
         );
       allow delete: if isValidRoomId(messageId)
         && isSignedIn()
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+    }
+
+    // 11. Chat & Voice Room Moderation Reports
+    match /chatReports/{reportId} {
+      allow get: if isValidRoomId(reportId) && isSignedIn()
+        && (isAdmin() || existing().reporterUid == request.auth.uid);
+      allow list: if isSignedIn() && (
+        (isAdmin() && resource.data.status in ['open', 'resolved', 'dismissed'])
+        || resource.data.reporterUid == request.auth.uid
+      );
+      allow create: if isValidRoomId(reportId)
+        && isSignedIn()
+        && isValidChatReport(incoming(), reportId)
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'open'
+        && !('adminNote' in incoming())
+        && !('reviewedByUid' in incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidRoomId(reportId)
+        && isSignedIn()
+        && isAdmin()
+        && isValidChatReport(incoming(), reportId)
+        && incoming().reportId == existing().reportId
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'reviewedByUid', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 12. Persistent Global World Chat Messages
+    match /worldMessages/{messageId} {
+      allow get: if isValidRoomId(messageId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.createdAt is timestamp;
+      allow create: if isValidRoomId(messageId)
+        && isSignedIn()
+        && isValidWorldMessage(incoming(), messageId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidRoomId(messageId)
+        && isSignedIn()
+        && (existing().senderUid == request.auth.uid || isAdmin());
     }
   }
 }

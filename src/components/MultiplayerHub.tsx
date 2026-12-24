@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Crown,
   Dices,
+  Flag,
   Gamepad2,
   Globe,
   HelpCircle,
@@ -17,8 +18,15 @@ import {
   X,
 } from 'lucide-react';
 import { COVER_IMAGES } from '../lib/catalog';
+import {
+  createWorldMessageId,
+  postWorldChatMessage,
+  submitChatReport,
+  subscribeToWorldChatMessages,
+} from '../lib/firestoreService';
 import { playDiceRattle, playWinFanfare } from '../lib/sound';
 import type { UserAccount, VoiceRoom } from '../types';
+import { QuickEmojiPicker } from './QuickEmojiPicker';
 import { VipBadge } from './VipBadge';
 
 export type MultiplayerHubTab = 'chat' | 'games' | 'voice' | 'online';
@@ -122,8 +130,12 @@ export function MultiplayerHub({
   const [activeGame, setActiveGame] = useState<ActiveGameKind>('ttt');
   const [connected, setConnected] = useState(false);
   const [onlinePlayers, setOnlinePlayers] = useState<LobbyPlayer[]>([]);
-  const [messages, setMessages] = useState<WorldChatMsg[]>([]);
+  const [cloudMessages, setCloudMessages] = useState<WorldChatMsg[]>([]);
+  const [liveMessages, setLiveMessages] = useState<WorldChatMsg[]>([]);
   const [draft, setDraft] = useState('');
+  const [reportTarget, setReportTarget] = useState<WorldChatMsg | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [submittingReport, setSubmittingReport] = useState(false);
   const [ttt, setTtt] = useState<TicTacToeState>({
     board: Array(9).fill(null),
     players: { X: null, O: null },
@@ -157,9 +169,41 @@ export function MultiplayerHub({
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const unmountedRef = useRef(false);
 
+  const messages = useMemo(() => {
+    const map = new Map<string, WorldChatMsg>();
+    for (const m of cloudMessages) map.set(m.id, m);
+    for (const m of liveMessages) {
+      if (!map.has(m.id)) map.set(m.id, m);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      .slice(-100);
+  }, [cloudMessages, liveMessages]);
+
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  // Persistent Firestore World Chat history & live updates across devices/restarts
+  useEffect(() => {
+    const unsub = subscribeToWorldChatMessages((list) => {
+      setCloudMessages(
+        list.map((m) => ({
+          id: m.id,
+          senderUid: m.senderUid,
+          senderName: m.senderName,
+          senderPhoto: m.senderPhoto,
+          vipLevel: m.vipLevel || 0,
+          text: m.text,
+          kind: m.kind,
+          roomId: m.roomId,
+          roomTitle: m.roomTitle,
+          createdAt: m.createdAt,
+        })),
+      );
+    });
+    return unsub;
+  }, []);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -189,14 +233,14 @@ export function MultiplayerHub({
           const data = JSON.parse(String(event.data));
           if (data.type === 'lobby:init') {
             if (Array.isArray(data.onlinePlayers)) setOnlinePlayers(data.onlinePlayers);
-            if (Array.isArray(data.messages)) setMessages(data.messages);
+            if (Array.isArray(data.messages)) setLiveMessages(data.messages);
             if (data.ttt) setTtt(data.ttt);
             if (data.dice) setDice(data.dice);
             if (data.quiz) setQuiz(data.quiz);
           } else if (data.type === 'lobby:presence') {
             if (Array.isArray(data.onlinePlayers)) setOnlinePlayers(data.onlinePlayers);
           } else if (data.type === 'world:message' && data.message) {
-            setMessages((prev) => {
+            setLiveMessages((prev) => {
               if (prev.some((m) => m.id === data.message.id)) return prev;
               return [...prev, data.message].slice(-80);
             });
@@ -285,8 +329,20 @@ export function MultiplayerHub({
     e?.preventDefault();
     const clean = draft.trim();
     if (!clean) return;
-    sendEvent({ type: 'world:send', text: clean });
+    const msgId = createWorldMessageId();
     setDraft('');
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'world:send', text: clean, messageId: msgId }));
+    }
+    postWorldChatMessage({
+      sender: user,
+      text: clean,
+      kind: 'chat',
+      vipLevel,
+      customMessageId: msgId,
+    }).catch((err) => {
+      onToast?.(err instanceof Error ? err.message : 'Could not send message.');
+    });
   };
 
   const handleShareMyRoom = () => {
@@ -295,13 +351,29 @@ export function MultiplayerHub({
       onOpenCreateRoom();
       return;
     }
-    sendEvent({
-      type: 'world:send',
+    const text = `Aao sab log "${inviteRoom.title}" voice room me baat aur game khelte hain! 🎙️`;
+    const msgId = createWorldMessageId();
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'world:send',
+          kind: 'room_invite',
+          roomId: inviteRoom.roomId,
+          roomTitle: inviteRoom.title,
+          text,
+          messageId: msgId,
+        }),
+      );
+    }
+    postWorldChatMessage({
+      sender: user,
+      text,
       kind: 'room_invite',
+      vipLevel,
       roomId: inviteRoom.roomId,
       roomTitle: inviteRoom.title,
-      text: `Aao sab log "${inviteRoom.title}" voice room me baat aur game khelte hain! 🎙️`,
-    });
+      customMessageId: msgId,
+    }).catch(() => {});
     onToast?.('Room invite shared in World Chat!');
   };
 
@@ -478,6 +550,16 @@ export function MultiplayerHub({
                             minute: '2-digit',
                           })}
                         </span>
+                        {!isMine && m.senderUid && m.senderUid !== 'system' && (
+                          <button
+                            type="button"
+                            onClick={() => setReportTarget(m)}
+                            title="Report message"
+                            className="p-0.5 text-[#8F899D] hover:text-amber-300 cursor-pointer"
+                          >
+                            <Flag className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
 
                       {m.kind === 'room_invite' ? (
@@ -521,6 +603,10 @@ export function MultiplayerHub({
             onSubmit={handleSendWorldMsg}
             className="p-3 bg-[#1D1221] border-t border-white/10 flex items-center gap-2 shrink-0"
           >
+            <QuickEmojiPicker
+              onSelect={(emoji) => setDraft((prev) => (prev + emoji).slice(0, 260))}
+              buttonClassName="w-10 h-10 rounded-full bg-white/8 hover:bg-white/15 text-[#F5B731] flex items-center justify-center shrink-0 cursor-pointer"
+            />
             <input
               type="text"
               value={draft}
@@ -1025,6 +1111,81 @@ export function MultiplayerHub({
               </div>
             ))
           )}
+        </div>
+      )}
+
+      {reportTarget && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setReportTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-[#24191F] border border-[#F5B731]/35 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#F7F5F0] flex items-center gap-2">
+                <Flag className="w-4 h-4 text-amber-400" />
+                Report World Chat Message
+              </h3>
+              <button
+                type="button"
+                onClick={() => setReportTarget(null)}
+                className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-2xl bg-[#181016] border border-white/10 p-3 text-xs text-[#C9C3D1] line-clamp-3">
+              <strong>{reportTarget.senderName}:</strong> “{reportTarget.text}”
+            </div>
+            <textarea
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              placeholder="Describe the violation..."
+              maxLength={260}
+              rows={3}
+              className="w-full rounded-2xl bg-[#181016] border border-white/10 p-3 text-xs text-[#F7F5F0] placeholder:text-[#A9A4B2] focus:outline-none focus:border-[#F5B731]/60"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setReportTarget(null)}
+                className="flex-1 py-2.5 rounded-xl bg-white/10 text-xs font-semibold text-[#E5E7EB] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!reportReason.trim() || submittingReport}
+                onClick={async () => {
+                  if (!reportTarget || !reportReason.trim()) return;
+                  setSubmittingReport(true);
+                  try {
+                    await submitChatReport({
+                      reporter: user,
+                      source: 'world',
+                      targetUid: reportTarget.senderUid,
+                      targetName: reportTarget.senderName,
+                      messageId: reportTarget.id,
+                      messageText: reportTarget.text,
+                      reason: reportReason.trim(),
+                    });
+                    setReportTarget(null);
+                    setReportReason('');
+                    onToast?.('Report submitted to moderators.');
+                  } catch (err) {
+                    onToast?.(err instanceof Error ? err.message : 'Failed to submit report.');
+                  } finally {
+                    setSubmittingReport(false);
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-[#140E07] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {submittingReport ? 'Submitting...' : 'Submit Report'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

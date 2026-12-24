@@ -14,6 +14,140 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const FIREBASE_PROJECT_ID = 'ringed-skein-n3x0l';
+const FIRESTORE_DATABASE_ID = 'ai-studio-6eff6efc-0b75-4bc9-bfb4-04122c8bb181';
+const SUPER_ADMIN_UID = 'QKmvnOAcNOXxuLs2SZO18spPDq23';
+const SUPER_ADMIN_EMAIL = 'manishroy11210@gmail.com';
+const SERVER_STARTED_AT = Date.now();
+
+interface MonitorErrorEntry {
+  id: string;
+  ts: number;
+  source: 'server' | 'webrtc' | 'websocket' | 'firestore' | 'mic' | 'client';
+  code: string;
+  message: string;
+  roomId?: string;
+}
+
+const recentServerErrors: MonitorErrorEntry[] = [];
+const monitorCounters = {
+  wsErrorCount: 0,
+  httpErrorCount: 0,
+  clientErrorCount: 0,
+  webrtcSignalCount: 0,
+};
+
+function recordMonitorError(
+  source: MonitorErrorEntry['source'],
+  code: string,
+  message: string,
+  roomId?: string,
+) {
+  const entry: MonitorErrorEntry = {
+    id: `err_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    ts: Date.now(),
+    source,
+    code: String(code || 'error').slice(0, 60),
+    message: String(message || 'Unknown error').slice(0, 240),
+    roomId: roomId ? String(roomId).slice(0, 80) : undefined,
+  };
+  recentServerErrors.unshift(entry);
+  if (recentServerErrors.length > 50) {
+    recentServerErrors.length = 50;
+  }
+}
+
+let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+    return cachedCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+  );
+  if (!resp.ok) {
+    throw new Error('Failed to fetch Google x509 certs');
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedCerts = { certs, expiresAt: Date.now() + maxAgeSec * 1000 };
+  return certs;
+}
+
+function decodeBase64Url(input: string): Buffer {
+  const norm = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  return Buffer.from(norm + pad, 'base64');
+}
+
+async function verifyFirebaseAdminBearer(
+  authHeader: string | undefined,
+): Promise<{ uid: string; email?: string } | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const header = JSON.parse(decodeBase64Url(parts[0]).toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(decodeBase64Url(parts[1]).toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 120
+    ) {
+      return null;
+    }
+
+    const certs = await getGooglePublicCerts();
+    const pem = certs[header.kid];
+    if (!pem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    const sigOk = verifier.verify(pem, decodeBase64Url(parts[2]));
+    if (!sigOk) return null;
+
+    const uid = payload.sub;
+    const emailLower = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
+    const isSuper =
+      uid === SUPER_ADMIN_UID || (Boolean(payload.email_verified) && emailLower === SUPER_ADMIN_EMAIL);
+    if (isSuper) {
+      return { uid, email: payload.email };
+    }
+
+    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins/${encodeURIComponent(uid)}`;
+    const fsRes = await fetch(adminDocUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (fsRes.ok) {
+      return { uid, email: payload.email };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 function scanLatestMtime(targetPath: string): number {
   let latest = 0;
@@ -384,6 +518,100 @@ async function startServer() {
     });
   });
 
+  app.get('/api/rtc-config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    ];
+    const turnUrl = process.env.TURN_URL?.trim();
+    const turnUser = process.env.TURN_USERNAME?.trim();
+    const turnCred = process.env.TURN_CREDENTIAL?.trim();
+    const hasTurn = Boolean(turnUrl && turnUser && turnCred);
+    if (hasTurn && turnUrl && turnUser && turnCred) {
+      iceServers.push({
+        urls: turnUrl,
+        username: turnUser,
+        credential: turnCred,
+      });
+    }
+    res.json({ iceServers, hasTurn });
+  });
+
+  app.post('/api/client-error', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawSource = String(body.source || 'client');
+    const source: MonitorErrorEntry['source'] =
+      rawSource === 'webrtc' ||
+      rawSource === 'websocket' ||
+      rawSource === 'firestore' ||
+      rawSource === 'mic'
+        ? rawSource
+        : 'client';
+    const code = sanitizeText(body.code, 60) || 'client_error';
+    const message = sanitizeText(body.message, 240);
+    const roomId = sanitizeText(body.roomId, 80) || undefined;
+    if (!message) {
+      monitorCounters.httpErrorCount += 1;
+      res.status(400).json({ ok: false });
+      return;
+    }
+    monitorCounters.clientErrorCount += 1;
+    recordMonitorError(source, code, message, roomId);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/monitor', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const adminUser = await verifyFirebaseAdminBearer(req.headers.authorization);
+    if (!adminUser) {
+      monitorCounters.httpErrorCount += 1;
+      res.status(401).json({ error: 'Admin authorization required' });
+      return;
+    }
+    let totalParticipants = 0;
+    let totalP2pPairs = 0;
+    const roomSummaries: Array<{
+      roomId: string;
+      participants: number;
+      seated: number;
+      p2pPairs: number;
+      mode: RoomMode;
+    }> = [];
+    for (const [roomId, room] of rooms.entries()) {
+      totalParticipants += room.participants.size;
+      let pairs = 0;
+      for (const s of room.p2pConnected.values()) pairs += s.size;
+      const bidirectionalPairs = Math.floor(pairs / 2);
+      totalP2pPairs += bidirectionalPairs;
+      roomSummaries.push({
+        roomId,
+        participants: room.participants.size,
+        seated: room.seats.length,
+        p2pPairs: bidirectionalPairs,
+        mode: room.roomMode,
+      });
+    }
+    const mem = process.memoryUsage();
+    res.json({
+      ok: true,
+      startedAt: SERVER_STARTED_AT,
+      uptimeSec: Math.floor(process.uptime()),
+      memoryMb: Math.round(mem.rss / (1024 * 1024)),
+      activeRoomsCount: rooms.size,
+      totalRoomParticipants: totalParticipants,
+      activeLobbyUsers: getLobbyOnlinePlayers().length,
+      totalP2pPairs,
+      turnConfigured: Boolean(
+        process.env.TURN_URL?.trim() &&
+          process.env.TURN_USERNAME?.trim() &&
+          process.env.TURN_CREDENTIAL?.trim(),
+      ),
+      counters: { ...monitorCounters },
+      rooms: roomSummaries.slice(0, 30),
+      recentErrors: recentServerErrors.slice(0, 30),
+    });
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const lobbyWss = new WebSocketServer({ noServer: true });
@@ -703,11 +931,13 @@ async function startServer() {
       if (type === 'world:send') {
         const text = sanitizeText(msg.text, 280);
         if (!text) return;
+        const rawMsgId = typeof msg.messageId === 'string' ? msg.messageId.trim() : '';
+        const customId = /^[a-zA-Z0-9_-]{4,72}$/.test(rawMsgId) ? rawMsgId : '';
         const kind = msg.kind === 'room_invite' ? 'room_invite' : 'chat';
         const roomId = kind === 'room_invite' ? sanitizeText(msg.roomId, 80) || undefined : undefined;
         const roomTitle = kind === 'room_invite' ? sanitizeText(msg.roomTitle, 60) || undefined : undefined;
         pushWorldMessage({
-          id: `wm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          id: customId || `wm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
           senderUid: sender.userId,
           senderName: sender.displayName,
           senderPhoto: sender.photoURL,
@@ -916,7 +1146,11 @@ async function startServer() {
     });
 
     ws.on('close', leaveLobby);
-    ws.on('error', leaveLobby);
+    ws.on('error', (err) => {
+      monitorCounters.wsErrorCount += 1;
+      recordMonitorError('websocket', 'lobby_ws_error', err?.message || 'Lobby WebSocket error');
+      leaveLobby();
+    });
   });
 
   wss.on('connection', (ws: WebSocket) => {
@@ -994,8 +1228,13 @@ async function startServer() {
         clientIdBuf.copy(packet, 1);
         pcmBuf.copy(packet, 1 + clientIdBuf.length);
 
+        const senderP2pSet = room.p2pConnected.get(activeClientId);
         for (const participant of room.participants.values()) {
           if (participant.clientId === activeClientId) continue;
+          const peerP2pSet = room.p2pConnected.get(participant.clientId);
+          if (senderP2pSet?.has(participant.clientId) && peerP2pSet?.has(activeClientId)) {
+            continue;
+          }
           if (participant.ws.readyState !== WebSocket.OPEN) continue;
           if (participant.ws.bufferedAmount > MAX_VOICE_BACKPRESSURE_BYTES) continue;
           try {
@@ -2133,6 +2372,7 @@ async function startServer() {
       if (type === 'webrtc:offer' || type === 'webrtc:answer' || type === 'webrtc:ice') {
         const targetClientId = sanitizeText(msg.targetClientId, 80);
         if (!targetClientId) return;
+        monitorCounters.webrtcSignalCount += 1;
         sendToClient(room, targetClientId, {
           type,
           fromClientId: activeClientId,
@@ -2142,7 +2382,16 @@ async function startServer() {
     });
 
     ws.on('close', cleanup);
-    ws.on('error', cleanup);
+    ws.on('error', (err) => {
+      monitorCounters.wsErrorCount += 1;
+      recordMonitorError(
+        'websocket',
+        'room_ws_error',
+        err?.message || 'Room WebSocket error',
+        activeRoomId || undefined,
+      );
+      cleanup();
+    });
   });
 
   // Keep WebSocket connections alive across cloud proxies (25s ping heartbeat)

@@ -361,11 +361,54 @@
         "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "isRecalled": { "type": "boolean" },
         "recalledAt": { "type": "string", "format": "date-time" },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "seenAt": { "type": "string", "format": "date-time" },
         "deletedForUids": { "type": "array", "items": { "type": "string" }, "maxItems": 10 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["messageId", "conversationId", "fromUid", "toUid", "senderUid", "senderName", "text", "createdAt", "updatedAt"]
+    },
+    "ChatReport": {
+      "title": "Chat Report",
+      "description": "Moderation report for abusive messages or voice rooms.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["direct", "room", "world", "family"] },
+        "targetUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetName": { "type": "string", "maxLength": 50 },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "messageId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "messageText": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 280 },
+        "reporterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "adminNote": { "type": "string", "maxLength": 250 },
+        "reviewedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reportId", "source", "messageText", "reason", "reporterUid", "reporterName", "status", "createdAt"]
+    },
+    "WorldMessage": {
+      "title": "World Message",
+      "description": "Global multiplayer lobby world chat message.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "senderPhoto": { "type": "string", "maxLength": 500 },
+        "vipLevel": { "type": "number" },
+        "kind": { "type": "string", "enum": ["chat", "room_invite", "game", "system"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "roomId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomTitle": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "senderUid", "senderName", "kind", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -427,7 +470,15 @@
     },
     "/directMessages/{messageId}": {
       "schema": { "$ref": "#/entities/DirectMessage" },
-      "description": "Direct private messages between friends with recall and deletion."
+      "description": "Direct private messages between friends with delivery/read receipts, recall and deletion."
+    },
+    "/chatReports/{reportId}": {
+      "schema": { "$ref": "#/entities/ChatReport" },
+      "description": "Chat and voice room moderation reports reviewed by admins."
+    },
+    "/worldMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/WorldMessage" },
+      "description": "Persistent global multiplayer world chat messages."
     }
   }
 }

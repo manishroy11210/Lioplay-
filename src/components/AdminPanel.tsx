@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeft,
   Ban,
+  Check,
   CheckCircle2,
   Crown,
+  Flag,
   Gift,
   Pin,
   Power,
@@ -12,6 +16,7 @@ import {
   Rocket,
   RotateCcw,
   Search,
+  Server,
   Shield,
   ShieldCheck,
   ShieldOff,
@@ -20,8 +25,10 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import {
   adminAdjustPlayer,
   adminDeleteFamily,
@@ -30,6 +37,7 @@ import {
   adminUpdateFamily,
   adminUpdateRoom,
   fetchAllAdmins,
+  fetchAllChatReportsAdmin,
   fetchAllFamiliesAdmin,
   fetchAllGiftsAdmin,
   fetchAllPlayersAdmin,
@@ -40,12 +48,14 @@ import {
   setTopUpEnabledConfig,
   SUPER_ADMIN_EMAIL,
   updateAdminPermissions,
+  updateChatReportStatusAdmin,
 } from '../lib/firestoreService';
 import {
   ALL_ADMIN_PERMISSIONS,
   DEFAULT_SUB_ADMIN_PERMISSIONS,
   type AdminMember,
   type AdminPermissions,
+  type ChatReport,
   type GiftRecord,
   type PublicFamily,
   type UserAccount,
@@ -67,7 +77,48 @@ interface AdminPanelProps {
   onMasterReset?: () => void;
 }
 
-type AdminSection = 'players' | 'rooms' | 'families' | 'admins' | 'gifts' | 'system';
+type AdminSection =
+  | 'players'
+  | 'rooms'
+  | 'families'
+  | 'reports'
+  | 'monitor'
+  | 'admins'
+  | 'gifts'
+  | 'system';
+
+interface ServerMonitorSnapshot {
+  ok: boolean;
+  startedAt: number;
+  uptimeSec: number;
+  memoryMb: number;
+  activeRoomsCount: number;
+  totalRoomParticipants: number;
+  activeLobbyUsers: number;
+  totalP2pPairs: number;
+  turnConfigured: boolean;
+  counters: {
+    wsErrorCount: number;
+    httpErrorCount: number;
+    clientErrorCount: number;
+    webrtcSignalCount: number;
+  };
+  rooms: Array<{
+    roomId: string;
+    participants: number;
+    seated: number;
+    p2pPairs: number;
+    mode: string;
+  }>;
+  recentErrors: Array<{
+    id: string;
+    ts: number;
+    source: string;
+    code: string;
+    message: string;
+    roomId?: string;
+  }>;
+}
 
 const PERMISSION_META: Array<{
   key: keyof AdminPermissions;
@@ -106,16 +157,29 @@ export function AdminPanel({
   );
   const canAdjustAny = perms.manageCoins || perms.manageRank || perms.manageVip;
   const canAccessPlayers = isSuperAdmin || canAdjustAny || perms.manageBan;
+  const canAccessReports = isSuperAdmin || perms.manageBan || perms.manageRooms || perms.manageSystem;
+  const canAccessMonitor = isSuperAdmin || perms.manageSystem || perms.manageRooms;
   const allowedSections = useMemo<AdminSection[]>(() => {
     const list: AdminSection[] = [];
     if (canAccessPlayers) list.push('players');
     if (perms.manageRooms) list.push('rooms');
     if (perms.manageFamilies) list.push('families');
+    if (canAccessReports) list.push('reports');
+    if (canAccessMonitor) list.push('monitor');
     if (perms.manageSystem || isSuperAdmin) list.push('system');
     if (isSuperAdmin) list.push('admins');
     if (perms.viewGifts) list.push('gifts');
     return list;
-  }, [canAccessPlayers, perms.manageRooms, perms.manageFamilies, perms.manageSystem, perms.viewGifts, isSuperAdmin]);
+  }, [
+    canAccessPlayers,
+    canAccessReports,
+    canAccessMonitor,
+    perms.manageRooms,
+    perms.manageFamilies,
+    perms.manageSystem,
+    perms.viewGifts,
+    isSuperAdmin,
+  ]);
 
   const [section, setSection] = useState<AdminSection>('players');
   const [players, setPlayers] = useState<UserAccount[]>([]);
@@ -123,6 +187,12 @@ export function AdminPanel({
   const [rooms, setRooms] = useState<VoiceRoom[]>([]);
   const [families, setFamilies] = useState<PublicFamily[]>([]);
   const [gifts, setGifts] = useState<GiftRecord[]>([]);
+  const [reports, setReports] = useState<ChatReport[]>([]);
+  const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved' | 'dismissed'>('all');
+  const [reportNoteMap, setReportNoteMap] = useState<Record<string, string>>({});
+  const [monitorData, setMonitorData] = useState<ServerMonitorSnapshot | null>(null);
+  const [monitorLoading, setMonitorLoading] = useState(false);
+  const [monitorError, setMonitorError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -183,22 +253,52 @@ export function AdminPanel({
     setTimeout(() => setNotice((p) => (p === msg ? null : p)), 3400);
   };
 
+  const loadMonitor = useCallback(async () => {
+    if (!canAccessMonitor) return;
+    setMonitorLoading(true);
+    setMonitorError(null);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        setMonitorError('Sign in required to view server telemetry.');
+        return;
+      }
+      const resp = await fetch('/api/admin/monitor', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = (await resp.json()) as ServerMonitorSnapshot & { error?: string };
+      if (!resp.ok || !json.ok) {
+        setMonitorError(json.error || `Server monitor returned HTTP ${resp.status}`);
+        return;
+      }
+      setMonitorData(json);
+    } catch {
+      setMonitorError('Could not reach /api/admin/monitor endpoint.');
+    } finally {
+      setMonitorLoading(false);
+    }
+  }, [canAccessMonitor]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [pList, aList, rList, gList, fList] = await Promise.all([
+      const [pList, aList, rList, gList, fList, repList] = await Promise.all([
         fetchAllPlayersAdmin(),
         fetchAllAdmins(),
         fetchAllRoomsAdmin(),
         fetchAllGiftsAdmin(),
         fetchAllFamiliesAdmin().catch(() => [] as PublicFamily[]),
+        canAccessReports ? fetchAllChatReportsAdmin().catch(() => [] as ChatReport[]) : Promise.resolve([] as ChatReport[]),
       ]);
       setPlayers(pList);
       setAdmins(aList);
       setRooms(rList);
       setGifts(gList);
       setFamilies(fList);
+      setReports(repList);
     } catch (err) {
       setError(
         err instanceof Error
@@ -208,11 +308,17 @@ export function AdminPanel({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canAccessReports]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (section === 'monitor' && canAccessMonitor) {
+      loadMonitor();
+    }
+  }, [section, canAccessMonitor, loadMonitor]);
 
   useEffect(() => {
     if (allowedSections.length > 0 && !allowedSections.includes(section)) {
@@ -241,6 +347,48 @@ export function AdminPanel({
     () => rooms.filter((r) => r.status === 'active').length,
     [rooms],
   );
+  const openReportsCount = useMemo(
+    () => reports.filter((r) => r.status === 'open').length,
+    [reports],
+  );
+  const filteredReports = useMemo(() => {
+    if (reportFilter === 'all') return reports;
+    return reports.filter((r) => r.status === reportFilter);
+  }, [reports, reportFilter]);
+
+  const handleUpdateReport = async (
+    rep: ChatReport,
+    status: 'resolved' | 'dismissed' | 'open',
+  ) => {
+    setBusyId(rep.reportId);
+    const note = (reportNoteMap[rep.reportId] ?? rep.adminNote ?? '').trim();
+    try {
+      await updateChatReportStatusAdmin({
+        reportId: rep.reportId,
+        status,
+        reviewedByUid: currentUser.uid,
+        adminNote: note || undefined,
+      });
+      setReports((prev) =>
+        prev.map((r) =>
+          r.reportId === rep.reportId
+            ? {
+                ...r,
+                status,
+                reviewedByUid: currentUser.uid,
+                adminNote: note || r.adminNote,
+                updatedAt: Date.now(),
+              }
+            : r,
+        ),
+      );
+      flash(`Report marked as ${status}.`);
+    } catch {
+      setError('Could not update report status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const openAdjustModal = (p: UserAccount) => {
     setAdjustTarget(p);
@@ -728,6 +876,8 @@ export function AdminPanel({
           { id: 'players' as const, label: `Players (${players.length})`, icon: Users },
           { id: 'rooms' as const, label: `Rooms (${rooms.length})`, icon: Radio },
           { id: 'families' as const, label: `Families (${families.length})`, icon: Shield },
+          { id: 'reports' as const, label: `Reports (${openReportsCount} open)`, icon: Flag },
+          { id: 'monitor' as const, label: 'Server Monitor', icon: Activity },
           { id: 'system' as const, label: 'Top-Up & Live Sync', icon: Rocket },
           { id: 'admins' as const, label: `Admins (${admins.length + 1})`, icon: ShieldCheck },
           { id: 'gifts' as const, label: `Gifts (${gifts.length})`, icon: Gift },
@@ -1039,6 +1189,281 @@ export function AdminPanel({
             ))
           )}
         </div>
+      )}
+
+      {/* CHAT REPORTS MODERATION SECTION */}
+      {section === 'reports' && (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {(['all', 'open', 'resolved', 'dismissed'] as const).map((statusKey) => (
+                <button
+                  key={statusKey}
+                  type="button"
+                  onClick={() => setReportFilter(statusKey)}
+                  className={`min-h-[36px] px-3.5 rounded-xl text-xs font-bold capitalize cursor-pointer ${
+                    reportFilter === statusKey
+                      ? 'bg-[#F5B731] text-[#140E07]'
+                      : 'bg-[#24191F] text-[#C9C3D1] hover:text-[#F7F5F0]'
+                  }`}
+                >
+                  {statusKey}
+                </button>
+              ))}
+            </div>
+            <span className="text-xs text-[#A9A4B2]">
+              Showing {filteredReports.length} report{filteredReports.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          <div className="rounded-3xl bg-[#24191F] divide-y divide-white/6 overflow-hidden">
+            {filteredReports.length === 0 ? (
+              <p className="p-10 text-center text-sm text-[#A9A4B2]">
+                No chat reports in this view.
+              </p>
+            ) : (
+              filteredReports.map((rep) => {
+                const targetPlayer = rep.targetUid
+                  ? players.find((p) => p.uid === rep.targetUid)
+                  : undefined;
+                return (
+                  <div key={rep.reportId} className="p-5 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                              rep.status === 'open'
+                                ? 'bg-[#F45B69]/20 text-[#FFB3BB]'
+                                : rep.status === 'resolved'
+                                  ? 'bg-[#22C55E]/20 text-[#86EFAC]'
+                                  : 'bg-white/10 text-[#C9C3D1]'
+                            }`}
+                          >
+                            {rep.status}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-white/8 text-[10px] font-bold uppercase text-[#FDE68A]">
+                            {rep.source}
+                          </span>
+                          <span className="text-[11px] text-[#A9A4B2]">
+                            {new Date(rep.createdAt).toLocaleString('en-IN', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                        <p className="text-xs font-bold text-[#F7F5F0]">
+                          Reporter: {rep.reporterName} ({rep.reporterUid.slice(0, 8)}…)
+                          {rep.targetName ? ` → Target: ${rep.targetName}` : ''}
+                          {rep.roomId ? ` · Room ${rep.roomId}` : ''}
+                        </p>
+                        <p className="text-xs text-[#FFB3BB] font-semibold">
+                          Reason: {rep.reason}
+                        </p>
+                        <div className="rounded-xl bg-[#160F15] border border-white/8 px-3 py-2 text-xs text-[#E7E2EB] break-words">
+                          &ldquo;{rep.messageText}&rdquo;
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {rep.status !== 'resolved' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateReport(rep, 'resolved')}
+                            disabled={busyId === rep.reportId}
+                            className="min-h-[36px] px-3 rounded-xl bg-[#22C55E]/20 hover:bg-[#22C55E]/30 text-[#86EFAC] text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Resolve
+                          </button>
+                        )}
+                        {rep.status !== 'dismissed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateReport(rep, 'dismissed')}
+                            disabled={busyId === rep.reportId}
+                            className="min-h-[36px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-[#C9C3D1] text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Dismiss
+                          </button>
+                        )}
+                        {rep.status !== 'open' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateReport(rep, 'open')}
+                            disabled={busyId === rep.reportId}
+                            className="min-h-[36px] px-3 rounded-xl bg-[#F5B731]/15 hover:bg-[#F5B731]/25 text-[#FDE68A] text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Reopen
+                          </button>
+                        )}
+                        {perms.manageBan &&
+                          targetPlayer &&
+                          targetPlayer.email?.toLowerCase() !== SUPER_ADMIN_EMAIL.toLowerCase() && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleBan(targetPlayer)}
+                              disabled={busyId === targetPlayer.uid}
+                              className={`min-h-[36px] px-3 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                targetPlayer.banned
+                                  ? 'bg-[#2EC4B6]/15 text-[#7AE5DB]'
+                                  : 'bg-[#F45B69]/20 text-[#FFB3BB]'
+                              }`}
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                              {targetPlayer.banned ? 'Unban Target' : 'Ban Target'}
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        value={reportNoteMap[rep.reportId] ?? rep.adminNote ?? ''}
+                        onChange={(e) =>
+                          setReportNoteMap((prev) => ({
+                            ...prev,
+                            [rep.reportId]: e.target.value,
+                          }))
+                        }
+                        maxLength={240}
+                        placeholder="Optional moderation note..."
+                        className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#140E12] border border-white/10 text-xs text-[#F7F5F0] placeholder-[#6F6A7A] focus:outline-none focus:ring-1 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* SERVER & CONNECTION ERROR MONITOR SECTION */}
+      {section === 'monitor' && (
+        <section className="space-y-4">
+          <div className="rounded-3xl bg-[#24191F] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-[#F7F5F0] flex items-center gap-2">
+                <Server className="w-4 h-4 text-[#2EC4B6]" />
+                Live Voice, WebRTC &amp; Connection Telemetry
+              </h2>
+              <p className="text-xs text-[#A9A4B2] mt-0.5">
+                Server health, active WebRTC P2P pairs, TURN relay status, and recent WebSocket/Firestore/Client errors.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadMonitor}
+              disabled={monitorLoading}
+              className="min-h-[40px] px-4 rounded-xl bg-[#F5B731] text-[#140E07] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${monitorLoading ? 'animate-spin' : ''}`} />
+              Refresh Telemetry
+            </button>
+          </div>
+
+          {monitorError && (
+            <div className="rounded-2xl bg-[#F45B69]/15 px-4 py-3 text-xs text-[#FFC4CB] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {monitorError}
+            </div>
+          )}
+
+          {monitorData && (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="rounded-2xl bg-[#24191F] p-4 space-y-1">
+                  <p className="text-[11px] text-[#A9A4B2]">Uptime / RAM</p>
+                  <p className="font-display text-xl font-bold text-[#F7F5F0] tabular-nums">
+                    {Math.floor(monitorData.uptimeSec / 60)}m · {monitorData.memoryMb} MB
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#24191F] p-4 space-y-1">
+                  <p className="text-[11px] text-[#A9A4B2]">Voice Participants / Lobby</p>
+                  <p className="font-display text-xl font-bold text-[#2EC4B6] tabular-nums">
+                    {monitorData.totalRoomParticipants} / {monitorData.activeLobbyUsers}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#24191F] p-4 space-y-1">
+                  <p className="text-[11px] text-[#A9A4B2] flex items-center gap-1">
+                    <Wifi className="w-3 h-3 text-[#86EFAC]" />
+                    WebRTC P2P Pairs / TURN
+                  </p>
+                  <p className="font-display text-xl font-bold text-[#86EFAC] tabular-nums">
+                    {monitorData.totalP2pPairs} · {monitorData.turnConfigured ? 'TURN Ready' : 'STUN Only'}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#24191F] p-4 space-y-1">
+                  <p className="text-[11px] text-[#A9A4B2]">WS / Client / Signals</p>
+                  <p className="font-display text-xl font-bold text-[#F5B731] tabular-nums">
+                    {monitorData.counters.wsErrorCount} / {monitorData.counters.clientErrorCount} /{' '}
+                    {monitorData.counters.webrtcSignalCount}
+                  </p>
+                </div>
+              </div>
+
+              {/* Active Voice Rooms */}
+              <div className="rounded-3xl bg-[#24191F] overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-white/8 text-xs font-bold text-[#F7F5F0]">
+                  Active Socket Voice Rooms ({monitorData.rooms.length})
+                </div>
+                {monitorData.rooms.length === 0 ? (
+                  <p className="p-6 text-xs text-[#A9A4B2] text-center">
+                    No active live voice room socket sessions right now.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-white/6">
+                    {monitorData.rooms.map((rm) => (
+                      <div key={rm.roomId} className="px-5 py-3 flex items-center justify-between text-xs">
+                        <span className="font-semibold text-[#F7F5F0] truncate">
+                          {rm.roomId} · <span className="text-[#A9A4B2] uppercase">{rm.mode}</span>
+                        </span>
+                        <span className="text-[#2EC4B6] font-bold tabular-nums">
+                          {rm.participants} online · {rm.seated} seated · {rm.p2pPairs} P2P
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Error Log */}
+              <div className="rounded-3xl bg-[#24191F] overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-white/8 text-xs font-bold text-[#F7F5F0]">
+                  Recent Connection &amp; Server Errors ({monitorData.recentErrors.length})
+                </div>
+                {monitorData.recentErrors.length === 0 ? (
+                  <p className="p-6 text-xs text-[#86EFAC] text-center">
+                    Zero server/client errors recorded in current session.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-white/6">
+                    {monitorData.recentErrors.map((errItem) => (
+                      <div key={errItem.id} className="px-5 py-3 space-y-1 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-[#F45B69]/20 text-[#FFB3BB] text-[10px] font-extrabold uppercase">
+                            {errItem.source}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#FDE68A]">{errItem.code}</span>
+                          {errItem.roomId && (
+                            <span className="text-[11px] text-[#A9A4B2]">Room: {errItem.roomId}</span>
+                          )}
+                          <span className="text-[11px] text-[#A9A4B2] ml-auto">
+                            {new Date(errItem.ts).toLocaleTimeString('en-IN')}
+                          </span>
+                        </div>
+                        <p className="text-[#E7E2EB] break-words">{errItem.message}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </section>
       )}
 
       {/* LIVE SYNC, TOP-UP CONTROL & AUTO UPDATE SECTION */}

@@ -340,6 +340,7 @@ export interface RoomMessage {
   text: string;
   kind: 'chat' | 'gift' | 'game' | 'system';
   createdAt: number;
+  pending?: boolean;
 }
 
 export interface GiftDefinition {
@@ -513,3 +514,36 @@ export interface AppMeta {
   updatedByUid?: string;
   updatedAt?: number;
 }
+
+export interface ChatReport {
+  reportId: string;
+  source: 'direct' | 'room' | 'world' | 'family';
+  targetUid?: string;
+  targetName?: string;
+  roomId?: string;
+  messageId?: string;
+  messageText: string;
+  reason: string;
+  reporterUid: string;
+  reporterName: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  adminNote?: string;
+  reviewedByUid?: string;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface WorldMessage {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto?: string;
+  vipLevel?: number;
+  kind: 'chat' | 'system' | 'room_invite' | 'game';
+  text: string;
+  createdAt: number;
+  roomId?: string;
+  roomTitle?: string;
+  pending?: boolean;
+}
+

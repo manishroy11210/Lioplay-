@@ -100,6 +100,7 @@ import {
   syncUserVipBadgeToProfile,
   updateUserProfileInfo,
 } from './lib/firestoreService';
+import { subscribeToRecentConversations } from './lib/friendsService';
 import { getCharmLevel } from './lib/catalog';
 import {
   addVipGrowthToExtras,
@@ -189,6 +190,7 @@ function LioPlayApp() {
   const [multiplayerHubOpen, setMultiplayerHubOpen] = useState(false);
   const [multiplayerHubTab, setMultiplayerHubTab] = useState<MultiplayerHubTab>('chat');
   const [lobbyOnlineCount, setLobbyOnlineCount] = useState(0);
+  const [unreadDmCount, setUnreadDmCount] = useState(0);
   const [extras, setExtras] = useState<UserExtras>(() => loadUserExtras('guest'));
   const [social, setSocial] = useState<SocialStoreData>(() => createDefaultSocialStore());
   const [shopInitialCategory, setShopInitialCategory] = useState<ShopCategory>('relationship');
@@ -1034,32 +1036,61 @@ function LioPlayApp() {
     const unsubIncomingGifts = subscribeToIncomingGifts(uid, (list) => {
       setGiftsReceived(list);
       for (const gift of list) {
+        const hasCoins = typeof gift.receiverRewardCoins === 'number' && gift.receiverRewardCoins > 0;
+        const hasCharmFromOther = gift.senderUid !== uid && (gift.charmAwarded || 0) > 0;
         if (
           gift.rewardClaimed === false &&
-          typeof gift.receiverRewardCoins === 'number' &&
-          gift.receiverRewardCoins > 0 &&
+          (hasCoins || hasCharmFromOther) &&
           !claimingGiftIdsRef.current.has(gift.giftId)
         ) {
           claimingGiftIdsRef.current.add(gift.giftId);
           void claimLuckyGiftReward(uid, gift).then((claimed) => {
             if (claimed.claimed) {
-              if (typeof claimed.newCoins === 'number') {
-                setUser((prev) => (prev ? { ...prev, coins: claimed.newCoins! } : null));
-              }
+              setUser((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      coins: typeof claimed.newCoins === 'number' ? claimed.newCoins : prev.coins,
+                      charmPoints:
+                        typeof claimed.newCharm === 'number' ? claimed.newCharm : prev.charmPoints,
+                      charmLevel:
+                        typeof claimed.newLevel === 'number' ? claimed.newLevel : prev.charmLevel,
+                      giftsReceivedCount:
+                        typeof claimed.newGiftsReceived === 'number'
+                          ? claimed.newGiftsReceived
+                          : prev.giftsReceivedCount,
+                    }
+                  : null,
+              );
               if (claimed.tx) {
                 setTransactions((prev) =>
                   prev.some((t) => t.txId === claimed.tx!.txId) ? prev : [claimed.tx!, ...prev],
                 );
+              }
+              if ((claimed.charmAwarded || 0) > 0) {
+                void loadLeaderboard();
               }
               const pctText =
                 claimed.luckPct && claimed.luckPct >= 200
                   ? 'DOUBLE (200%)'
                   : `${claimed.luckPct || 0}% Luck`;
               if (gift.senderUid !== uid) {
-                showToast(
-                  `Luck Bonus! ${gift.senderName} ke ${gift.giftName} gift se aapko +${(claimed.rewardCoins || 0).toLocaleString()} Lio Coin & +${(gift.charmAwarded || 0).toLocaleString()} Charm (${pctText}) mile!`,
-                );
+                if ((claimed.rewardCoins || 0) > 0 && (claimed.charmAwarded || 0) > 0) {
+                  showToast(
+                    `Gift mila! ${gift.senderName} ke ${gift.giftName} se aapko +${(claimed.rewardCoins || 0).toLocaleString()} Lio Coin & +${(claimed.charmAwarded || 0).toLocaleString()} Charm (${pctText}) mile!`,
+                  );
+                } else if ((claimed.charmAwarded || 0) > 0) {
+                  showToast(
+                    `Gift mila! ${gift.senderName} ke ${gift.giftName} se aapko +${(claimed.charmAwarded || 0).toLocaleString()} Charm mila!`,
+                  );
+                } else if ((claimed.rewardCoins || 0) > 0) {
+                  showToast(
+                    `Luck Bonus! ${gift.senderName} ke ${gift.giftName} se aapko +${(claimed.rewardCoins || 0).toLocaleString()} Lio Coin (${pctText}) mile!`,
+                  );
+                }
               }
+            } else {
+              claimingGiftIdsRef.current.delete(gift.giftId);
             }
           });
         }
@@ -1635,6 +1666,19 @@ function LioPlayApp() {
     };
   }, []);
 
+  // Global real-time listener for unread direct messages + automatic delivery ack
+  useEffect(() => {
+    if (!user?.uid) {
+      setUnreadDmCount(0);
+      return;
+    }
+    const unsub = subscribeToRecentConversations(user.uid, (list) => {
+      const total = list.reduce((sum, item) => sum + item.unreadCount, 0);
+      setUnreadDmCount(total);
+    });
+    return unsub;
+  }, [user?.uid]);
+
   const handleOpenUserProfile = useCallback(
     (target: RoomMemberTarget) => {
       if (!user) {
@@ -1702,8 +1746,12 @@ function LioPlayApp() {
 
     if (res.luck.triggered) {
       const pctText = res.luck.pct >= 200 ? 'DOUBLE (200%)' : `${res.luck.pct}% Luck`;
+      const charmNote =
+        res.giftRecord.recipientUid !== user.uid
+          ? ` & +${res.giftRecord.charmAwarded.toLocaleString()} Charm`
+          : '';
       showToast(
-        `${res.giftRecord.recipientName} ko ${pctText} se +${res.luck.rewardCoins.toLocaleString()} Lio Coin mile!`,
+        `${res.giftRecord.recipientName} ko ${pctText} se +${res.luck.rewardCoins.toLocaleString()} Lio Coin${charmNote} mile!`,
       );
     }
 
@@ -2279,13 +2327,18 @@ function LioPlayApp() {
                     }
                     if (item.id === 'me') loadLeaderboard();
                   }}
-                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
                     active
                       ? 'text-[#F5B731] border-[#F5B731]'
                       : 'text-[#C9C3D1] border-transparent hover:text-[#F7F5F0]'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.id === 'chats' && unreadDmCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums">
+                      {unreadDmCount > 99 ? '99+' : unreadDmCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -3124,6 +3177,11 @@ function LioPlayApp() {
               >
                 <span className="relative flex items-center justify-center">
                   {item.renderIcon(active)}
+                  {item.id === 'chats' && unreadDmCount > 0 && (
+                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#EF4444] text-white text-[9px] font-extrabold flex items-center justify-center ring-1 ring-[#2C1E1B] tabular-nums">
+                      {unreadDmCount > 99 ? '99+' : unreadDmCount}
+                    </span>
+                  )}
                   {item.id === 'me' && active && (
                     <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#FF4D4F] ring-1 ring-[#2C1E1B]" />
                   )}

@@ -38,6 +38,7 @@ import {
   type AdminPermissions,
   type AppMeta,
   AuctionState,
+  type ChatReport,
   GiftDefinition,
   GiftRecord,
   PublicFamily,
@@ -57,6 +58,7 @@ import {
   UserAccount,
   VoiceRoom,
   WalletTransaction,
+  type WorldMessage,
 } from '../types';
 
 function makeSafeId(prefix: string): string {
@@ -737,8 +739,12 @@ export async function seedStarterRoomsForUser(host: UserAccount): Promise<VoiceR
   }
 }
 
-function mapRoomMessageDoc(d: { id: string; data: () => Record<string, unknown> }): RoomMessage {
-  const data = d.data();
+function mapRoomMessageDoc(d: {
+  id: string;
+  data: (options?: { serverTimestamps?: 'estimate' | 'previous' | 'none' }) => Record<string, unknown>;
+  metadata?: { hasPendingWrites?: boolean };
+}): RoomMessage {
+  const data = d.data({ serverTimestamps: 'estimate' });
   return {
     id: String(data.messageId || d.id),
     senderUid: String(data.senderUid || ''),
@@ -754,6 +760,7 @@ function mapRoomMessageDoc(d: { id: string; data: () => Record<string, unknown> 
     text: String(data.text || ''),
     kind: (data.kind as RoomMessage['kind']) || 'chat',
     createdAt: tsToMs(data.createdAt) || Date.now(),
+    pending: Boolean(d.metadata?.hasPendingWrites),
   };
 }
 
@@ -769,7 +776,9 @@ export async function fetchRoomMessages(roomId: string): Promise<RoomMessage[]> 
       limit(60),
     );
     const snap = await getDocs(q);
-    return snap.docs.map(mapRoomMessageDoc).sort((a, b) => a.createdAt - b.createdAt);
+    return snap.docs
+      .map(mapRoomMessageDoc)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, `rooms/${roomId}/messages`);
   }
@@ -784,7 +793,7 @@ export function subscribeToRoomMessages(
   const q = query(
     collection(db, 'rooms', safeRoomId, 'messages'),
     orderBy('createdAt', 'desc'),
-    limit(60),
+    limit(80),
   );
   return resilientOnSnapshot('Room chat', (markHealthy, onErr) =>
     onSnapshot(
@@ -793,7 +802,7 @@ export function subscribeToRoomMessages(
         markHealthy();
         const list = snap.docs
           .map(mapRoomMessageDoc)
-          .sort((a, b) => a.createdAt - b.createdAt);
+          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
         onMessages(list);
       },
       onErr,
@@ -1347,7 +1356,8 @@ export async function sendGiftInRoom(params: {
     receiverRewardCoins: luck.rewardCoins,
     createdAt: serverTimestamp(),
   };
-  if (luck.rewardCoins > 0) {
+  const shouldTrackClaim = luck.rewardCoins > 0 || safeRecipientUid !== params.sender.uid;
+  if (shouldTrackClaim) {
     giftDocPayload.rewardClaimed = false;
   }
 
@@ -1423,7 +1433,7 @@ export async function sendGiftInRoom(params: {
       charmAwarded,
       receiverLuckPct: luck.pct,
       receiverRewardCoins: luck.rewardCoins,
-      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      rewardClaimed: shouldTrackClaim ? false : undefined,
       createdAt: Date.now(),
     };
 
@@ -1647,7 +1657,7 @@ export async function sendGiftInRoom(params: {
       charmAwarded,
       receiverLuckPct: luck.pct,
       receiverRewardCoins: luck.rewardCoins,
-      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      rewardClaimed: shouldTrackClaim ? false : undefined,
       createdAt: Date.now(),
     };
 
@@ -1770,7 +1780,8 @@ export async function sendFamilyCoinGift(params: {
     receiverRewardCoins: luck.rewardCoins,
     createdAt: serverTimestamp(),
   };
-  if (luck.rewardCoins > 0) {
+  const shouldTrackClaim = luck.rewardCoins > 0 || safeRecipientUid !== params.sender.uid;
+  if (shouldTrackClaim) {
     giftDocPayload.rewardClaimed = false;
   }
 
@@ -1840,7 +1851,7 @@ export async function sendFamilyCoinGift(params: {
       charmAwarded,
       receiverLuckPct: luck.pct,
       receiverRewardCoins: luck.rewardCoins,
-      rewardClaimed: luck.rewardCoins > 0 ? false : undefined,
+      rewardClaimed: shouldTrackClaim ? false : undefined,
       createdAt: Date.now(),
     };
 
@@ -1883,7 +1894,11 @@ export function claimLuckyGiftReward(
 ): Promise<{
   claimed: boolean;
   newCoins?: number;
+  newCharm?: number;
+  newLevel?: number;
+  newGiftsReceived?: number;
   rewardCoins?: number;
+  charmAwarded?: number;
   luckPct?: number;
   tx?: WalletTransaction;
 }> {
@@ -1893,50 +1908,98 @@ export function claimLuckyGiftReward(
 
     const giftRef = doc(db, 'gifts', safeGiftId);
     const userRef = doc(db, 'users', uid);
+    const pubRef = doc(db, 'publicProfiles', uid);
 
     try {
-      const [giftSnap, userSnap] = await Promise.all([getDoc(giftRef), getDoc(userRef)]);
+      const [giftSnap, userSnap, pubSnap] = await Promise.all([
+        getDoc(giftRef),
+        getDoc(userRef),
+        getDoc(pubRef).catch(() => null),
+      ]);
       if (!giftSnap.exists() || !userSnap.exists()) return { claimed: false };
 
       const gData = giftSnap.data() as Record<string, unknown>;
       const uData = userSnap.data() as Record<string, unknown>;
-      const rewardCoins = Number(gData.receiverRewardCoins || 0);
+      const rewardCoins = Math.max(0, Number(gData.receiverRewardCoins || 0));
       const luckPct = Number(gData.receiverLuckPct || 0);
+      const isFromOther = String(gData.senderUid || '') !== uid;
+      const charmGain = isFromOther ? Math.max(0, Number(gData.charmAwarded || 0)) : 0;
+      const qty = Math.max(1, Math.min(99, Math.floor(Number(gData.quantity || 1))));
 
       if (
         String(gData.recipientUid || '') !== uid ||
         gData.rewardClaimed !== false ||
-        rewardCoins <= 0
+        (rewardCoins <= 0 && charmGain <= 0)
       ) {
         return { claimed: false };
       }
 
       const currentCoins = Number(uData.coins || 0);
       const newCoins = Math.min(100000000000, currentCoins + rewardCoins);
+      const currentCharm = Math.max(0, Number(uData.charmPoints || 0));
+      const newCharm = Math.min(1000000000, currentCharm + charmGain);
+      const newLevel = charmGain > 0 ? getCharmLevel(newCharm) : Number(uData.charmLevel || 1);
+      const currentGiftsReceived = Math.max(0, Number(uData.giftsReceivedCount || 0));
+      const newGiftsReceived = isFromOther ? currentGiftsReceived + qty : currentGiftsReceived;
+      const dailyCharm =
+        charmGain > 0
+          ? buildDailyCharmRollover(
+              {
+                charmDateKey: typeof uData.charmDateKey === 'string' ? uData.charmDateKey : undefined,
+                dailyCharmPoints: typeof uData.dailyCharmPoints === 'number' ? uData.dailyCharmPoints : 0,
+                yesterdayCharmPoints:
+                  typeof uData.yesterdayCharmPoints === 'number' ? uData.yesterdayCharmPoints : 0,
+              },
+              charmGain,
+            )
+          : null;
+
       const txId = `luck_${safeGiftId}`.slice(0, 80);
       const luckLabel = luckPct >= 200 ? 'Double 200%' : `${luckPct}% Luck`;
-      const txTitle = clampStr(
-        `Lucky Gift (${luckLabel}): ${String(gData.giftName || gift.giftName)} from ${String(gData.senderName || gift.senderName)}`,
-        80,
-      );
+      const giftLabel = String(gData.giftName || gift.giftName || 'Gift');
+      const senderLabel = String(gData.senderName || gift.senderName || 'Member');
+      const txTitle =
+        clampStr(
+          rewardCoins > 0
+            ? `Gift (${luckLabel}): ${giftLabel} from ${senderLabel}`
+            : `Gift Charm: ${giftLabel} from ${senderLabel}`,
+          80,
+        ) || 'Incoming Gift';
 
       const batch = writeBatch(db);
       batch.update(giftRef, {
         rewardClaimed: true,
         claimedAt: serverTimestamp(),
       });
-      batch.update(userRef, {
+      const userUpdate: Record<string, unknown> = {
         coins: newCoins,
         lastLuckyGiftId: safeGiftId,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (charmGain > 0 && dailyCharm) {
+        userUpdate.charmPoints = newCharm;
+        userUpdate.charmLevel = newLevel;
+        userUpdate.giftsReceivedCount = newGiftsReceived;
+        Object.assign(userUpdate, dailyCharm);
+      }
+      batch.update(userRef, userUpdate);
+
+      if (charmGain > 0 && dailyCharm && pubSnap && pubSnap.exists()) {
+        batch.update(pubRef, {
+          charmPoints: newCharm,
+          charmLevel: newLevel,
+          ...dailyCharm,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       batch.set(doc(db, 'users', uid, 'transactions', txId), {
         txId,
         uid,
         type: 'gift_lucky',
         title: txTitle,
         coinDelta: rewardCoins,
-        charmDelta: 0,
+        charmDelta: charmGain,
         createdAt: serverTimestamp(),
       });
       await batch.commit();
@@ -1944,7 +2007,11 @@ export function claimLuckyGiftReward(
       return {
         claimed: true,
         newCoins,
+        newCharm,
+        newLevel,
+        newGiftsReceived,
         rewardCoins,
+        charmAwarded: charmGain,
         luckPct,
         tx: {
           txId,
@@ -1952,11 +2019,16 @@ export function claimLuckyGiftReward(
           type: 'gift_lucky' as const,
           title: txTitle,
           coinDelta: rewardCoins,
-          charmDelta: 0,
+          charmDelta: charmGain,
           createdAt: Date.now(),
         },
       };
-    } catch {
+    } catch (err) {
+      console.error('[claimLuckyGiftReward] failed:', {
+        giftId: safeGiftId,
+        uid,
+        error: err instanceof Error ? err.message : String(err),
+      });
       return { claimed: false };
     }
   });
@@ -2063,6 +2135,25 @@ export async function sendPackageGiftInRoom(params: {
       kind: 'gift',
       createdAt: serverTimestamp(),
     });
+    if (safeRecipientUid !== params.sender.uid) {
+      batch.set(doc(db, 'gifts', giftId), {
+        giftId,
+        senderUid: params.sender.uid,
+        senderName: clampStr(params.sender.displayName || 'Member', 50) || 'Member',
+        recipientUid: safeRecipientUid,
+        recipientName: safeRecipientName || 'Speaker',
+        roomId: params.room.roomId,
+        giftTypeId: clampStr(params.itemName.toLowerCase().replace(/[^a-z0-9_]/g, '_'), 40) || 'pkg_gift',
+        giftName: clampStr(params.itemName, 50) || 'Package Gift',
+        quantity: qty,
+        coinCost: 0,
+        charmAwarded,
+        receiverLuckPct: 0,
+        receiverRewardCoins: 0,
+        rewardClaimed: false,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     if (
       recipientPubRef &&
@@ -4829,7 +4920,7 @@ export function subscribeToFamilyChatMessages(
         markHealthy();
         const list: CloudFamilyChatMessage[] = snap.docs
           .map((d) => {
-            const data = d.data() as Record<string, unknown>;
+            const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
             const rawKind = String(data.kind || 'chat');
             const kind: 'chat' | 'system' | 'gift' =
               rawKind === 'system' || rawKind === 'gift' ? rawKind : 'chat';
@@ -4848,11 +4939,274 @@ export function subscribeToFamilyChatMessages(
               createdAt: tsToMs(data.createdAt) || Date.now(),
             };
           })
-          .sort((a, b) => a.createdAt - b.createdAt);
+          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
         onMessages(list);
       },
       onErr,
     ),
   );
 }
+
+// =========================================================================
+// User Support Tickets Listener, Chat Reports & Persistent World Chat
+// =========================================================================
+
+export function subscribeMySupportTickets(
+  uid: string,
+  onTickets: (tickets: SupportTicket[]) => void,
+): Unsubscribe {
+  const safeUid = uid.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid) {
+    onTickets([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'supportTickets'),
+    where('uid', '==', safeUid),
+    limit(50),
+  );
+  return resilientOnSnapshot('My support messages', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list: SupportTicket[] = snap.docs
+          .map((d) => {
+            const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+            return {
+              ticketId: String(data.ticketId || d.id),
+              uid: String(data.uid || ''),
+              displayName: String(data.displayName || 'Member'),
+              email: typeof data.email === 'string' ? data.email : undefined,
+              message: String(data.message || ''),
+              status: (data.status as 'pending' | 'resolved') || 'pending',
+              createdAt: tsToMs(data.createdAt) || Date.now(),
+              adminReply: typeof data.adminReply === 'string' ? data.adminReply : undefined,
+            };
+          })
+          .sort((a, b) => a.createdAt - b.createdAt || a.ticketId.localeCompare(b.ticketId));
+        onTickets(list);
+      },
+      onErr,
+    ),
+  );
+}
+
+export async function submitChatReport(params: {
+  reporter: UserAccount;
+  source: ChatReport['source'];
+  messageText: string;
+  reason: string;
+  targetUid?: string;
+  targetName?: string;
+  roomId?: string;
+  messageId?: string;
+}): Promise<ChatReport> {
+  const reportId = makeSafeId('rep');
+  const safeReason = clampStr(params.reason, 280);
+  const safeMessageText = clampStr(params.messageText, 500) || '[Reported conversation]';
+  if (!safeReason) throw new Error('Please provide a reason for this report.');
+
+  const payload: Record<string, unknown> = {
+    reportId,
+    source: params.source,
+    messageText: safeMessageText,
+    reason: safeReason,
+    reporterUid: params.reporter.uid,
+    reporterName: clampStr(params.reporter.displayName, 50) || 'Member',
+    status: 'open',
+    createdAt: serverTimestamp(),
+  };
+  if (params.targetUid) payload.targetUid = clampStr(params.targetUid, 128);
+  if (params.targetName) payload.targetName = clampStr(params.targetName, 50);
+  if (params.roomId) payload.roomId = clampStr(params.roomId, 80);
+  if (params.messageId) payload.messageId = clampStr(params.messageId, 80);
+
+  try {
+    await setDoc(doc(db, 'chatReports', reportId), payload);
+    return {
+      reportId,
+      source: params.source,
+      targetUid: params.targetUid,
+      targetName: params.targetName,
+      roomId: params.roomId,
+      messageId: params.messageId,
+      messageText: safeMessageText,
+      reason: safeReason,
+      reporterUid: params.reporter.uid,
+      reporterName: String(payload.reporterName),
+      status: 'open',
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `chatReports/${reportId}`);
+  }
+}
+
+export async function fetchAllChatReportsAdmin(): Promise<ChatReport[]> {
+  try {
+    const q = query(
+      collection(db, 'chatReports'),
+      where('status', 'in', ['open', 'resolved', 'dismissed']),
+      limit(120),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+        return {
+          reportId: String(data.reportId || d.id),
+          source: (data.source as ChatReport['source']) || 'room',
+          targetUid: typeof data.targetUid === 'string' ? data.targetUid : undefined,
+          targetName: typeof data.targetName === 'string' ? data.targetName : undefined,
+          roomId: typeof data.roomId === 'string' ? data.roomId : undefined,
+          messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
+          messageText: String(data.messageText || ''),
+          reason: String(data.reason || ''),
+          reporterUid: String(data.reporterUid || ''),
+          reporterName: String(data.reporterName || 'Member'),
+          status: (data.status as ChatReport['status']) || 'open',
+          adminNote: typeof data.adminNote === 'string' ? data.adminNote : undefined,
+          reviewedByUid: typeof data.reviewedByUid === 'string' ? data.reviewedByUid : undefined,
+          createdAt: tsToMs(data.createdAt) || Date.now(),
+          updatedAt: tsToMs(data.updatedAt),
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'chatReports');
+  }
+}
+
+export async function updateChatReportStatusAdmin(params: {
+  reportId: string;
+  status: 'resolved' | 'dismissed' | 'open';
+  reviewedByUid: string;
+  adminNote?: string;
+}): Promise<void> {
+  try {
+    const payload: Record<string, unknown> = {
+      status: params.status,
+      reviewedByUid: params.reviewedByUid,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.adminNote && params.adminNote.trim()) {
+      payload.adminNote = clampStr(params.adminNote, 240);
+    }
+    await updateDoc(doc(db, 'chatReports', params.reportId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `chatReports/${params.reportId}`);
+  }
+}
+
+export function createWorldMessageId(): string {
+  return makeSafeId('wmsg');
+}
+
+export async function postWorldChatMessage(params: {
+  sender: UserAccount;
+  text: string;
+  kind?: WorldMessage['kind'];
+  vipLevel?: number;
+  roomId?: string;
+  roomTitle?: string;
+  customMessageId?: string;
+}): Promise<WorldMessage> {
+  const cleanCustom = params.customMessageId
+    ? params.customMessageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72)
+    : '';
+  const messageId = cleanCustom || createWorldMessageId();
+  const safeText = clampStr(params.text, 300);
+  if (!safeText) throw new Error('Message cannot be empty.');
+  const safeSenderName = clampStr(params.sender.displayName, 50) || 'Player';
+  const safeKind: WorldMessage['kind'] =
+    params.kind === 'room_invite' || params.kind === 'game' || params.kind === 'system'
+      ? params.kind
+      : 'chat';
+
+  const payload: Record<string, unknown> = {
+    messageId,
+    senderUid: params.sender.uid,
+    senderName: safeSenderName,
+    kind: safeKind,
+    text: safeText,
+    createdAt: serverTimestamp(),
+  };
+  if (params.sender.photoURL && !params.sender.photoURL.startsWith('data:')) {
+    payload.senderPhoto = clampStr(params.sender.photoURL, 480);
+  }
+  if (typeof params.vipLevel === 'number' && Number.isFinite(params.vipLevel)) {
+    payload.vipLevel = Math.max(0, Math.min(12, Math.floor(params.vipLevel)));
+  }
+  if (params.roomId) {
+    payload.roomId = clampStr(params.roomId, 80);
+  }
+  if (params.roomTitle) {
+    payload.roomTitle = clampStr(params.roomTitle, 80);
+  }
+
+  try {
+    await setDoc(doc(db, 'worldMessages', messageId), payload);
+    return {
+      id: messageId,
+      senderUid: params.sender.uid,
+      senderName: safeSenderName,
+      senderPhoto: typeof payload.senderPhoto === 'string' ? payload.senderPhoto : undefined,
+      vipLevel: typeof payload.vipLevel === 'number' ? payload.vipLevel : undefined,
+      kind: safeKind,
+      text: safeText,
+      roomId: typeof payload.roomId === 'string' ? payload.roomId : undefined,
+      roomTitle: typeof payload.roomTitle === 'string' ? payload.roomTitle : undefined,
+      createdAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `worldMessages/${messageId}`);
+  }
+}
+
+export function subscribeToWorldChatMessages(
+  onMessages: (messages: WorldMessage[]) => void,
+): Unsubscribe {
+  const cutoff = Timestamp.fromMillis(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  const q = query(
+    collection(db, 'worldMessages'),
+    where('createdAt', '>=', cutoff),
+    orderBy('createdAt', 'desc'),
+    limit(80),
+  );
+  return resilientOnSnapshot('World chat', (markHealthy, onErr) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        markHealthy();
+        const list: WorldMessage[] = snap.docs
+          .map((d) => {
+            const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+            const rawKind = String(data.kind || 'chat');
+            const kind: WorldMessage['kind'] =
+              rawKind === 'room_invite' || rawKind === 'game' || rawKind === 'system'
+                ? rawKind
+                : 'chat';
+            return {
+              id: String(data.messageId || d.id),
+              senderUid: String(data.senderUid || ''),
+              senderName: String(data.senderName || 'Player'),
+              senderPhoto: typeof data.senderPhoto === 'string' ? data.senderPhoto : undefined,
+              vipLevel: typeof data.vipLevel === 'number' ? data.vipLevel : undefined,
+              kind,
+              text: String(data.text || ''),
+              roomId: typeof data.roomId === 'string' ? data.roomId : undefined,
+              roomTitle: typeof data.roomTitle === 'string' ? data.roomTitle : undefined,
+              createdAt: tsToMs(data.createdAt) || Date.now(),
+              pending: Boolean(d.metadata?.hasPendingWrites),
+            };
+          })
+          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+        onMessages(list);
+      },
+      onErr,
+    ),
+  );
+}
+
 

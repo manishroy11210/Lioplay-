@@ -74,13 +74,14 @@ import {
   revokeRoomAdmin,
   setRoomOwnerOnline,
   setRoomPresence,
-  submitSupportTicket,
+  submitChatReport,
   subscribeToRoomMembers,
   subscribeToRoomMessages,
   subscribeToRoomPresence,
   updateRoomDetails,
   updateRoomLiveSettings,
 } from '../lib/firestoreService';
+import { QuickEmojiPicker } from './QuickEmojiPicker';
 import { compressAvatarForCloud } from '../lib/imagePicker';
 import {
   awardBffTagExp,
@@ -574,6 +575,12 @@ export function VoiceRoomView({
   const [reactionsOpen, setReactionsOpen] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [reportMsgTarget, setReportMsgTarget] = useState<{
+    uid?: string;
+    name?: string;
+    messageId?: string;
+    text: string;
+  } | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [submittingReport, setSubmittingReport] = useState(false);
 
@@ -912,6 +919,8 @@ export function VoiceRoomView({
     audioBlocked,
     micError,
     localVolume,
+    voiceTransport,
+    rtcPeerCount,
     startMic,
     stopMic,
     toggleSpeaker,
@@ -2952,6 +2961,19 @@ export function VoiceRoomView({
           Tap to hear voice
         </button>
       )}
+      {!audioBlocked && !speakerMuted && (micActive || rtcPeerCount > 0) && (
+        <div
+          className="fixed top-14 right-3 z-30 pointer-events-none px-2 py-0.5 rounded-full bg-black/55 border border-white/10 text-[9px] font-bold text-[#A7F3D0] tracking-wide flex items-center gap-1"
+          title={voiceTransport === 'webrtc' ? 'Live WebRTC P2P Audio' : 'Live Relay Audio'}
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              voiceTransport === 'webrtc' ? 'bg-emerald-400 animate-pulse' : 'bg-[#F5B731]'
+            }`}
+          />
+          {voiceTransport === 'webrtc' ? `WebRTC · ${rtcPeerCount}` : 'Voice Live'}
+        </div>
+      )}
 
       {/* TOP HEADER (Screenshot Match: Back + [Level Crest | Title & ID] Pill + User Count + Menu) */}
       <header className="relative z-10 shrink-0 px-3 sm:px-5 pt-3 pb-1.5 flex items-center justify-between gap-2">
@@ -4123,6 +4145,26 @@ export function VoiceRoomView({
                         />
                       )}
                       <span className="break-words">: {m.text}</span>
+                      {m.kind === 'chat' && m.senderUid !== user.uid && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReportMsgTarget({
+                              uid: m.senderUid,
+                              name: m.senderName,
+                              messageId: m.id,
+                              text: m.text,
+                            });
+                            setReportReason('');
+                            setReportModalOpen(true);
+                          }}
+                          aria-label={`Report message from ${m.senderName}`}
+                          title="Report message"
+                          className="ml-1 inline-flex items-center justify-center p-0.5 rounded text-white/35 hover:text-[#FDA4AF] cursor-pointer"
+                        >
+                          <Flag className="w-2.5 h-2.5" />
+                        </button>
+                      )}
                     </span>
                   )}
                 </div>
@@ -4186,6 +4228,11 @@ export function VoiceRoomView({
               maxLength={240}
               placeholder="Write a message..."
               className="flex-1 min-h-[36px] px-3 bg-transparent text-xs text-[#F7F5F0] placeholder-[#8C8299] focus:outline-none"
+            />
+            <QuickEmojiPicker
+              popoverAlign="right"
+              buttonClassName="min-h-[32px] min-w-[32px] rounded-full bg-white/8 hover:bg-white/15 text-[#FDE68A] flex items-center justify-center cursor-pointer"
+              onSelect={(emoji) => setChatText((prev) => `${prev}${emoji}`.slice(0, 240))}
             />
             <button
               type="submit"
@@ -4637,6 +4684,8 @@ export function VoiceRoomView({
                   type="button"
                   onClick={() => {
                     setRoomMenuOpen(false);
+                    setReportMsgTarget(null);
+                    setReportReason('');
                     setReportModalOpen(true);
                   }}
                   className="flex flex-col items-center gap-1.5 text-[#F4F4F5] hover:text-[#FDA4AF] cursor-pointer"
@@ -5364,12 +5413,15 @@ export function VoiceRoomView({
       )}
 
       {/* ------------------------------------------------------------- */}
-      {/* REPORT ROOM MODAL */}
+      {/* REPORT ROOM / MESSAGE MODAL */}
       {/* ------------------------------------------------------------- */}
       {reportModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setReportModalOpen(false)}
+          onClick={() => {
+            setReportModalOpen(false);
+            setReportMsgTarget(null);
+          }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -5378,22 +5430,35 @@ export function VoiceRoomView({
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-[#F7F5F0] flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-[#FDA4AF]" />
-                Report Room
+                {reportMsgTarget ? 'Report Message' : 'Report Room'}
               </h3>
               <button
                 type="button"
-                onClick={() => setReportModalOpen(false)}
+                onClick={() => {
+                  setReportModalOpen(false);
+                  setReportMsgTarget(null);
+                }}
                 className="w-7 h-7 rounded-lg bg-white/8 flex items-center justify-center text-[#A9A4B2] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
+            {reportMsgTarget && (
+              <div className="rounded-xl bg-black/40 border border-white/10 p-2.5 text-[11px] text-[#C9C3D1]">
+                <span className="font-bold text-[#FDE68A]">{reportMsgTarget.name}: </span>
+                <span>{reportMsgTarget.text}</span>
+              </div>
+            )}
             <textarea
               value={reportReason}
               onChange={(e) => setReportReason(e.target.value)}
               rows={3}
               maxLength={240}
-              placeholder="Describe the issue with this room..."
+              placeholder={
+                reportMsgTarget
+                  ? 'Describe why you are reporting this message...'
+                  : 'Describe the issue with this room...'
+              }
               className="w-full p-3 rounded-xl bg-black/40 border border-white/10 text-xs text-[#F7F5F0] placeholder-[#8C8299] focus:outline-none focus:border-[#F43F5E]"
             />
             <button
@@ -5403,13 +5468,21 @@ export function VoiceRoomView({
                 if (!reportReason.trim()) return;
                 setSubmittingReport(true);
                 try {
-                  await submitSupportTicket(
-                    user,
-                    `Room Report [${room.roomId} / ${currentTitle}]: ${reportReason.trim()}`,
-                  );
+                  await submitChatReport({
+                    reporter: user,
+                    source: 'room',
+                    roomId: room.roomId,
+                    targetUid: reportMsgTarget?.uid,
+                    targetName: reportMsgTarget?.name || currentTitle,
+                    messageId: reportMsgTarget?.messageId,
+                    messageText:
+                      reportMsgTarget?.text || `Room [${room.roomId} / ${currentTitle}]`,
+                    reason: reportReason.trim(),
+                  });
                   setReportReason('');
+                  setReportMsgTarget(null);
                   setReportModalOpen(false);
-                  showNotice('Room report submitted to moderation team.');
+                  showNotice('Report submitted to admin moderation team.');
                 } catch {
                   showNotice('Failed to send report. Try again.');
                 } finally {

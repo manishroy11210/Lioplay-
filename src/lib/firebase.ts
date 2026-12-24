@@ -15,6 +15,7 @@ import {
   type Unsubscribe,
 } from '@firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { reportClientConnectionError } from './clientMonitor';
 
 const app = initializeApp(firebaseConfig);
 
@@ -102,6 +103,11 @@ export function resilientOnSnapshot(
           const isPermissionDenied =
             code === 'permission-denied' || err.message.includes('Missing or insufficient permissions');
           console.warn(`${label} live sync paused:`, err.message);
+          reportClientConnectionError({
+            source: 'firestore',
+            code: code || 'snapshot_error',
+            message: `${label}: ${err.message}`,
+          });
           onError?.(err);
           detach();
           if (isPermissionDenied && attempt >= 2) {
@@ -119,6 +125,11 @@ export function resilientOnSnapshot(
       const isPermissionDenied =
         code === 'permission-denied' || error.message.includes('Missing or insufficient permissions');
       console.warn(`${label} live sync attach failed:`, error.message);
+      reportClientConnectionError({
+        source: 'firestore',
+        code: code || 'snapshot_attach_error',
+        message: `${label}: ${error.message}`,
+      });
       onError?.(error);
       if (isPermissionDenied && attempt >= 2) {
         return;
@@ -196,6 +207,11 @@ export function handleFirestoreError(
     path,
   };
   console.error('Firestore Error:', JSON.stringify(errInfo));
+  reportClientConnectionError({
+    source: 'firestore',
+    code: operationType,
+    message: `${path || 'firestore'}: ${errInfo.error}`,
+  });
   throw new Error(JSON.stringify(errInfo));
 }
 

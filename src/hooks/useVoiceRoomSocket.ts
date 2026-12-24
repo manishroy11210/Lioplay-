@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { reportClientConnectionError } from '../lib/clientMonitor';
 import type {
   AuctionState,
   AuctionSubMode,
@@ -13,6 +14,20 @@ import type {
   UserAccount,
   UserRoomTagSummary,
 } from '../types';
+
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
+
+interface RtcPeerEntry {
+  pc: RTCPeerConnection;
+  sender: RTCRtpSender | null;
+  audioEl: HTMLAudioElement;
+  pendingIce: RTCIceCandidateInit[];
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  polite: boolean;
+}
 
 interface UseVoiceRoomSocketOptions {
   roomId: string | null;
@@ -282,11 +297,16 @@ export function useVoiceRoomSocket({
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
   const [localVolume, setLocalVolume] = useState(0);
+  const [rtcPeerCount, setRtcPeerCount] = useState(0);
+  const [voiceTransport, setVoiceTransport] = useState<'webrtc' | 'relay' | 'connecting'>('connecting');
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingPayloadsRef = useRef<string[]>([]);
   const clientIdRef = useRef<string>(`c_${Math.random().toString(36).slice(2, 10)}`);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const rtcPeersRef = useRef<Map<string, RtcPeerEntry>>(new Map());
+  const p2pConnectedSetRef = useRef<Set<string>>(new Set());
   const micActiveRef = useRef(false);
   const micStartingPromiseRef = useRef<Promise<boolean> | null>(null);
   const lastMicUnmuteSentAtRef = useRef(0);
@@ -362,6 +382,280 @@ export function useVoiceRoomSocket({
     }
   }, []);
 
+  const refreshRtcStats = useCallback((participantTotal?: number) => {
+    const p2pCount = p2pConnectedSetRef.current.size;
+    setRtcPeerCount(p2pCount);
+    const total = participantTotal ?? participantsRef.current.length;
+    if (p2pCount > 0) {
+      setVoiceTransport('webrtc');
+    } else if (wsRef.current?.readyState === WebSocket.OPEN) {
+      setVoiceTransport(total > 1 ? 'relay' : 'relay');
+    } else {
+      setVoiceTransport('connecting');
+    }
+  }, []);
+
+  const syncLocalTrackToPeers = useCallback((track: MediaStreamTrack | null) => {
+    for (const entry of rtcPeersRef.current.values()) {
+      if (entry.sender) {
+        entry.sender.replaceTrack(track).catch(() => {});
+      }
+    }
+  }, []);
+
+  const closeRtcPeer = useCallback(
+    (peerClientId: string, notifyServer = false) => {
+      const entry = rtcPeersRef.current.get(peerClientId);
+      if (entry) {
+        rtcPeersRef.current.delete(peerClientId);
+        try {
+          entry.pc.onicecandidate = null;
+          entry.pc.ontrack = null;
+          entry.pc.onconnectionstatechange = null;
+          entry.pc.oniceconnectionstatechange = null;
+          entry.pc.onnegotiationneeded = null;
+          entry.pc.close();
+        } catch {
+          // ignore
+        }
+        try {
+          entry.audioEl.pause();
+          entry.audioEl.srcObject = null;
+        } catch {
+          // ignore
+        }
+      }
+      if (p2pConnectedSetRef.current.delete(peerClientId) && notifyServer) {
+        sendRaw({ type: 'voice:p2p_state', peerClientId, connected: false });
+      }
+      refreshRtcStats();
+    },
+    [refreshRtcStats, sendRaw],
+  );
+
+  const closeAllRtcPeers = useCallback(() => {
+    for (const peerClientId of Array.from(rtcPeersRef.current.keys())) {
+      closeRtcPeer(peerClientId, false);
+    }
+    p2pConnectedSetRef.current.clear();
+    setRtcPeerCount(0);
+  }, [closeRtcPeer]);
+
+  const ensureRtcPeer = useCallback(
+    (peerClientId: string): RtcPeerEntry | null => {
+      if (typeof RTCPeerConnection === 'undefined') return null;
+      if (!peerClientId || peerClientId === clientIdRef.current) return null;
+      const existing = rtcPeersRef.current.get(peerClientId);
+      if (existing) return existing;
+
+      try {
+        const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+        const audioEl = new Audio();
+        audioEl.autoplay = true;
+        (audioEl as HTMLAudioElement & { playsInline: boolean }).playsInline = true;
+        audioEl.muted = speakerMutedRef.current;
+
+        const polite = clientIdRef.current > peerClientId;
+        let sender: RTCRtpSender | null = null;
+
+        try {
+          const liveTrack = localStreamRef.current?.getAudioTracks()[0];
+          const activeTrack =
+            liveTrack && liveTrack.readyState === 'live' && micActiveRef.current ? liveTrack : null;
+          if (activeTrack && localStreamRef.current) {
+            sender = pc.addTrack(activeTrack, localStreamRef.current);
+          } else {
+            const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            sender = transceiver.sender;
+          }
+        } catch {
+          // ignore transceiver creation errors
+        }
+
+        const entry: RtcPeerEntry = {
+          pc,
+          sender,
+          audioEl,
+          pendingIce: [],
+          makingOffer: false,
+          ignoreOffer: false,
+          polite,
+        };
+        rtcPeersRef.current.set(peerClientId, entry);
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            sendRaw({
+              type: 'webrtc:ice',
+              targetClientId: peerClientId,
+              payload: event.candidate.toJSON ? event.candidate.toJSON() : event.candidate,
+            });
+          }
+        };
+
+        pc.ontrack = (event) => {
+          const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
+          audioEl.srcObject = remoteStream;
+          audioEl.muted = speakerMutedRef.current;
+          if (!speakerMutedRef.current) {
+            audioEl.play().catch(() => {
+              setAudioBlocked(true);
+            });
+          }
+        };
+
+        const syncConnState = () => {
+          const cState = pc.connectionState;
+          const iState = pc.iceConnectionState;
+          const isNowConnected =
+            cState === 'connected' || iState === 'connected' || iState === 'completed';
+          const isNowBroken =
+            cState === 'failed' ||
+            cState === 'closed' ||
+            iState === 'failed' ||
+            iState === 'closed';
+
+          if (isNowConnected) {
+            if (!p2pConnectedSetRef.current.has(peerClientId)) {
+              p2pConnectedSetRef.current.add(peerClientId);
+              sendRaw({ type: 'voice:p2p_state', peerClientId, connected: true });
+              refreshRtcStats();
+            }
+          } else if (isNowBroken || cState === 'disconnected' || iState === 'disconnected') {
+            if (p2pConnectedSetRef.current.delete(peerClientId)) {
+              sendRaw({ type: 'voice:p2p_state', peerClientId, connected: false });
+              refreshRtcStats();
+            }
+            if (cState === 'failed' || iState === 'failed') {
+              reportClientConnectionError({
+                source: 'webrtc',
+                code: 'ice_failed_relay_fallback',
+                message: 'WebRTC peer ICE connection failed; switched to server PCM relay.',
+                roomId: roomId || undefined,
+              });
+            }
+          }
+        };
+
+        pc.onconnectionstatechange = syncConnState;
+        pc.oniceconnectionstatechange = syncConnState;
+
+        pc.onnegotiationneeded = async () => {
+          if (entry.polite) return;
+          try {
+            entry.makingOffer = true;
+            await pc.setLocalDescription();
+            if (pc.localDescription) {
+              sendRaw({
+                type: 'webrtc:offer',
+                targetClientId: peerClientId,
+                payload: pc.localDescription,
+              });
+            }
+          } catch {
+            // ignore transient offer error
+          } finally {
+            entry.makingOffer = false;
+          }
+        };
+
+        return entry;
+      } catch (err) {
+        reportClientConnectionError({
+          source: 'webrtc',
+          code: 'rtc_peer_create_failed',
+          message: err instanceof Error ? err.message : 'RTCPeerConnection unavailable',
+          roomId: roomId || undefined,
+        });
+        return null;
+      }
+    },
+    [refreshRtcStats, roomId, sendRaw],
+  );
+
+  const reconcileRtcPeers = useCallback(
+    (participants: RoomParticipant[]) => {
+      const validIds = new Set(
+        participants
+          .map((p) => p.clientId)
+          .filter((cid) => Boolean(cid) && cid !== clientIdRef.current),
+      );
+      for (const existingId of Array.from(rtcPeersRef.current.keys())) {
+        if (!validIds.has(existingId)) {
+          closeRtcPeer(existingId, false);
+        }
+      }
+      for (const peerClientId of validIds) {
+        ensureRtcPeer(peerClientId);
+      }
+      refreshRtcStats(participants.length);
+    },
+    [closeRtcPeer, ensureRtcPeer, refreshRtcStats],
+  );
+
+  const handleWebRtcSignal = useCallback(
+    async (
+      type: 'webrtc:offer' | 'webrtc:answer' | 'webrtc:ice',
+      fromClientId: string,
+      payload: unknown,
+    ) => {
+      if (!fromClientId || fromClientId === clientIdRef.current || !payload) return;
+      const entry = ensureRtcPeer(fromClientId);
+      if (!entry) return;
+      const { pc } = entry;
+
+      try {
+        if (type === 'webrtc:offer' || type === 'webrtc:answer') {
+          const desc = payload as RTCSessionDescriptionInit;
+          if (!desc || !desc.type) return;
+          const offerCollision =
+            desc.type === 'offer' && (entry.makingOffer || pc.signalingState !== 'stable');
+          entry.ignoreOffer = !entry.polite && offerCollision;
+          if (entry.ignoreOffer) return;
+
+          await pc.setRemoteDescription(desc);
+          if (desc.type === 'offer') {
+            const liveTrack = localStreamRef.current?.getAudioTracks()[0];
+            if (liveTrack && liveTrack.readyState === 'live' && micActiveRef.current && entry.sender) {
+              await entry.sender.replaceTrack(liveTrack).catch(() => {});
+            }
+            await pc.setLocalDescription();
+            if (pc.localDescription) {
+              sendRaw({
+                type: 'webrtc:answer',
+                targetClientId: fromClientId,
+                payload: pc.localDescription,
+              });
+            }
+          }
+          if (entry.pendingIce.length > 0 && pc.remoteDescription) {
+            const queued = entry.pendingIce.splice(0, entry.pendingIce.length);
+            for (const cand of queued) {
+              await pc.addIceCandidate(cand).catch(() => {});
+            }
+          }
+        } else if (type === 'webrtc:ice') {
+          const cand = payload as RTCIceCandidateInit;
+          if (!pc.remoteDescription) {
+            entry.pendingIce.push(cand);
+          } else {
+            await pc.addIceCandidate(cand).catch(() => {});
+          }
+        }
+      } catch (err) {
+        if (!entry.ignoreOffer) {
+          reportClientConnectionError({
+            source: 'webrtc',
+            code: 'signal_error',
+            message: err instanceof Error ? err.message : 'WebRTC signaling error',
+            roomId: roomId || undefined,
+          });
+        }
+      }
+    },
+    [ensureRtcPeer, roomId, sendRaw],
+  );
+
   const ensurePlaybackContext = useCallback((): AudioContext | null => {
     const AudioCtx = getAudioContextConstructor();
     if (!AudioCtx) return null;
@@ -427,6 +721,12 @@ export function useVoiceRoomSocket({
     if (isCtxPaused(audioCtxRef.current) && audioCtxRef.current !== pCtx) {
       audioCtxRef.current!.resume().catch(() => {});
     }
+    for (const entry of rtcPeersRef.current.values()) {
+      entry.audioEl.muted = speakerMutedRef.current;
+      if (!speakerMutedRef.current && entry.audioEl.srcObject && entry.audioEl.paused) {
+        entry.audioEl.play().catch(() => setAudioBlocked(true));
+      }
+    }
   }, [ensurePlaybackContext]);
 
   const handleCapturedFrame = useCallback(
@@ -479,6 +779,7 @@ export function useVoiceRoomSocket({
 
       const senderClientId = textDecoder.decode(new Uint8Array(data, 1, clientIdLen));
       if (!senderClientId || senderClientId === clientIdRef.current) return;
+      if (p2pConnectedSetRef.current.has(senderClientId)) return;
 
       const pcmOffset = 1 + clientIdLen;
       const pcmByteLen = data.byteLength - pcmOffset;
@@ -626,6 +927,7 @@ export function useVoiceRoomSocket({
   const releaseMic = useCallback(() => {
     micActiveRef.current = false;
     stopCapturePipeline();
+    syncLocalTrackToPeers(null);
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => {
         t.onended = null;
@@ -645,7 +947,7 @@ export function useVoiceRoomSocket({
     applyLocalMuteState(true);
     sendRaw({ type: 'seat:mute', muted: true });
     unlockAudio();
-  }, [applyLocalMuteState, sendRaw, stopCapturePipeline, unlockAudio]);
+  }, [applyLocalMuteState, sendRaw, stopCapturePipeline, syncLocalTrackToPeers, unlockAudio]);
 
   // Soft mute: keeps OS mic stream & AudioContext open so OFF -> ON is instant with zero glitch
   const stopMic = useCallback(() => {
@@ -836,6 +1138,7 @@ export function useVoiceRoomSocket({
         firstFrameAfterMicOnRef.current = true;
         lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
+        syncLocalTrackToPeers(existingTrack);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
         sendRaw({
@@ -860,7 +1163,14 @@ export function useVoiceRoomSocket({
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setMicError('Microphone API unavailable in this browser.');
+        const msg = 'Microphone API unavailable in this browser.';
+        setMicError(msg);
+        reportClientConnectionError({
+          source: 'mic',
+          code: 'media_devices_unavailable',
+          message: msg,
+          roomId: roomId || undefined,
+        });
         return false;
       }
 
@@ -915,6 +1225,7 @@ export function useVoiceRoomSocket({
         firstFrameAfterMicOnRef.current = true;
         lastVoicePacketAtRef.current = Date.now();
         setMicActive(true);
+        syncLocalTrackToPeers(audioTrack);
         applyLocalMuteState(false);
         lastMicUnmuteSentAtRef.current = Date.now();
         sendRaw({
@@ -937,10 +1248,17 @@ export function useVoiceRoomSocket({
 
         unlockAudio();
         return true;
-      } catch {
+      } catch (err) {
         micActiveRef.current = false;
         stopCapturePipeline();
-        setMicError('Mic permission denied — allow microphone in browser settings to speak.');
+        const errMsg = 'Mic permission denied — allow microphone in browser settings to speak.';
+        setMicError(errMsg);
+        reportClientConnectionError({
+          source: 'mic',
+          code: 'mic_permission_denied',
+          message: err instanceof Error ? err.message : errMsg,
+          roomId: roomId || undefined,
+        });
         setMicActive(false);
         applyLocalMuteState(true);
         return false;
@@ -956,9 +1274,11 @@ export function useVoiceRoomSocket({
     applyLocalMuteState,
     ensurePlaybackContext,
     releaseMic,
+    roomId,
     sendRaw,
     startCapturePipeline,
     stopCapturePipeline,
+    syncLocalTrackToPeers,
     unlockAudio,
   ]);
 
@@ -966,6 +1286,9 @@ export function useVoiceRoomSocket({
     setSpeakerMuted((prev) => {
       const next = !prev;
       speakerMutedRef.current = next;
+      for (const entry of rtcPeersRef.current.values()) {
+        entry.audioEl.muted = next;
+      }
       if (speakerGainRef.current && playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
         speakerGainRef.current.gain.setValueAtTime(
           next ? 0 : RELAY_OUTPUT_GAIN,
@@ -1010,10 +1333,20 @@ export function useVoiceRoomSocket({
     const initialState = buildInitialRoomState(roomId, hostUid, user, initialLiveStateRef.current);
     setRoomInitReceived(false);
     setWsLiveStateAt(0);
+    setVoiceTransport('connecting');
     setRoomState(initialState);
     seatsRef.current = initialState.seats;
     participantsRef.current = [];
     lastSeatIndexRef.current = hostUid === user.uid ? 0 : null;
+
+    fetch('/api/rtc-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          iceServersRef.current = data.iceServers;
+        }
+      })
+      .catch(() => {});
 
     let unmounted = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1069,6 +1402,7 @@ export function useVoiceRoomSocket({
       seatsRef.current = nextSeats;
       if (Array.isArray(nextState.participants)) {
         participantsRef.current = nextState.participants;
+        reconcileRtcPeers(nextState.participants);
       }
       setRoomState({ ...nextState, seats: nextSeats });
     };
@@ -1218,10 +1552,21 @@ export function useVoiceRoomSocket({
           const remoteClientId = String(msg.clientId || '');
           if (remoteClientId) {
             nextPlayTimeBySenderRef.current.delete(remoteClientId);
+            closeRtcPeer(remoteClientId, false);
           }
           if (msg.state) {
             applyRoomState(msg.state as RoomLiveState);
           }
+          return;
+        }
+
+        if (type === 'webrtc:offer' || type === 'webrtc:answer' || type === 'webrtc:ice') {
+          const fromClientId = String(msg.fromClientId || '');
+          void handleWebRtcSignal(
+            type as 'webrtc:offer' | 'webrtc:answer' | 'webrtc:ice',
+            fromClientId,
+            msg.payload,
+          );
           return;
         }
 
@@ -1349,11 +1694,19 @@ export function useVoiceRoomSocket({
         }
         if (unmounted) return;
         setConnected(false);
+        setVoiceTransport('connecting');
+        closeAllRtcPeers();
         nextPlayTimeBySenderRef.current.clear();
         reconnectTimer = setTimeout(connect, 1500);
       };
 
       ws.onerror = () => {
+        reportClientConnectionError({
+          source: 'websocket',
+          code: 'room_ws_disconnected',
+          message: 'Voice room WebSocket encountered a connection error and will reconnect.',
+          roomId: roomId || undefined,
+        });
         ws.close();
       };
     };
@@ -1390,6 +1743,7 @@ export function useVoiceRoomSocket({
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       releaseMic();
+      closeAllRtcPeers();
       if (playbackCtxRef.current) {
         playbackCtxRef.current.onstatechange = null;
         playbackCtxRef.current.close().catch(() => {});
@@ -1413,7 +1767,11 @@ export function useVoiceRoomSocket({
     roomId,
     hostUid,
     user?.uid,
+    closeAllRtcPeers,
+    closeRtcPeer,
+    handleWebRtcSignal,
     playRelayPcmFrame,
+    reconcileRtcPeers,
     releaseMic,
     sendRaw,
   ]);
@@ -1776,6 +2134,8 @@ export function useVoiceRoomSocket({
     audioBlocked,
     micError,
     localVolume,
+    rtcPeerCount,
+    voiceTransport,
     startMic,
     stopMic,
     clearMicError,
