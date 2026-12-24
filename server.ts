@@ -279,9 +279,22 @@ interface RoomLiveState {
 
 // Seat 0 = Owner Seat, Seats 1-9 = 9 Stage Seats, Seat 10 = Owner Side Seat
 const MAX_SEATS = 11;
+const MULTIPLAYER_GLOBAL_VOICE_ROOM_ID = 'multiplayer_global_voice';
+const MAX_GLOBAL_VOICE_SEATS = 24;
 const MAX_VOICE_FRAME_BYTES = 16384;
 const MAX_VOICE_BACKPRESSURE_BYTES = 524288;
 const rooms = new Map<string, RoomLiveState>();
+let onGlobalVoiceChanged: (() => void) | null = null;
+
+function getMaxSeatsForRoom(roomId: string): number {
+  return roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID ? MAX_GLOBAL_VOICE_SEATS : MAX_SEATS;
+}
+
+function notifyIfGlobalVoice(roomId: string) {
+  if (roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID && onGlobalVoiceChanged) {
+    onGlobalVoiceChanged();
+  }
+}
 
 function extractYoutubeVideoId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -488,6 +501,7 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const summary: Record<string, { speakers: number; listeners: number; userIds: string[] }> = {};
     for (const [roomId, room] of rooms.entries()) {
+      if (roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID) continue;
       const userIds = Array.from(
         new Set(Array.from(room.participants.values()).map((p) => p.userId)),
       );
@@ -511,10 +525,14 @@ async function startServer() {
         vipLevel: p.vipLevel || 0,
       });
     }
+    const voiceSummary = getLobbyVoiceSummary();
     res.json({
       onlineCount: uniqueUsers.size,
       users: Array.from(uniqueUsers.values()),
       messageCount: worldMessages.length,
+      voiceCount: voiceSummary.voiceCount,
+      speakerCount: voiceSummary.speakerCount,
+      seatedCount: voiceSummary.seatedCount,
     });
   });
 
@@ -806,6 +824,28 @@ async function startServer() {
     };
   }
 
+  function getLobbyVoiceSummary() {
+    const globalRoom = rooms.get(MULTIPLAYER_GLOBAL_VOICE_ROOM_ID);
+    if (!globalRoom) {
+      return {
+        voiceCount: 0,
+        speakerCount: 0,
+        seatedCount: 0,
+        speakingNames: [] as string[],
+      };
+    }
+    const uniqueUids = new Set(Array.from(globalRoom.participants.values()).map((p) => p.userId));
+    return {
+      voiceCount: uniqueUids.size,
+      speakerCount: globalRoom.seats.filter((s) => !s.muted).length,
+      seatedCount: globalRoom.seats.length,
+      speakingNames: globalRoom.seats
+        .filter((s) => s.speaking && !s.muted)
+        .map((s) => s.displayName)
+        .slice(0, 6),
+    };
+  }
+
   function serializeLobbySnapshot() {
     return {
       onlinePlayers: getLobbyOnlinePlayers(),
@@ -813,6 +853,7 @@ async function startServer() {
       ttt: tttState,
       dice: diceState,
       quiz: serializeQuiz(),
+      voiceSummary: getLobbyVoiceSummary(),
     };
   }
 
@@ -824,6 +865,13 @@ async function startServer() {
       }
     }
   }
+
+  onGlobalVoiceChanged = () => {
+    broadcastLobby({
+      type: 'lobby:voice_presence',
+      voiceSummary: getLobbyVoiceSummary(),
+    });
+  };
 
   function pushWorldMessage(msg: WorldChatMsg) {
     worldMessages.push(msg);
@@ -1159,7 +1207,8 @@ async function startServer() {
 
     const cleanup = () => {
       if (!activeRoomId || !activeClientId) return;
-      const room = rooms.get(activeRoomId);
+      const closedRoomId = activeRoomId;
+      const room = rooms.get(closedRoomId);
       if (!room) {
         activeClientId = null;
         activeRoomId = null;
@@ -1192,8 +1241,9 @@ async function startServer() {
         });
       }
       if (room.participants.size === 0 && room.seats.length === 0) {
-        rooms.delete(activeRoomId);
+        rooms.delete(closedRoomId);
       }
+      notifyIfGlobalVoice(closedRoomId);
       activeClientId = null;
       activeRoomId = null;
     };
@@ -1267,7 +1317,7 @@ async function startServer() {
         if (!roomId || !clientId || !userId) return;
 
         const room = getOrCreateRoom(roomId);
-        if (hostUid && !room.hostUid) {
+        if (roomId !== MULTIPLAYER_GLOBAL_VOICE_ROOM_ID && hostUid && !room.hostUid) {
           room.hostUid = hostUid;
         }
 
@@ -1488,6 +1538,7 @@ async function startServer() {
             clientId,
           );
         }
+        notifyIfGlobalVoice(roomId);
         return;
       }
 
@@ -1529,8 +1580,9 @@ async function startServer() {
 
       if (type === 'seat:claim') {
         const seatIndex = Number(msg.seatIndex);
-        if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= MAX_SEATS) return;
-        if (seatIndex === 10 && !room.sideSeatEnabled) return;
+        const maxSeats = getMaxSeatsForRoom(room.roomId);
+        if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= maxSeats) return;
+        if (seatIndex === 10 && room.roomId !== MULTIPLAYER_GLOBAL_VOICE_ROOM_ID && !room.sideSeatEnabled) return;
         if (room.hostUid) {
           const isRoomOwner = sender.userId === room.hostUid;
           if (!isRoomOwner && seatIndex === 0) return;
@@ -1563,12 +1615,14 @@ async function startServer() {
         });
         room.seats.sort((a, b) => a.seatIndex - b.seatIndex);
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        notifyIfGlobalVoice(room.roomId);
         return;
       }
 
       if (type === 'seat:leave') {
         room.seats = room.seats.filter((s) => s.userId !== sender.userId);
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        notifyIfGlobalVoice(room.roomId);
         return;
       }
 
@@ -1576,18 +1630,27 @@ async function startServer() {
         const requestedMuted = Boolean(msg.muted);
         const isModMuted = room.modMutedUids.has(sender.userId);
         const muted = isModMuted ? true : requestedMuted;
+        const maxSeats = getMaxSeatsForRoom(room.roomId);
         let seat = room.seats.find((s) => s.userId === sender.userId);
-        if (!seat && !muted && Number.isInteger(Number(msg.seatIndex))) {
-          const desiredSeat = Number(msg.seatIndex);
-          const isRoomOwner = Boolean(room.hostUid && sender.userId === room.hostUid);
-          const allowed =
-            desiredSeat >= 0 &&
-            desiredSeat < MAX_SEATS &&
-            (desiredSeat !== 10 || room.sideSeatEnabled) &&
-            !room.lockedSeats.has(desiredSeat) &&
-            (!room.hostUid || (isRoomOwner ? desiredSeat === 0 : desiredSeat !== 0)) &&
-            !room.seats.some((s) => s.seatIndex === desiredSeat && s.userId !== sender.userId);
-          if (allowed) {
+        if (!seat && !muted) {
+          let desiredSeat = Number.isInteger(Number(msg.seatIndex)) ? Number(msg.seatIndex) : -1;
+          const isSeatFree = (idx: number) =>
+            idx >= 0 &&
+            idx < maxSeats &&
+            (idx !== 10 || room.roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID || room.sideSeatEnabled) &&
+            !room.lockedSeats.has(idx) &&
+            (!room.hostUid || (sender.userId === room.hostUid ? idx === 0 : idx !== 0)) &&
+            !room.seats.some((s) => s.seatIndex === idx && s.userId !== sender.userId);
+
+          if (!isSeatFree(desiredSeat) && room.roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID) {
+            for (let idx = 0; idx < maxSeats; idx += 1) {
+              if (isSeatFree(idx)) {
+                desiredSeat = idx;
+                break;
+              }
+            }
+          }
+          if (isSeatFree(desiredSeat)) {
             seat = {
               seatIndex: desiredSeat,
               userId: sender.userId,
@@ -1611,6 +1674,7 @@ async function startServer() {
             }
           }
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+          notifyIfGlobalVoice(room.roomId);
         }
         return;
       }
@@ -1842,6 +1906,7 @@ async function startServer() {
             userId: sender.userId,
             speaking,
           });
+          notifyIfGlobalVoice(room.roomId);
         }
         return;
       }

@@ -6,17 +6,23 @@ import {
   Flag,
   Gamepad2,
   Globe,
+  Headphones,
   HelpCircle,
   MessageCircle,
   Mic,
+  MicOff,
+  PhoneOff,
   Radio,
   RotateCcw,
   Send,
   Sparkles,
   Trophy,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
+import { useVoiceRoomSocket } from '../hooks/useVoiceRoomSocket';
 import { COVER_IMAGES } from '../lib/catalog';
 import {
   createWorldMessageId,
@@ -112,6 +118,15 @@ interface MultiplayerHubProps {
 
 const LION_LOGO = '/assets/aistudio/75249b58a19241f60e4f5ec4ad3b80c4_895d5d41.jpg';
 const DICE_FACES = ['⚀', '⚁', '⚂', '⚃', '⚄', '⚅'];
+const MULTIPLAYER_GLOBAL_VOICE_ROOM_ID = 'multiplayer_global_voice';
+const MAX_GLOBAL_VOICE_SEATS = 24;
+
+interface LobbyVoiceSummary {
+  voiceCount: number;
+  speakerCount: number;
+  seatedCount: number;
+  speakingNames: string[];
+}
 
 export function MultiplayerHub({
   user,
@@ -163,11 +178,25 @@ export function MultiplayerHub({
   });
   const [myQuizChoice, setMyQuizChoice] = useState<number | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
+  const [voiceJoined, setVoiceJoined] = useState(false);
+  const [voiceSummary, setVoiceSummary] = useState<LobbyVoiceSummary>({
+    voiceCount: 0,
+    speakerCount: 0,
+    seatedCount: 0,
+    speakingNames: [],
+  });
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectRef = useRef<number | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const unmountedRef = useRef(false);
+  const wantAutoSeatRef = useRef(false);
+
+  const voice = useVoiceRoomSocket({
+    roomId: voiceJoined ? MULTIPLAYER_GLOBAL_VOICE_ROOM_ID : null,
+    user,
+    vipLevel,
+  });
 
   const messages = useMemo(() => {
     const map = new Map<string, WorldChatMsg>();
@@ -237,8 +266,11 @@ export function MultiplayerHub({
             if (data.ttt) setTtt(data.ttt);
             if (data.dice) setDice(data.dice);
             if (data.quiz) setQuiz(data.quiz);
+            if (data.voiceSummary) setVoiceSummary(data.voiceSummary);
           } else if (data.type === 'lobby:presence') {
             if (Array.isArray(data.onlinePlayers)) setOnlinePlayers(data.onlinePlayers);
+          } else if (data.type === 'lobby:voice_presence' && data.voiceSummary) {
+            setVoiceSummary(data.voiceSummary);
           } else if (data.type === 'world:message' && data.message) {
             setLiveMessages((prev) => {
               if (prev.some((m) => m.id === data.message.id)) return prev;
@@ -316,6 +348,129 @@ export function MultiplayerHub({
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
   }, [messages.length, activeTab]);
+
+  // Auto-claim first open voice seat when user joins Server Voice
+  useEffect(() => {
+    if (!voiceJoined || !voice.roomInitReceived || !wantAutoSeatRef.current) return;
+    wantAutoSeatRef.current = false;
+    const alreadySeated = voice.roomState.seats.some((s) => s.userId === user.uid);
+    if (alreadySeated) return;
+    const taken = new Set(voice.roomState.seats.map((s) => s.seatIndex));
+    for (let i = 0; i < MAX_GLOBAL_VOICE_SEATS; i += 1) {
+      if (!taken.has(i) && !voice.roomState.lockedSeats.includes(i)) {
+        voice.claimSeat(i, { startUnmuted: voice.micActive });
+        break;
+      }
+    }
+  }, [
+    voiceJoined,
+    voice.roomInitReceived,
+    voice.roomState.seats,
+    voice.roomState.lockedSeats,
+    voice.micActive,
+    voice.claimSeat,
+    user.uid,
+  ]);
+
+  const myVoiceSeat = useMemo(
+    () => voice.roomState.seats.find((s) => s.userId === user.uid) || null,
+    [voice.roomState.seats, user.uid],
+  );
+
+  const uniqueVoiceParticipants = useMemo(() => {
+    const map = new Map<
+      string,
+      { userId: string; displayName: string; photoURL?: string; vipLevel?: number }
+    >();
+    for (const p of voice.roomState.participants || []) {
+      map.set(p.userId, p);
+    }
+    return Array.from(map.values());
+  }, [voice.roomState.participants]);
+
+  const voiceListeners = useMemo(() => {
+    const seatedUids = new Set(voice.roomState.seats.map((s) => s.userId));
+    return uniqueVoiceParticipants.filter((p) => !seatedUids.has(p.userId));
+  }, [uniqueVoiceParticipants, voice.roomState.seats]);
+
+  const serverVoiceLiveCount = voiceJoined
+    ? Math.max(uniqueVoiceParticipants.length, voice.roomState.seats.length)
+    : voiceSummary.voiceCount;
+
+  const findOpenVoiceSeat = () => {
+    const taken = new Set(voice.roomState.seats.map((s) => s.seatIndex));
+    for (let i = 0; i < MAX_GLOBAL_VOICE_SEATS; i += 1) {
+      if (!taken.has(i) && !voice.roomState.lockedSeats.includes(i)) {
+        return i;
+      }
+    }
+    return null;
+  };
+
+  const handleJoinServerVoice = async (withMic: boolean) => {
+    wantAutoSeatRef.current = withMic;
+    setVoiceJoined(true);
+    voice.unlockAudio();
+    if (withMic && !voice.micActive) {
+      const ok = await voice.startMic();
+      if (!ok) {
+        onToast?.('Microphone allow karein ya Listener mode me sunein.');
+      }
+    }
+  };
+
+  const handleToggleServerMic = async () => {
+    if (!voiceJoined) {
+      await handleJoinServerVoice(true);
+      return;
+    }
+    voice.unlockAudio();
+    if (voice.micActive) {
+      voice.stopMic();
+      return;
+    }
+    if (!myVoiceSeat) {
+      const openSeat = findOpenVoiceSeat();
+      if (openSeat !== null) {
+        voice.claimSeat(openSeat, { startUnmuted: true });
+      }
+    }
+    await voice.startMic();
+  };
+
+  const handleLeaveServerVoice = () => {
+    wantAutoSeatRef.current = false;
+    voice.stopMic();
+    voice.leaveSeat();
+    setVoiceJoined(false);
+  };
+
+  const handleInviteWorldToServerVoice = () => {
+    const text = 'Live Server Voice Call chal raha hai! Sab log yahan mic ON karke live baat karein 🎙️🔊';
+    const msgId = createWorldMessageId();
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'world:send',
+          kind: 'room_invite',
+          roomId: MULTIPLAYER_GLOBAL_VOICE_ROOM_ID,
+          roomTitle: 'Live Server Voice',
+          text,
+          messageId: msgId,
+        }),
+      );
+    }
+    postWorldChatMessage({
+      sender: user,
+      text,
+      kind: 'room_invite',
+      vipLevel,
+      roomId: MULTIPLAYER_GLOBAL_VOICE_ROOM_ID,
+      roomTitle: 'Live Server Voice',
+      customMessageId: msgId,
+    }).catch(() => {});
+    onToast?.('Server Voice invite World Chat me share ho gaya!');
+  };
 
   const sendEvent = (payload: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -436,7 +591,11 @@ export function MultiplayerHub({
         {[
           { id: 'chat' as const, label: 'World Chat', Icon: Globe },
           { id: 'games' as const, label: 'Play Games', Icon: Gamepad2 },
-          { id: 'voice' as const, label: 'Voice Talk', Icon: Mic },
+          {
+            id: 'voice' as const,
+            label: serverVoiceLiveCount > 0 ? `Voice (${serverVoiceLiveCount})` : 'Voice Talk',
+            Icon: Mic,
+          },
           { id: 'online' as const, label: `Online (${onlinePlayers.length})`, Icon: Users },
         ].map(({ id, label, Icon }) => {
           const active = activeTab === id;
@@ -457,6 +616,125 @@ export function MultiplayerHub({
           );
         })}
       </nav>
+
+      {/* Persistent Live Multiplayer Server Voice Bar (works across World Chat, Games & Voice Tab) */}
+      <div className="px-3 py-2 bg-gradient-to-r from-[#1A2520] via-[#1B162B] to-[#23162D] border-b border-emerald-400/20 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('voice')}
+            className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-all ${
+              voiceJoined && voice.micActive && voice.localVolume > 0.02
+                ? 'bg-emerald-500 text-white ring-2 ring-emerald-300 animate-pulse'
+                : voiceJoined
+                  ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                  : 'bg-[#F5B731]/20 text-[#FDE68A] border border-[#F5B731]/40'
+            }`}
+            title="Open Server Voice Lounge"
+          >
+            <Headphones className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('voice')}
+            className="min-w-0 text-left cursor-pointer"
+          >
+            <p className="text-[11.5px] font-extrabold text-white truncate flex items-center gap-1.5">
+              <span>Server Live Voice</span>
+              {voiceJoined ? (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-300 text-[9px] font-bold">
+                  {voice.connected
+                    ? voice.rtcPeerCount > 0
+                      ? `WebRTC P2P (${voice.rtcPeerCount})`
+                      : 'Voice Connected'
+                    : 'Connecting...'}
+                </span>
+              ) : serverVoiceLiveCount > 0 ? (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-300 text-[9px] font-bold">
+                  {serverVoiceLiveCount} Live
+                </span>
+              ) : null}
+            </p>
+            <p className="text-[10px] text-[#C8C2D4] truncate">
+              {voiceJoined
+                ? voice.micError
+                  ? voice.micError
+                  : voice.micActive
+                    ? 'Mic ON — Sabhi connected players aapki awaaz sun sakte hain'
+                    : 'Listening live — Mic ON karke baat karein'
+                : voiceSummary.speakingNames.length > 0
+                  ? `Speaking: ${voiceSummary.speakingNames.join(', ')}`
+                  : 'Game khelte ya chat karte waqt live voice par baat karein'}
+            </p>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!voiceJoined ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleJoinServerVoice(false)}
+                className="px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[#E5E0EE] text-[10.5px] font-bold cursor-pointer"
+              >
+                Listen
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleJoinServerVoice(true)}
+                className="px-3 py-1.5 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-[10.5px] font-extrabold flex items-center gap-1 cursor-pointer shadow"
+              >
+                <Mic className="w-3.5 h-3.5" />
+                Join &amp; Talk
+              </button>
+            </>
+          ) : (
+            <>
+              {voice.audioBlocked && (
+                <button
+                  type="button"
+                  onClick={() => voice.unlockAudio()}
+                  className="px-2.5 py-1.5 rounded-full bg-amber-500 text-[#140E07] text-[10px] font-extrabold animate-pulse cursor-pointer"
+                >
+                  Tap to Hear
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleToggleServerMic()}
+                className={`px-2.5 py-1.5 rounded-full text-[10.5px] font-extrabold flex items-center gap-1 cursor-pointer transition-all ${
+                  voice.micActive
+                    ? 'bg-emerald-500 text-white shadow'
+                    : 'bg-white/10 hover:bg-white/20 text-[#FDE68A]'
+                }`}
+              >
+                {voice.micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                {voice.micActive ? 'Mic ON' : 'Unmute'}
+              </button>
+              <button
+                type="button"
+                onClick={() => voice.toggleSpeaker()}
+                title={voice.speakerMuted ? 'Unmute Speaker' : 'Mute Speaker'}
+                className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
+                  voice.speakerMuted
+                    ? 'bg-rose-500/25 text-rose-300 border border-rose-400/40'
+                    : 'bg-white/10 text-white hover:bg-white/20'
+                }`}
+              >
+                {voice.speakerMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleLeaveServerVoice}
+                title="Leave Server Voice"
+                className="w-8 h-8 rounded-full bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 flex items-center justify-center cursor-pointer"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
 
       {/* ============ 1. WORLD CHAT ============ */}
       {activeTab === 'chat' && (
@@ -568,7 +846,10 @@ export function MultiplayerHub({
                           <button
                             type="button"
                             onClick={() => {
-                              if (matchedRoom) {
+                              if (m.roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID) {
+                                setActiveTab('voice');
+                                void handleJoinServerVoice(true);
+                              } else if (matchedRoom) {
                                 onClose();
                                 onSelectRoom(matchedRoom);
                               } else {
@@ -578,7 +859,15 @@ export function MultiplayerHub({
                             className="w-full py-1.5 rounded-xl bg-emerald-500 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
                           >
                             <Mic className="w-3.5 h-3.5" />
-                            <span>{matchedRoom ? `Join ${matchedRoom.title}` : 'Browse Voice Rooms'}</span>
+                            <span>
+                              {m.roomId === MULTIPLAYER_GLOBAL_VOICE_ROOM_ID
+                                ? voiceJoined
+                                  ? 'Open Server Voice'
+                                  : 'Join Server Voice'
+                                : matchedRoom
+                                  ? `Join ${matchedRoom.title}`
+                                  : 'Browse Voice Rooms'}
+                            </span>
                           </button>
                         </div>
                       ) : (
@@ -981,67 +1270,347 @@ export function MultiplayerHub({
         </div>
       )}
 
-      {/* ============ 3. VOICE TALK (Live Voice Rooms) ============ */}
+      {/* ============ 3. VOICE TALK (Live Multiplayer Server Voice + Voice Rooms) ============ */}
       {activeTab === 'voice' && (
-        <div className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-extrabold text-white">Live Voice Rooms</h2>
-              <p className="text-[11px] text-[#B9B2C6]">Mic seat par baith kar live baat karein</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                if (myRoom) {
-                  onSelectRoom(myRoom);
-                } else {
-                  onOpenCreateRoom();
-                }
-              }}
-              className="px-3.5 py-2 rounded-full bg-gradient-to-r from-[#F5B731] to-[#D97706] text-[#140E07] text-xs font-extrabold cursor-pointer"
-            >
-              {myRoom ? 'My Room' : '+ Create Room'}
-            </button>
-          </div>
+        <div className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-5">
+          {/* Section A: Multiplayer Server Live Voice Lounge */}
+          <section className="rounded-3xl bg-gradient-to-br from-[#142923] via-[#1B1326] to-[#23152A] border border-emerald-400/30 p-4 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-extrabold text-white flex items-center gap-1.5">
+                    <Headphones className="w-4.5 h-4.5 text-emerald-400" />
+                    <span>Live Server Voice Channel</span>
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
+                    {voiceJoined
+                      ? voice.voiceTransport === 'webrtc'
+                        ? 'WebRTC HD'
+                        : voice.voiceTransport === 'relay'
+                          ? 'Live Audio'
+                          : 'Connecting'
+                      : `${serverVoiceLiveCount} Live`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#C8C2D4]">
+                  Yahan join karke sabhi multiplayer players ke saath live voice chat karein (24 mic seats + unlimited listeners)
+                </p>
+              </div>
 
-          {rooms.length === 0 ? (
-            <div className="py-16 text-center space-y-2.5">
-              <Mic className="w-10 h-10 text-[#F5B731]/60 mx-auto" />
-              <p className="text-sm font-bold text-white">No active voice rooms yet</p>
-              <p className="text-xs text-[#A9A4B2]">Create a room to start talking live with everyone!</p>
+              <button
+                type="button"
+                onClick={handleInviteWorldToServerVoice}
+                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[#FDE68A] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                Invite All
+              </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {rooms.map((r) => (
+
+            {voice.micError && (
+              <div className="rounded-2xl bg-rose-500/15 border border-rose-400/35 px-3 py-2 flex items-center justify-between gap-2 text-xs text-rose-200">
+                <span>{voice.micError}</span>
                 <button
-                  key={r.roomId}
                   type="button"
-                  onClick={() => {
-                    onClose();
-                    onSelectRoom(r);
-                  }}
-                  className="rounded-2xl bg-[#1E1324] border border-white/10 hover:border-[#F5B731]/50 p-3 flex items-center gap-3 text-left cursor-pointer transition-all"
+                  onClick={voice.clearMicError}
+                  className="text-[10px] font-bold underline cursor-pointer shrink-0"
                 >
-                  <img
-                    src={COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
-                    alt={r.title}
-                    referrerPolicy="no-referrer"
-                    className="w-14 h-14 rounded-xl object-cover shrink-0"
-                  />
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <p className="text-sm font-bold text-white truncate">{r.title}</p>
-                    <p className="text-[11px] text-[#B9B2C6] truncate">
-                      Host: {r.hostName} · {r.category}
-                    </p>
-                    <p className="text-[10.5px] font-bold text-emerald-400">
-                      Tap to join voice stage
-                    </p>
-                  </div>
+                  Dismiss
                 </button>
-              ))}
+              </div>
+            )}
+
+            {!voiceJoined ? (
+              <div className="rounded-2xl bg-black/25 border border-white/10 p-4 text-center space-y-3">
+                <div className="w-12 h-12 rounded-full bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center mx-auto text-emerald-300">
+                  <Mic className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-extrabold text-white">
+                    {serverVoiceLiveCount > 0
+                      ? `${serverVoiceLiveCount} player abhi live baat kar rahe hain`
+                      : 'Multiplayer Server Voice Call Ready hai'}
+                  </p>
+                  <p className="text-[11px] text-[#B9B2C6] max-w-sm mx-auto">
+                    Join &amp; Talk dabate hi aapka mic aur speaker live server se jud jayega — game khelte ya world chat karte waqt bhi voice ON rahegi.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleJoinServerVoice(true)}
+                    className="px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shadow-lg hover:brightness-110"
+                  >
+                    <Mic className="w-4 h-4" />
+                    Join &amp; Talk (Mic ON)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleJoinServerVoice(false)}
+                    className="px-4 py-2.5 rounded-2xl bg-white/10 hover:bg-white/20 text-[#F7F5F0] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Headphones className="w-4 h-4" />
+                    Join as Listener
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3.5">
+                {/* Control Bar inside Lounge */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleServerMic()}
+                    className={`flex-1 min-w-[140px] py-2.5 px-3 rounded-2xl text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                      voice.micActive
+                        ? 'bg-emerald-500 text-white shadow-md'
+                        : 'bg-[#F5B731] text-[#140E07] hover:brightness-110'
+                    }`}
+                  >
+                    {voice.micActive ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                    {voice.micActive ? 'Mic ON (Tap to Mute)' : 'Turn Mic ON'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => voice.toggleSpeaker()}
+                    className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                      voice.speakerMuted
+                        ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                        : 'bg-white/10 text-white hover:bg-white/20'
+                    }`}
+                  >
+                    {voice.speakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                    {voice.speakerMuted ? 'Speaker Muted' : 'Speaker ON'}
+                  </button>
+
+                  {myVoiceSeat ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        voice.stopMic();
+                        voice.leaveSeat();
+                      }}
+                      className="py-2.5 px-3 rounded-2xl bg-white/10 hover:bg-white/20 text-[#E5E0EE] text-xs font-bold cursor-pointer"
+                    >
+                      Step Down
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const openSeat = findOpenVoiceSeat();
+                        if (openSeat !== null) {
+                          voice.claimSeat(openSeat, { startUnmuted: true });
+                          void voice.startMic();
+                        } else {
+                          onToast?.('All 24 mic seats are currently full.');
+                        }
+                      }}
+                      className="py-2.5 px-3 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold cursor-pointer"
+                    >
+                      Take Mic Seat
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleLeaveServerVoice}
+                    className="py-2.5 px-3.5 rounded-2xl bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <PhoneOff className="w-3.5 h-3.5" />
+                    Leave Call
+                  </button>
+                </div>
+
+                {/* Live Mic Grid (occupied seats + quick join open slots) */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-[#C8C2D4]">
+                    <span className="font-bold text-[#FDE68A]">
+                      Active Speakers ({voice.roomState.seats.length} / {MAX_GLOBAL_VOICE_SEATS})
+                    </span>
+                    <span>
+                      {uniqueVoiceParticipants.length} total connected
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                    {Array.from(
+                      { length: Math.min(MAX_GLOBAL_VOICE_SEATS, Math.max(8, voice.roomState.seats.length + 4)) },
+                      (_, idx) => idx,
+                    ).map((seatIdx) => {
+                      const seat = voice.roomState.seats.find((s) => s.seatIndex === seatIdx);
+                      const isMine = seat?.userId === user.uid;
+                      const isSpeaking = Boolean(
+                        seat && !seat.muted && (seat.speaking || (isMine && voice.localVolume > 0.02)),
+                      );
+                      if (!seat) {
+                        return (
+                          <button
+                            key={seatIdx}
+                            type="button"
+                            onClick={() => {
+                              voice.claimSeat(seatIdx, { startUnmuted: true });
+                              void voice.startMic();
+                            }}
+                            className="rounded-2xl bg-white/5 hover:bg-white/10 border border-dashed border-white/15 py-3 px-2 flex flex-col items-center justify-center gap-1 cursor-pointer transition-all"
+                          >
+                            <span className="w-9 h-9 rounded-full bg-white/8 flex items-center justify-center text-[#A9A4B2]">
+                              <Mic className="w-4 h-4" />
+                            </span>
+                            <span className="text-[10px] font-semibold text-[#A9A4B2]">
+                              Mic #{seatIdx + 1}
+                            </span>
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={seatIdx}
+                          className={`rounded-2xl p-2.5 border flex flex-col items-center gap-1.5 text-center transition-all ${
+                            isSpeaking
+                              ? 'bg-emerald-500/20 border-emerald-400 shadow-lg'
+                              : 'bg-[#181120] border-white/12'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenUserProfile({
+                                uid: seat.userId,
+                                displayName: seat.displayName,
+                                photoURL: seat.photoURL,
+                              })
+                            }
+                            className="relative cursor-pointer"
+                          >
+                            <img
+                              src={seat.photoURL || LION_LOGO}
+                              alt={seat.displayName}
+                              referrerPolicy="no-referrer"
+                              className={`w-11 h-11 rounded-full object-cover ${
+                                isSpeaking
+                                  ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-[#181120]'
+                                  : 'ring-1 ring-white/25'
+                              }`}
+                            />
+                            <span
+                              className={`absolute -bottom-0.5 -right-0.5 w-4.5 h-4.5 rounded-full flex items-center justify-center border border-[#181120] ${
+                                seat.muted ? 'bg-rose-500 text-white' : 'bg-emerald-500 text-white'
+                              }`}
+                            >
+                              {seat.muted ? <MicOff className="w-2.5 h-2.5" /> : <Mic className="w-2.5 h-2.5" />}
+                            </span>
+                          </button>
+                          <p className="text-[11px] font-bold text-white truncate w-full">
+                            {seat.displayName}
+                          </p>
+                          <span className="text-[9.5px] font-semibold text-emerald-300">
+                            {isSpeaking ? 'Speaking...' : seat.muted ? 'Muted' : 'Mic ON'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {voiceListeners.length > 0 && (
+                  <div className="pt-2 border-t border-white/10 space-y-1.5">
+                    <p className="text-[10.5px] font-bold text-[#A9A4B2]">
+                      Listeners ({voiceListeners.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {voiceListeners.map((listener) => (
+                        <button
+                          key={listener.userId}
+                          type="button"
+                          onClick={() =>
+                            onOpenUserProfile({
+                              uid: listener.userId,
+                              displayName: listener.displayName,
+                              photoURL: listener.photoURL,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-full bg-white/8 hover:bg-white/15 flex items-center gap-1.5 text-[11px] text-white cursor-pointer"
+                        >
+                          <img
+                            src={listener.photoURL || LION_LOGO}
+                            alt={listener.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-4 h-4 rounded-full object-cover"
+                          />
+                          <span className="truncate max-w-[100px]">{listener.displayName}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Section B: Custom Voice Rooms */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-extrabold text-white">Live Voice Rooms</h2>
+                <p className="text-[11px] text-[#B9B2C6]">Private ya topic-wise Voice Rooms bhi join karein</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  if (myRoom) {
+                    onSelectRoom(myRoom);
+                  } else {
+                    onOpenCreateRoom();
+                  }
+                }}
+                className="px-3.5 py-2 rounded-full bg-gradient-to-r from-[#F5B731] to-[#D97706] text-[#140E07] text-xs font-extrabold cursor-pointer"
+              >
+                {myRoom ? 'My Room' : '+ Create Room'}
+              </button>
             </div>
-          )}
+
+            {rooms.length === 0 ? (
+              <div className="py-10 text-center space-y-2.5 rounded-3xl bg-[#1E1324] border border-white/10">
+                <Mic className="w-8 h-8 text-[#F5B731]/60 mx-auto" />
+                <p className="text-sm font-bold text-white">No active voice rooms yet</p>
+                <p className="text-xs text-[#A9A4B2]">Upar Live Server Voice use karein ya naya Room banayein!</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {rooms.map((r) => (
+                  <button
+                    key={r.roomId}
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onSelectRoom(r);
+                    }}
+                    className="rounded-2xl bg-[#1E1324] border border-white/10 hover:border-[#F5B731]/50 p-3 flex items-center gap-3 text-left cursor-pointer transition-all"
+                  >
+                    <img
+                      src={COVER_IMAGES[r.coverKey] || COVER_IMAGES.lounge}
+                      alt={r.title}
+                      referrerPolicy="no-referrer"
+                      className="w-14 h-14 rounded-xl object-cover shrink-0"
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="text-sm font-bold text-white truncate">{r.title}</p>
+                      <p className="text-[11px] text-[#B9B2C6] truncate">
+                        Host: {r.hostName} · {r.category}
+                      </p>
+                      <p className="text-[10.5px] font-bold text-emerald-400">
+                        Tap to join voice stage
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

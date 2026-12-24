@@ -1329,7 +1329,19 @@ export function useVoiceRoomSocket({
   }, [roomId, user, unlockAudio]);
 
   useEffect(() => {
-    if (!roomId || !user) return;
+    if (!roomId || !user) {
+      setConnected(false);
+      setRoomInitReceived(false);
+      setWsLiveStateAt(0);
+      setVoiceTransport('connecting');
+      setRtcPeerCount(0);
+      setMicError(null);
+      seatsRef.current = [];
+      participantsRef.current = [];
+      lastSeatIndexRef.current = null;
+      setRoomState(buildInitialRoomState('', undefined, null));
+      return;
+    }
     const initialState = buildInitialRoomState(roomId, hostUid, user, initialLiveStateRef.current);
     setRoomInitReceived(false);
     setWsLiveStateAt(0);
@@ -1798,7 +1810,8 @@ export function useVoiceRoomSocket({
 
   const claimSeat = useCallback(
     (seatIndex: number, options?: { startUnmuted?: boolean }) => {
-      if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= 11) return;
+      const maxSeats = roomId === 'multiplayer_global_voice' ? 24 : 11;
+      if (!user || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= maxSeats) return;
       if (hostUid && seatIndex === 0 && user.uid !== hostUid) return;
       if (hostUid && seatIndex !== 0 && user.uid === hostUid) return;
       unlockAudio();
@@ -1826,7 +1839,7 @@ export function useVoiceRoomSocket({
       });
       sendRaw({ type: 'seat:claim', seatIndex, muted: !shouldUnmute });
     },
-    [hostUid, sendRaw, unlockAudio, user],
+    [hostUid, roomId, sendRaw, unlockAudio, user],
   );
 
   const leaveSeat = useCallback(() => {
